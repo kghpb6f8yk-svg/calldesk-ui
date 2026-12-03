@@ -378,15 +378,52 @@ function tick() {
   if ($("left").textContent !== t) $("left").textContent = t;
 }
 setInterval(tick, 200);
+// ---- numbers glide from one update to the next instead of jumping (12-03 the owner's idea):
+// each new value is reached just as the next update is due, so the count never stops moving
+const GAP = {last: 0, avg: 1.0};                         // seconds between updates, smoothed
+function noteGap() { const t = performance.now() / 1000;
+  if (GAP.last) { const g = t - GAP.last; if (g > 0.2 && g < 6) GAP.avg = GAP.avg * 0.7 + g * 0.3; }
+  GAP.last = t; }
+class Glide {
+  constructor(draw) { this.draw = draw; this.v = this.from = this.to = null; this.t0 = 0; this.dur = 1; }
+  set(target, startFrom) {
+    if (target == null) { if (this.to !== null || this.v !== null) { this.v = this.to = null; this.draw(null); } return; }
+    if (target === this.to) return;
+    this.from = this.v == null ? (startFrom == null ? target : startFrom) : this.v;
+    this.to = target; this.t0 = performance.now() / 1000; this.dur = Math.max(0.3, Math.min(4, GAP.avg));
+    this.step(); }
+  step() { if (this.to == null) return;
+    const p = Math.min(1, (performance.now() / 1000 - this.t0) / this.dur);
+    const v = this.from + (this.to - this.from) * p;
+    if (v !== this.v) { this.v = v; this.draw(v); } }
+}
+const G = {
+  btc: new Glide(v => { $("btc").textContent = v == null ? "-" : fmt(v);
+    const k = S && S.strike; if (v == null || !k) { $("dist").textContent = "-"; return; }
+    const dd = v - k; $("dist").innerHTML = `<span class="${dd >= 0 ? "pos" : "neg"}">${money(dd)}</span> vs strike ${fmt(k)}`; }),
+  pnl: new Glide(v => { const mv = $("mv");
+    if (v == null) { mv.style.display = "none"; return; }
+    const f = Math.abs(v) < 0.005, u = v > 0;
+    mv.style.display = "inline-block"; mv.className = "pill" + (f ? "" : u ? " up" : " dn");
+    mv.innerHTML = (f ? "" : `<i>${u ? "▲" : "▼"}</i>`) + "$" + Math.abs(v).toFixed(2); }),
+};
+let STRIP = null, stripAt = 0;
+function strips() {                                       // the chart: ball and bubble glide too
+  stripAt = performance.now();
+  if (!STRIP) return;
+  const R = Object.assign({}, STRIP.R, {delta: G.pnl.v});
+  if (G.btc.v != null) R.last = G.btc.v;
+  ["", "2"].forEach(k => { const cv = $("strip" + k); if (cv.offsetParent) drawStrip(cv, R, STRIP.now, STRIP.strike); });
+}
+function frame() { G.btc.step(); G.pnl.step(); if (performance.now() - stripAt > 100) strips(); requestAnimationFrame(frame); }
+requestAnimationFrame(frame);
 function render(s) {
   S = s;
   maybeReload(s);
   $("conn").textContent = "live · " + new Date().toLocaleTimeString();
   $("win").textContent = `${hm(s.close - 900)}–${hm(s.close)}`;
   CLK = s.now - Date.now() / 1000; tick();
-  $("btc").textContent = s.btc ? fmt(s.btc) : "-";
-  if (s.btc && s.strike) { const dd = s.btc - s.strike; $("dist").innerHTML =
-    `<span class="${dd >= 0 ? "pos" : "neg"}">${money(dd)}</span> vs strike ${fmt(s.strike)}`; } else $("dist").textContent = "-";
+  noteGap(); G.btc.set(s.btc || null);
   $("book").textContent = s.yes_bid && s.yes_ask ? `UP ${Math.round(s.yes_bid * 100)}/${Math.round(s.yes_ask * 100)}¢ · DOWN ${Math.round((1 - s.yes_ask) * 100)}/${Math.round((1 - s.yes_bid) * 100)}¢` : "no market";
   const L = s.limits || {}; $("limits").textContent = `max $${L.window ?? "?"} · $${L.order ?? "?"}/order`;
   $("szcap").textContent = L.scalp_on ? `max $${L.scalp}` : "scalping is OFF in config";
@@ -420,17 +457,12 @@ function render(s) {
   const R = h ? {high: h.high, low: h.low, last: (d && d.last) || h.last, trail: d ? d.trail : []}
               : (d ? {high: d.high, low: d.low, last: d.last, trail: d.trail} : null);
   const P = livePnl(s);                                   // what this window makes if you cash out now
-  if (R) R.delta = P ? P.pnl : null;
-  const mv = $("mv");
-  if (!P) mv.style.display = "none";
-  else { const f = Math.abs(P.pnl) < 0.005, u = P.pnl > 0;
-    mv.style.display = "inline-block"; mv.className = "pill" + (f ? "" : u ? " up" : " dn");
-    mv.title = `cash out now: $${P.value.toFixed(2)}`;
-    mv.innerHTML = (f ? "" : `<i>${u ? "▲" : "▼"}</i>`) + "$" + Math.abs(P.pnl).toFixed(2); }
+  G.pnl.set(P ? P.pnl : null, 0);                         // a new position counts up from $0
+  $("mv").title = P ? `cash out now: $${P.value.toFixed(2)}` : "";
   ["", "2"].forEach(k => {
     $("hi" + k).textContent = R ? fmt(R.high) : "-"; $("lo" + k).textContent = R ? fmt(R.low) : "-";
-    $("hiL" + k).textContent = h ? "24hr High" : "Day High"; $("loL" + k).textContent = h ? "24hr Low" : "Day Low";
-    const cv = $("strip" + k); if (cv.offsetParent) drawStrip(cv, R, s.now, s.strike); });
+    $("hiL" + k).textContent = h ? "24hr High" : "Day High"; $("loL" + k).textContent = h ? "24hr Low" : "Day Low"; });
+  STRIP = R ? {R: R, now: s.now, strike: s.strike} : null; strips();
   $("dotCall").style.display = c && !c.cancelled && !c.settled ? "block" : "none";
   $("dotScalp").style.display = o ? "block" : "none";
 }
