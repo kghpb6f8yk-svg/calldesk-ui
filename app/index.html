@@ -273,6 +273,18 @@ function wireScalp(btn, s) {
 }
 
 // ---- state
+// the 24-hour high / low straight from Coinbase in the app, for a server that doesn't supply it
+// (anything new that the screen can do on its own reaches everyone live, with no server update)
+let H24web = null;
+async function h24web() {
+  if (S && S.h24) return;
+  try {
+    const r = await fetch("https://api.exchange.coinbase.com/products/BTC-USD/stats", {cache: "no-store"});
+    const j = await r.json(); const hi = parseFloat(j.high), lo = parseFloat(j.low), la = parseFloat(j.last);
+    if (lo > 0 && hi >= lo) H24web = {high: hi, low: lo, last: la || null, at: Date.now() / 1000};
+  } catch (e) { /* no luck: the Day numbers stay */ }
+}
+setInterval(h24web, 5000); setTimeout(h24web, 500);
 let UI0 = null;
 function maybeReload(s) {           // a new shared screen: reload, but never mid-scalp or while typing
   if (!s.ui) return;
@@ -320,7 +332,7 @@ function render(s) {
     <span class="a ${w.result === "yes" ? "pos" : "neg"}">${w.result === "yes" ? "▲" : "▼"}</span>
     <span class="v ${w.result === "yes" ? "pos" : "neg"}">${w.diff == null ? "" : money(w.diff)}</span></div>`).join("");
   // the ACTUAL 24-hour high / low (Coinbase, every 5 s by the server); without it, today's from the bot's log
-  const h = s.h24, d = s.day;
+  const h = s.h24 || H24web, d = s.day;
   const R = h ? {high: h.high, low: h.low, last: h.last || (d && d.last), trail: d ? d.trail : []}
               : (d ? {high: d.high, low: d.low, last: d.last, trail: d.trail} : null);
   $("hi").textContent = R ? fmt(R.high) : "-"; $("lo").textContent = R ? fmt(R.low) : "-";
