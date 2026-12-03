@@ -330,7 +330,13 @@ function toggle(what) {
   if (!S) return;
   const on = what === "INSURANCE" ? S.insurance : S.reversals;
   if (on == null) { banner("refused", "NOT SENT", ["can't read that switch"]); return; }
-  if (what === "REVERSALS" && !on && !confirm("Turn the live reversal trades back on? They buy with real money.")) return;
+  if (what === "REVERSALS") {          // 12-03 13:45: the reversal bet after Insurance sells, nothing else
+    if (!on && !confirm("Turn the reversal bet back on? When Insurance sells a winner, part of the profit buys the other side - real money.")) return;
+    banner("sending", "SENT – reversal bet…");
+    api("/api/reversal", {on: !on}).then(r => banner(r.status, r.status === "confirmed" ? "CONFIRMED – REVERSAL BET" : "REFUSED", r.msgs))
+      .catch(e => { if (e.message !== "401") banner("refused", "NOT SENT", ["This PC's app server is too old for the reversal bet button - it needs OU.029"]); });
+    return;
+  }
   cmd(`${what} ${on ? "OFF" : "ON"}`, what.toLowerCase());
 }
 
@@ -418,8 +424,7 @@ setInterval(tick, 200);
 const SETUI = [
   ["CALL limits"], ["CALL_MAX_ORDER_DOLLARS", "$"], ["CALL_MAX_DOLLARS", "$"],
   ["Insurance"], ["TP_ENABLED"], ["TP_PRICE", "¢"], ["TP_TRAIL", "¢"],
-  ["Reversals"], ["REVERSAL_ENABLED"], ["REVERSAL_STAKE_PCT", "%"], ["DOWN_ENABLED"], ["DOWN_STAKE_PCT", "%"],
-  ["REVSW_LIVE_BTC"], ["REVSW_LIVE_ETH"], ["REVSW_LIVE_XRP"],
+  ["Reversal bet (after Insurance)"], ["TP_REVERSE_PCT", "%"], ["TP_REVERSE_MAX", "$"], ["TP_LADDER_PCT", "%"],
   ["Scalping"], ["SCALP_ENABLED"], ["SCALP_MAX_DOLLARS", "$"],
 ];
 let SETDIRTY = false, SETBUILT = "";
@@ -430,13 +435,9 @@ const INFO = {
   TP_ENABLED: "Insurance watches your open positions and sells a winner to lock it in if its price turns against you. OFF: nothing is sold for you and every position rides to the end of its window.",
   TP_PRICE: "Insurance starts watching a position once your side is worth this much. 92 means once a contract is at 92¢ or more.",
   TP_TRAIL: "Once Insurance is watching, it sells if the price falls this far from the highest it reached. 7 means 7¢ below the peak.",
-  REVERSAL_ENABLED: "The Up Reversal bot: in its set windows it buys the cheap UP side (about 4-11¢) late in the window, betting the window flips up at the end. Real money. Most of these lose; the wins pay many times the stake.",
-  REVERSAL_STAKE_PCT: "How much of your account balance each Up Reversal bet uses. 4 means 4% of your balance per bet.",
-  DOWN_ENABLED: "The Down Reversal bot: the same as the Up Reversal but for the DOWN side - it buys cheap DOWN late in the window, betting it flips down. Real money.",
-  DOWN_STAKE_PCT: "How much of your account balance each Down Reversal bet uses. 4 means 4% of your balance per bet.",
-  REVSW_LIVE_BTC: "The BTC reversal switch: when late reversals start clustering on BTC, it bets them as they come. ON: real money. OFF: it only paper-trades (records what it would have done, spends nothing).",
-  REVSW_LIVE_ETH: "The ETH reversal switch: when late reversals start clustering on ETH, it bets them as they come. ON: real money. OFF: paper only (spends nothing).",
-  REVSW_LIVE_XRP: "The XRP reversal switch: when late reversals start clustering on XRP, it bets them as they come. ON: real money. OFF: paper only (spends nothing).",
+  TP_REVERSE_PCT: "When Insurance sells a winner, this share of that sale's profit immediately buys the OTHER side, to catch a reversal. 20 = 20% of the profit. 0 = off. The REVERSALS button on the CALL tab turns it off and back on to the same %.",
+  TP_REVERSE_MAX: "The most one reversal bet can spend, however big Insurance's profit was.",
+  TP_LADDER_PCT: "Another share of the same profit rests small buy orders on the other side, one every 1¢ from just under the reversal bet's price down to 1¢ - so a bigger reversal fills more. 0 = no ladder.",
   SCALP_ENABLED: "Lets the SCALP tab trade. Hold (or tap) UP or DOWN to buy, let go (or tap again) to sell. If the app loses touch with your PC for 2 seconds, the bot sells for you. OFF: the scalp buttons can't buy anything.",
   SCALP_MAX_DOLLARS: "The most one scalp can spend. The Size $ on the SCALP tab can't go over this.",
 };
@@ -486,7 +487,8 @@ function markSet() {
 async function saveSettings() {
   const ch = setChanges();
   if (!Object.keys(ch).length) { banner("refused", "NOTHING TO SAVE", ["change a setting first"]); return; }
-  const live = Object.keys(ch).filter(k => ch[k] === true && (k.startsWith("REV") || k === "DOWN_ENABLED" || k === "SCALP_ENABLED"));
+  const live = Object.keys(ch).filter(k => (ch[k] === true && k === "SCALP_ENABLED")
+    || (k === "TP_REVERSE_PCT" && ch[k] > 0 && !(S.settings[k].v > 0)));
   if (live.length && !confirm("Turn on " + live.map(k => S.settings[k].label).join(", ") + "? They trade with real money.")) return;
   banner("sending", "SAVING SETTINGS…");
   try { const r = await api("/api/settings", {changes: ch});
