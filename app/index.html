@@ -49,7 +49,7 @@
   .win { display:flex; justify-content:space-between; padding:3px 0; font-size:14px; }
   .win .t { color:var(--dim); width:96px; } .win .a { width:24px; text-align:center; }
   .win .v { width:92px; text-align:right; font-weight:600; }
-  canvas { width:100%; height:56px; display:block; }
+  canvas { width:100%; height:100px; display:block; margin:4px 0; }
   #login { display:none; }
   .hint { font-size:12px; color:var(--dim); margin-top:6px; }
 </style>
@@ -124,9 +124,9 @@
     <h2>Last 15 windows</h2>
     <div id="wins"></div>
     <div style="border-top:1px solid var(--line); margin:8px 0 6px"></div>
-    <div class="head"><span class="dim">Day High</span><b id="hi" class="pos">-</b></div>
-    <canvas id="strip" width="600" height="112"></canvas>
-    <div class="head"><span class="dim">Day Low</span><b id="lo" class="neg">-</b></div>
+    <div class="head"><span class="dim" id="hiL">24hr High</span><b id="hi" class="pos">-</b></div>
+    <canvas id="strip" width="720" height="200"></canvas>
+    <div class="head"><span class="dim" id="loL">24hr Low</span><b id="lo" class="neg">-</b></div>
   </div>
   <div class="dim" style="text-align:center" id="conn">connecting…</div>
 </div>
@@ -319,20 +319,52 @@ function render(s) {
   $("wins").innerHTML = (s.windows || []).map(w => `<div class="win"><span class="t">${hm(w.close - 900)}–${hm(w.close)}</span>
     <span class="a ${w.result === "yes" ? "pos" : "neg"}">${w.result === "yes" ? "▲" : "▼"}</span>
     <span class="v ${w.result === "yes" ? "pos" : "neg"}">${w.diff == null ? "" : money(w.diff)}</span></div>`).join("");
-  const d = s.day; $("hi").textContent = d ? fmt(d.high) : "-"; $("lo").textContent = d ? fmt(d.low) : "-";
-  drawStrip(d, s.now);
+  // the ACTUAL 24-hour high / low (Coinbase, every 5 s by the server); without it, today's from the bot's log
+  const h = s.h24, d = s.day;
+  const R = h ? {high: h.high, low: h.low, last: h.last || (d && d.last), trail: d ? d.trail : []}
+              : (d ? {high: d.high, low: d.low, last: d.last, trail: d.trail} : null);
+  $("hi").textContent = R ? fmt(R.high) : "-"; $("lo").textContent = R ? fmt(R.low) : "-";
+  $("hiL").textContent = h ? "24hr High" : "Day High"; $("loL").textContent = h ? "24hr Low" : "Day Low";
+  drawStrip(R, s.now, s.strike);
 }
-function drawStrip(d, now) {
-  const cv = $("strip"), g = cv.getContext("2d"), W = cv.width, H = cv.height, pad = 12;
-  g.clearRect(0, 0, W, H); g.lineWidth = 4;
-  g.strokeStyle = "#1e8e3e"; g.beginPath(); g.moveTo(0, 2); g.lineTo(W, 2); g.stroke();
-  g.strokeStyle = "#c5221f"; g.beginPath(); g.moveTo(0, H - 2); g.lineTo(W, H - 2); g.stroke();
-  if (!d) return;
+// Kalshi-style: a smooth line that fades in from the left, a soft gradient glow under it, and a soft
+// glowing ball at its end on the current price. Top = 24hr high (green line), bottom = 24hr low (red).
+let pulse = 0;
+function drawStrip(d, now, strike) {
+  const cv = $("strip"), g = cv.getContext("2d"), W = cv.width, H = cv.height, pad = 22, endX = W - 30;
+  g.clearRect(0, 0, W, H);
+  g.lineCap = "round"; g.lineWidth = 3;
+  g.strokeStyle = "rgba(52,168,83,.85)"; g.beginPath(); g.moveTo(0, 2); g.lineTo(W, 2); g.stroke();
+  g.strokeStyle = "rgba(234,67,53,.85)"; g.beginPath(); g.moveTo(0, H - 2); g.lineTo(W, H - 2); g.stroke();
+  if (!d || d.last == null) return;
   const y = p => d.high <= d.low ? H / 2 : pad + Math.max(0, Math.min(1, (d.high - p) / (d.high - d.low))) * (H - 2 * pad);
-  const mid = W / 2;
-  if (d.trail && d.trail.length > 1) { g.strokeStyle = "#5f6368"; g.lineWidth = 2; g.beginPath();
-    d.trail.forEach(([t, p], i) => { const x = mid * (1 - (now - t) / 600); i ? g.lineTo(x, y(p)) : g.moveTo(x, y(p)); }); g.stroke(); }
-  g.fillStyle = "#e8e8e8"; g.beginPath(); g.arc(mid, y(d.last), 8, 0, 7); g.fill();
+  const up = strike == null || d.last >= strike;
+  const rgb = up ? "52,199,89" : "255,69,58";
+  // the path: the last 10 minutes across the strip, ending at the ball
+  let pts = (d.trail || []).map(([t, p]) => [endX - (now - t) / 600 * endX, y(p)]).filter(q => q[0] >= 0);
+  pts.push([endX, y(d.last)]);
+  if (pts.length > 1) {
+    const path = () => { g.beginPath(); g.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length - 1; i++) { const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+        g.quadraticCurveTo(pts[i][0], pts[i][1], mx, my); }
+      g.lineTo(pts[pts.length - 1][0], pts[pts.length - 1][1]); };
+    path(); g.lineTo(endX, H - 4); g.lineTo(pts[0][0], H - 4); g.closePath();
+    const fill = g.createLinearGradient(0, Math.min(...pts.map(q => q[1])), 0, H);
+    fill.addColorStop(0, `rgba(${rgb},.22)`); fill.addColorStop(1, `rgba(${rgb},0)`);
+    g.fillStyle = fill; g.fill();
+    const stroke = g.createLinearGradient(pts[0][0], 0, endX, 0);
+    stroke.addColorStop(0, `rgba(${rgb},0)`); stroke.addColorStop(.6, `rgba(${rgb},.7)`); stroke.addColorStop(1, `rgba(${rgb},1)`);
+    g.strokeStyle = stroke; g.lineWidth = 4; path(); g.stroke();
+  }
+  // the ball: a soft glow that breathes, a radial-gradient body, a small highlight
+  const by = y(d.last), r = 11;
+  pulse = (pulse + 1) % 60; const halo = 26 + 6 * Math.sin(pulse / 60 * Math.PI * 2);
+  const glow = g.createRadialGradient(endX, by, r * .5, endX, by, halo);
+  glow.addColorStop(0, `rgba(${rgb},.45)`); glow.addColorStop(1, `rgba(${rgb},0)`);
+  g.fillStyle = glow; g.beginPath(); g.arc(endX, by, halo, 0, 7); g.fill();
+  const body = g.createRadialGradient(endX - r * .35, by - r * .35, 1, endX, by, r);
+  body.addColorStop(0, "#ffffff"); body.addColorStop(.35, `rgba(${rgb},1)`); body.addColorStop(1, `rgba(${rgb},.75)`);
+  g.fillStyle = body; g.beginPath(); g.arc(endX, by, r, 0, 7); g.fill();
 }
 function showLogin(msg) { $("main").style.display = "none"; $("login").style.display = "block";
   if (msg) $("login").querySelector(".dim").textContent = msg; }
