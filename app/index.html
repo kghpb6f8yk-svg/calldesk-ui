@@ -185,6 +185,12 @@
   .book.none .bk b { font-size:14px; color:var(--dim); }
   #upd { display:none; margin-left:8px; padding:2px 10px; font-size:11px; border-radius:999px;
          background:linear-gradient(135deg,#5b8cff,#7a5cff) !important; box-shadow:0 0 10px rgba(91,124,255,.6) !important; }
+  /* 12-03 17:53 the scalp chart: Coinbase's jumpy 1-second price behind Kalshi's smooth 60-second average */
+  .rng button { padding:4px 9px; font-size:11px; letter-spacing:.5px; }
+  .legend { font-size:10px; color:var(--dim); display:flex; align-items:center; gap:4px; white-space:nowrap; }
+  .legend i { display:inline-block; width:12px; height:3px; border-radius:2px; margin-left:4px; }
+  .legend .lk { background:#ffb84d; box-shadow:0 0 6px #ffb84d; }
+  .legend .lc { background:linear-gradient(90deg,#8b95a7,#2ee6a0 50%,#ff4d5e); }
   @media (max-height: 760px) {            /* shorter phones: the same tiles, a little tighter */
     .bk { padding:3px 8px; } .bk b { font-size:17px; } .book { margin-top:4px; }
     #ring { width:26px; height:26px; } .big { font-size:22px; } .side button { padding:9px 8px; } }
@@ -258,10 +264,11 @@
           inputmode="decimal" value="5" style="width:80px"><span class="dim" id="szcap"></span></div>
         <div id="scalpInfo" style="margin-top:6px; min-height:34px" class="dim">-</div>
       </div>
-      <div class="card stripbox" style="flex:0 1 150px">
-        <div class="head"><span class="dim" id="hiL2">24hr High</span><b id="hi2" class="pos">-</b></div>
+      <div class="card stripbox" style="flex:0 1 170px">
+        <div class="head" style="align-items:center">
+          <div class="seg rng" id="rng"><button data-r="120">LIVE</button><button data-r="300">5M</button><button data-r="900">15M</button><button data-r="3600">1H</button></div>
+          <span class="legend"><i class="lk"></i>Kalshi 60s <i class="lc"></i>Coinbase</span></div>
         <canvas id="strip2"></canvas>
-        <div class="head"><span class="dim" id="loL2">24hr Low</span><b id="lo2" class="neg">-</b></div>
       </div>
       <div class="scalpbtns">
         <button id="sUp" class="green">▲ UP</button>
@@ -660,7 +667,103 @@ function strips() {                                       // the chart: ball and
   if (!STRIP) return;
   const R = Object.assign({}, STRIP.R, {delta: G.pnl.v});
   if (G.btc.v != null) R.last = G.btc.v;
-  ["", "2"].forEach(k => { const cv = $("strip" + k); if (cv.offsetParent) drawStrip(cv, R, STRIP.now, STRIP.strike); });
+  if ($("strip").offsetParent) drawStrip($("strip"), R, STRIP.now, STRIP.strike);
+  if ($("strip2").offsetParent) drawScalp($("strip2"));
+}
+
+// ---- the scalp chart (12-03 17:53 the owner): "Coinbase's chart jumps up and down where Kalshi's
+// chart is taking a 60 second average and looks smoother. Let's overlay them with the Coinbase
+// version behind the smoother Kalshi version. When the Coinbase version goes up: a streak of green
+// that fades to gray, and when it goes down a streak of red that fades to gray. Live, 5m, 15m, 1hr"
+let RANGE = [120, 300, 900, 3600].includes(+localStorage.getItem("calldesk_rng")) ? +localStorage.getItem("calldesk_rng") : 120;
+let HIST = [], HISTCOIN = null;                          // [[t, price]] - Coinbase, 1 s apart, up to an hour
+function liveAdd(pts) {
+  const last = HIST.length ? HIST[HIST.length - 1][0] : 0;
+  pts.forEach(p => { if (p[0] > last + 0.01) HIST.push(p); });
+  const cut = (Date.now() / 1000 + CLK) - 3700;
+  if (HIST.length && HIST[0][0] < cut) HIST = HIST.filter(p => p[0] >= cut);
+}
+function loadHistory() {
+  const c = COIN; HIST = []; HISTCOIN = c;
+  api("/api/history?coin=" + c).then(r => { if (c !== COIN || !r || !r.trail) return;
+    const have = HIST; HIST = r.trail.slice(); liveAdd(have); }).catch(() => {});
+}
+function setRange(r) {
+  RANGE = r; localStorage.setItem("calldesk_rng", String(r));
+  document.querySelectorAll("#rng button").forEach(b => b.classList.toggle("on", +b.dataset.r === r));
+  stripAt = 0;
+}
+function avg60(pts) {                                    // Kalshi's way: the mean of the last 60 s
+  const out = []; let sum = 0, j = 0;
+  for (let i = 0; i < pts.length; i++) {
+    sum += pts[i][1];
+    while (pts[j][0] < pts[i][0] - 60) { sum -= pts[j][1]; j++; }
+    out.push([pts[i][0], sum / (i - j + 1)]);
+  }
+  return out;
+}
+function mixRGB(a, b, f) { return a.map((v, i) => Math.round(v + (b[i] - v) * f)); }
+function drawScalp(cv) {
+  const dpr = window.devicePixelRatio || 1, cw = Math.round(cv.clientWidth * dpr), ch = Math.round(cv.clientHeight * dpr);
+  if (cw < 10 || ch < 10) return;
+  if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+  const g = cv.getContext("2d"), W = cw, H = ch, k = dpr;
+  g.clearRect(0, 0, W, H);
+  const now = Date.now() / 1000 + CLK, t0 = now - RANGE;
+  const all = HIST.filter(p => p[0] >= t0 - 61);
+  let raw = all.filter(p => p[0] >= t0);
+  const step = RANGE / 600;                              // at most ~600 steps drawn (15M / 1H)
+  if (step > 1.01 && raw.length > 600) { const r2 = []; let nb = -1;
+    raw.forEach(p => { const b = Math.floor(p[0] / step); if (b !== nb) { r2.push(p); nb = b; } else r2[r2.length - 1] = p; });
+    raw = r2; }
+  if (raw.length < 2) { g.fillStyle = "#8b95a7"; g.font = `${12 * k}px -apple-system, sans-serif`;
+    g.fillText(HIST.length ? "collecting prices…" : "waiting for prices…", 10 * k, H / 2); return; }
+  const smooth = avg60(all).filter(p => p[0] >= t0);
+  let lo = Infinity, hi = -Infinity;
+  raw.concat(smooth).forEach(p => { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); });
+  const strike = S && S.strike;
+  if (strike && strike > lo - (hi - lo) * 0.6 && strike < hi + (hi - lo) * 0.6) { lo = Math.min(lo, strike); hi = Math.max(hi, strike); }
+  if (hi - lo < 1e-9) { hi += 0.5; lo -= 0.5; }
+  const padT = 10 * k, padB = 10 * k, endX = W - 26 * k, padL = 2 * k;
+  const x = t => padL + (t - t0) / RANGE * (endX - padL);
+  const y = v => padT + (hi - v) / (hi - lo) * (H - padT - padB);
+  // the strike: a dashed TARGET line
+  if (strike && strike >= lo && strike <= hi) {
+    g.setLineDash([5 * k, 5 * k]); g.strokeStyle = "rgba(200,210,230,.35)"; g.lineWidth = 1 * k;
+    g.beginPath(); g.moveTo(0, y(strike)); g.lineTo(W, y(strike)); g.stroke(); g.setLineDash([]);
+    g.fillStyle = "rgba(200,210,230,.55)"; g.font = `700 ${9 * k}px -apple-system, sans-serif`; g.fillText("TARGET", 4 * k, y(strike) - 3 * k);
+  }
+  // Coinbase, behind: each 1-second step green (up) or red (down), fading to gray as it ages
+  const fade = RANGE * 0.3, GR = [46, 230, 160], RD = [255, 77, 94], GY = [107, 114, 128];
+  g.lineCap = "round"; g.lineWidth = 1.6 * k;
+  for (let i = 1; i < raw.length; i++) {
+    const a = raw[i - 1], b = raw[i], d = b[1] - a[1];
+    const f = Math.min(1, Math.max(0, (now - b[0]) / fade));
+    const c = d > 0 ? mixRGB(GR, GY, f) : d < 0 ? mixRGB(RD, GY, f) : GY;
+    g.strokeStyle = `rgba(${c[0]},${c[1]},${c[2]},${(0.95 - 0.55 * f).toFixed(2)})`;
+    g.beginPath(); g.moveTo(x(a[0]), y(a[1])); g.lineTo(x(b[0]), y(b[1])); g.stroke();
+  }
+  // Kalshi's 60-second average, in front: smooth, glowing, with the ball at its end
+  g.save(); g.shadowColor = "rgba(255,184,77,.65)"; g.shadowBlur = 8 * k;
+  g.strokeStyle = "#ffb84d"; g.lineWidth = 3 * k; g.lineJoin = "round";
+  g.beginPath(); smooth.forEach((p, i) => i ? g.lineTo(x(p[0]), y(p[1])) : g.moveTo(x(p[0]), y(p[1]))); g.stroke();
+  g.restore();
+  const e = smooth[smooth.length - 1], bx = x(e[0]), by = y(e[1]);
+  pulse = (pulse + 1) % 60;
+  g.fillStyle = "rgba(255,184,77,.25)"; g.beginPath(); g.arc(bx, by, (9 + 2 * Math.sin(pulse / 60 * 6.283)) * k, 0, 7); g.fill();
+  g.fillStyle = "#ffb84d"; g.beginPath(); g.arc(bx, by, 5 * k, 0, 7); g.fill();
+  // the profit bubble, while you hold something in this window
+  const pv = G.pnl.v;
+  if (pv != null) {
+    const up = pv > 0.004, dn = pv < -0.004, col = up ? "46,230,160" : dn ? "255,77,94" : "154,160,166";
+    const txt = (up ? "▲ " : dn ? "▼ " : "") + "$" + Math.abs(pv).toFixed(2);
+    g.font = `800 ${13 * k}px -apple-system, sans-serif`;
+    const tw = g.measureText(txt).width, ph = 24 * k, pw = tw + 18 * k;
+    const px = Math.max(2 * k, bx - 12 * k - pw), py = Math.min(H - ph - 2 * k, Math.max(2 * k, by - ph - 6 * k));
+    g.beginPath(); g.roundRect ? g.roundRect(px, py, pw, ph, ph / 2) : g.rect(px, py, pw, ph);
+    g.fillStyle = "rgba(8,12,22,.9)"; g.fill(); g.lineWidth = 2 * k; g.strokeStyle = `rgb(${col})`; g.stroke();
+    g.fillStyle = "#fff"; g.textBaseline = "middle"; g.fillText(txt, px + 9 * k, py + ph / 2 + k); g.textBaseline = "alphabetic";
+  }
 }
 function frame() { G.btc.step(); G.pnl.step(); if (performance.now() - stripAt > 100) strips(); requestAnimationFrame(frame); }
 requestAnimationFrame(frame);
@@ -734,9 +837,9 @@ function render(s) {
   const P = livePnl(s);                                   // what this window makes if you cash out now
   G.pnl.set(P ? P.pnl : null, 0);                         // a new position counts up from $0
   $("mv").title = P ? `cash out now: $${P.value.toFixed(2)}` : "";
-  ["", "2"].forEach(k => {
-    $("hi" + k).textContent = R ? fmt(R.high) : "-"; $("lo" + k).textContent = R ? fmt(R.low) : "-";
-    $("hiL" + k).textContent = h ? "24hr High" : "Day High"; $("loL" + k).textContent = h ? "24hr Low" : "Day Low"; });
+  $("hi").textContent = R ? fmt(R.high) : "-"; $("lo").textContent = R ? fmt(R.low) : "-";
+  $("hiL").textContent = h ? "24hr High" : "Day High"; $("loL").textContent = h ? "24hr Low" : "Day Low";
+  if (s.live) liveAdd(s.live); else if (s.day && s.day.trail) liveAdd(s.day.trail);   // an older PC server
   STRIP = R ? {R: R, now: s.now, strike: s.strike} : null; strips();
   $("dotCall").style.display = c && !c.cancelled && !c.settled ? "block" : "none";
   fillSettings(false);
@@ -809,6 +912,7 @@ function start() {
   if (!TOKEN) return showLogin();
   $("login").style.display = "none"; $("main").style.display = "flex";
   api("/api/state?coin=" + COIN).then(render).catch(() => {});
+  loadHistory();
   if (es) es.close();
   es = new EventSource("/api/stream?t=" + encodeURIComponent(TOKEN) + "&coin=" + COIN);
   es.onmessage = e => { try { render(JSON.parse(e.data)); } catch (x) {} };
@@ -818,6 +922,7 @@ $("coin").innerHTML = COINS.map(c => `<option value="${c}">${c}</option>`).join(
 $("coinLbl").textContent = COIN;
 buildRows(); setSide("UP"); setMode(mode); tab(localStorage.getItem("calldesk_tab") || "Call");
 wireScalp($("sUp"), "UP"); wireScalp($("sDown"), "DOWN");
+document.querySelectorAll("#rng button").forEach(b => b.onclick = () => setRange(+b.dataset.r)); setRange(RANGE);
 start();
 </script>
 </body>
