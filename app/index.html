@@ -61,9 +61,13 @@
   .sh { font-size:12px; color:var(--dim); margin:8px 0 3px; text-transform:uppercase; letter-spacing:.5px; }
   .sh:first-child { margin-top:0; }
   .srow { display:flex; align-items:center; gap:8px; min-height:38px; }
-  .srow .l { flex:1; } .srow input { width:84px; text-align:right; }
-  .srow .u { width:16px; color:var(--dim); font-size:13px; }
-  .tg { min-width:64px; padding:8px 6px; font-size:13px; border-radius:8px; }
+  .srow .l { flex:1; display:flex; align-items:center; gap:7px; }
+  .srow input, .srow .tg { width:92px; flex:none; }            /* every box the same width, lined up */
+  .srow input { text-align:right; }
+  .srow .u { width:16px; flex:none; color:var(--dim); font-size:13px; text-align:center; }
+  .tg { padding:8px 6px; font-size:13px; border-radius:8px; }
+  .ib { width:20px; height:20px; flex:none; border-radius:50%; padding:0; font:italic 700 12px Georgia, serif;
+        background:transparent; border:1.5px solid #9aa0a6; color:#9aa0a6; line-height:17px; }
   .tg.on { background:var(--green); } .tg.offb { background:#5f6368; }
   .srow.dirty .l { color:#f9ab00; }
   #tabs button .dot { position:absolute; top:6px; right:10px; width:8px; height:8px; border-radius:50%; background:#34a853; display:none; }
@@ -268,7 +272,7 @@ let bTimer = null;
 function hideBanner() { $("banner").style.display = "none"; }
 function banner(status, head, msgs) {
   const c = {confirmed: "#1e8e3e", not_sold: "#c5221f", partly_sold: "#e37400", refused: "#c5221f",
-             expired: "#c5221f", no_answer: "#c5221f", sending: "#5f6368"}[status] || "#5f6368";
+             expired: "#c5221f", no_answer: "#c5221f", sending: "#5f6368", info: "#3c4043"}[status] || "#5f6368";
   const b = $("banner"); b.style.display = "block"; b.style.background = c;
   b.innerHTML = head + (msgs && msgs.length ? `<small>${msgs.join(" | ").replace(/</g, "&lt;")}</small>` : "");
   clearTimeout(bTimer);                 // good news fades quickly, problems stay longer; tap to close
@@ -419,6 +423,25 @@ const SETUI = [
   ["Scalping"], ["SCALP_ENABLED"], ["SCALP_MAX_DOLLARS", "$"],
 ];
 let SETDIRTY = false, SETBUILT = "";
+// 12-03 13:38 the owner: 'the little "i" ... so users can have an explanation of each function'
+const INFO = {
+  CALL_MAX_ORDER_DOLLARS: "The most one order (one row on the CALL tab) can spend, Kalshi's fee included. A CALL with a row over this is refused before anything is bought.",
+  CALL_MAX_DOLLARS: "The most one CALL can spend in a window, all of its rows together (up to 3). A CALL over this is refused.",
+  TP_ENABLED: "Insurance watches your open positions and sells a winner to lock it in if its price turns against you. OFF: nothing is sold for you and every position rides to the end of its window.",
+  TP_PRICE: "Insurance starts watching a position once your side is worth this much. 92 means once a contract is at 92¢ or more.",
+  TP_TRAIL: "Once Insurance is watching, it sells if the price falls this far from the highest it reached. 7 means 7¢ below the peak.",
+  REVERSAL_ENABLED: "The Up Reversal bot: in its set windows it buys the cheap UP side (about 4-11¢) late in the window, betting the window flips up at the end. Real money. Most of these lose; the wins pay many times the stake.",
+  REVERSAL_STAKE_PCT: "How much of your account balance each Up Reversal bet uses. 4 means 4% of your balance per bet.",
+  DOWN_ENABLED: "The Down Reversal bot: the same as the Up Reversal but for the DOWN side - it buys cheap DOWN late in the window, betting it flips down. Real money.",
+  DOWN_STAKE_PCT: "How much of your account balance each Down Reversal bet uses. 4 means 4% of your balance per bet.",
+  REVSW_LIVE_BTC: "The BTC reversal switch: when late reversals start clustering on BTC, it bets them as they come. ON: real money. OFF: it only paper-trades (records what it would have done, spends nothing).",
+  REVSW_LIVE_ETH: "The ETH reversal switch: when late reversals start clustering on ETH, it bets them as they come. ON: real money. OFF: paper only (spends nothing).",
+  REVSW_LIVE_XRP: "The XRP reversal switch: when late reversals start clustering on XRP, it bets them as they come. ON: real money. OFF: paper only (spends nothing).",
+  SCALP_ENABLED: "Lets the SCALP tab trade. Hold (or tap) UP or DOWN to buy, let go (or tap again) to sell. If the app loses touch with your PC for 2 seconds, the bot sells for you. OFF: the scalp buttons can't buy anything.",
+  SCALP_MAX_DOLLARS: "The most one scalp can spend. The Size $ on the SCALP tab can't go over this.",
+};
+function info(k) { const m = S && S.settings && S.settings[k];
+  banner("info", (m ? m.label : k) + " ⓘ", [INFO[k] || "No description yet."]); }
 const shown = (k, v) => v == null ? "" : k.endsWith("_PCT") || k === "TP_PRICE" || k === "TP_TRAIL"
   ? String(Math.round(v * 10000) / 100) : String(v);
 const stored = (k, t) => { const x = parseFloat(String(t).replace(/[$¢%]/g, ""));
@@ -434,9 +457,10 @@ function fillSettings(force) {
       if (!/^[A-Z_]+$/.test(r[0])) { head = r[0]; return; }
       const k = r[0], m = st[k]; if (!m) return;
       if (head) { h += `<div class="sh">${head}</div>`; head = null; }
+      const lab = `<span class="l">${m.label}<button class="ib" aria-label="What is this?" onclick="info('${k}')">i</button></span>`;
       h += m.kind === "bool"
-        ? `<div class="srow" id="r_${k}"><span class="l">${m.label}</span><button class="tg" id="s_${k}" onclick="flipSet('${k}')"></button></div>`
-        : `<div class="srow" id="r_${k}"><span class="l">${m.label}</span><input id="s_${k}" inputmode="decimal" oninput="markSet()"><span class="u">${r[1] || ""}</span></div>`;
+        ? `<div class="srow" id="r_${k}">${lab}<button class="tg" id="s_${k}" onclick="flipSet('${k}')"></button><span class="u"></span></div>`
+        : `<div class="srow" id="r_${k}">${lab}<input id="s_${k}" inputmode="decimal" oninput="markSet()"><span class="u">${r[1] || ""}</span></div>`;
     });
     $("setBox").innerHTML = h; force = true;
   }
