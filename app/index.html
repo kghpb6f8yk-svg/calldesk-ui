@@ -171,6 +171,21 @@
   .tg.offb { background:rgba(255,255,255,.08); color:#c9d1de; }
   .ib { border-color:#6f7d96; color:#9fb0cc; }
   .srow + .srow { border-top:1px solid rgba(255,255,255,.04); }
+  /* 12-03 16:38 the owner: "The up/down contract prices need to stand out ... we're frequently going
+     to be watching them" - two coloured tiles, big numbers (bid / ask), and a flash when they move */
+  .book { display:flex; gap:6px; margin-top:6px; }
+  .bk { flex:1; display:flex; align-items:baseline; justify-content:space-between; padding:5px 10px; border-radius:10px;
+        transition:background .35s, box-shadow .35s; }
+  .bk .bl { font-size:11px; font-weight:800; letter-spacing:1px; opacity:.85; }
+  .bk b { font-size:20px; font-weight:800; letter-spacing:.3px; }
+  .bk.up { background:rgba(22,196,127,.14); box-shadow:inset 0 0 0 1px rgba(46,230,160,.35); color:#2ee6a0; }
+  .bk.dn { background:rgba(255,77,94,.13); box-shadow:inset 0 0 0 1px rgba(255,107,122,.35); color:#ff7b88; }
+  .bk.flash-up { background:rgba(46,230,160,.38); box-shadow:inset 0 0 0 1px #2ee6a0, 0 0 14px rgba(46,230,160,.45); }
+  .bk.flash-dn { background:rgba(255,77,94,.38); box-shadow:inset 0 0 0 1px #ff6b7a, 0 0 14px rgba(255,77,94,.45); }
+  .book.none .bk b { font-size:14px; color:var(--dim); }
+  @media (max-height: 760px) {            /* shorter phones: the same tiles, a little tighter */
+    .bk { padding:3px 8px; } .bk b { font-size:17px; } .book { margin-top:4px; }
+    #ring { width:26px; height:26px; } .big { font-size:22px; } .side button { padding:9px 8px; } }
   @media (max-height: 700px) {            /* small phones (iPhone SE): words-only tabs so everything still fits */
     #tabs button svg { display:none; } #tabs button { padding:9px 2px; } #tabs button.gear { padding:9px 0; }
     .card { padding:7px 9px; } #main, .page { gap:5px; } }
@@ -193,7 +208,8 @@
     <div class="head"><div><select id="coin" onchange="setCoin(this.value)" aria-label="Coin"></select>
       <b id="win">-</b></div><div class="row"><span id="mv" class="pill"></span><svg id="ring" viewBox="0 0 36 36"><circle class="bg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2"/><circle class="fg" id="ringfg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="0"/></svg><div class="big" id="left">-</div></div></div>
     <div class="head"><div><span id="coinLbl">BTC</span> <b id="btc">-</b></div><div id="dist" class="dim">-</div></div>
-    <div class="dim" id="book">-</div>
+    <div id="book" class="book"><div class="bk up" id="bkUp"><span class="bl">UP</span><b id="bkU">-</b></div>
+      <div class="bk dn" id="bkDn"><span class="bl">DOWN</span><b id="bkD">-</b></div></div>
   </div>
 
   <div id="pages">
@@ -550,7 +566,7 @@ const stored = (k, t) => { const x = parseFloat(String(t).replace(/[$¢%]/g, "")
 function fillSettings(force) {
   const st = S && S.settings;
   if (!st) { if (S && SETBUILT !== "old") { SETBUILT = "old"; $("setBox").innerHTML =
-    `<div class="dim" style="font-size:14px">This PC's app server is too old for settings. Ask for the latest app server update (OU.028) and restart it.</div>`; } return; }
+    `<div class="dim" style="font-size:14px">This PC's app server is too old for settings. Ask for the latest app server update (OU.029) and restart it.</div>`; } return; }
   const keys = SETUI.filter(r => r.length === 2 || r[0] in st).map(r => r[0]).join();
   if (keys !== SETBUILT) {                       // build the rows this bot has
     SETBUILT = keys; let h = "", head = null;
@@ -643,14 +659,29 @@ function setCoin(c) {
   $("coinLbl").textContent = c;
   H24web = null; S = null; STRIP = null;                 // nothing of the last coin carries over
   G.btc.v = G.btc.to = null; G.pnl.v = G.pnl.to = null; G.btc.draw(null); G.pnl.draw(null);
-  $("wins").innerHTML = ""; $("book").textContent = "-";
+  $("wins").innerHTML = ""; setBook(null, null, true);
   if (TOKEN) start();
 }
 let OLDWARN = false;
+const BK = {u: null};
+function setBook(yb, ya, reset) {                 // UP bid/ask and DOWN bid/ask in cents; the tiles flash when they move
+  const ok = yb && ya;
+  $("book").classList.toggle("none", !ok);
+  if (!ok) { $("bkU").textContent = reset ? "-" : "no market"; $("bkD").textContent = reset ? "-" : ""; BK.u = null; return; }
+  const ub = Math.round(yb * 100), ua = Math.round(ya * 100);
+  $("bkU").textContent = `${ub}/${ua}¢`; $("bkD").textContent = `${100 - ua}/${100 - ub}¢`;
+  if (BK.u != null && ua !== BK.u) {
+    const up = ua > BK.u;
+    [["bkUp", up], ["bkDn", !up]].forEach(([id, rose]) => { const e = $(id);
+      e.classList.remove("flash-up", "flash-dn"); void e.offsetWidth; e.classList.add(rose ? "flash-up" : "flash-dn");
+      clearTimeout(e._t); e._t = setTimeout(() => e.classList.remove("flash-up", "flash-dn"), 450); });
+  }
+  BK.u = ua;
+}
 function render(s) {
   if (COIN !== "BTC" && !s.coin) {                       // an app server from before coins
     if (!OLDWARN) { OLDWARN = true; banner("refused", "BTC ONLY ON THIS PC",
-      ["This PC's app server is too old for other coins - ask for the latest app server update (OU.028)."]); }
+      ["This PC's app server is too old for other coins - ask for the latest app server update (OU.029)."]); }
     COIN = "BTC"; localStorage.setItem("calldesk_coin", "BTC"); $("coin").value = "BTC"; $("coinLbl").textContent = "BTC";
   }
   if (s.coin && s.coin !== COIN) return;                 // a late update for the coin you just left
@@ -660,7 +691,7 @@ function render(s) {
   $("win").textContent = `${hm(s.close - 900)}–${hm(s.close)}`;
   CLK = s.now - Date.now() / 1000; tick();
   noteGap(); G.btc.set(s.btc || null);
-  $("book").textContent = s.yes_bid && s.yes_ask ? `UP ${Math.round(s.yes_bid * 100)}/${Math.round(s.yes_ask * 100)}¢ · DOWN ${Math.round((1 - s.yes_ask) * 100)}/${Math.round((1 - s.yes_bid) * 100)}¢` : "no market";
+  setBook(s.yes_bid, s.yes_ask);
   const L = s.limits || {}; $("limits").textContent = `max $${L.window ?? "?"} · $${L.order ?? "?"}/order`;
   $("szcap").textContent = L.scalp_on ? `max $${L.scalp}` : "scalping is OFF in config";
   const t = s.today; $("today").textContent = !t ? "Today: reading Kalshi…" : !t.n ? "Today: no CALLs settled yet"
