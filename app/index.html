@@ -172,7 +172,7 @@
   .ib { border-color:#6f7d96; color:#9fb0cc; }
   .srow + .srow { border-top:1px solid rgba(255,255,255,.04); }
   /* 12-03 16:38 the owner: "The up/down contract prices need to stand out ... we're frequently going
-     to be watching them" - two coloured tiles, big numbers (bid / ask), and a flash when they move */
+     to be watching them" - two coloured tiles, big numbers (bid / ask) - no flashing (17:36) */
   .book { display:flex; gap:6px; margin-top:6px; }
   .bk { flex:1; display:flex; align-items:baseline; justify-content:space-between; padding:5px 10px; border-radius:10px;
         transition:background .35s, box-shadow .35s; }
@@ -682,12 +682,7 @@ function setBook(yb, ya, reset) {                 // UP bid/ask and DOWN bid/ask
   if (!ok) { $("bkU").textContent = reset ? "-" : "no market"; $("bkD").textContent = reset ? "-" : ""; BK.u = null; return; }
   const ub = Math.round(yb * 100), ua = Math.round(ya * 100);
   $("bkU").textContent = `${ub}/${ua}¢`; $("bkD").textContent = `${100 - ua}/${100 - ub}¢`;
-  if (BK.u != null && ua !== BK.u) {
-    const up = ua > BK.u;
-    [["bkUp", up], ["bkDn", !up]].forEach(([id, rose]) => { const e = $(id);
-      e.classList.remove("flash-up", "flash-dn"); void e.offsetWidth; e.classList.add(rose ? "flash-up" : "flash-dn");
-      clearTimeout(e._t); e._t = setTimeout(() => e.classList.remove("flash-up", "flash-dn"), 450); });
-  }
+  // 12-03 17:36 the owner: "I like the tiles, but can you turn off the flashing please"
   BK.u = ua;
 }
 function render(s) {
