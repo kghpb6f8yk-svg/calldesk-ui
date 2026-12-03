@@ -53,6 +53,15 @@
   #tabs { display:flex; gap:6px; padding:2px 0 calc(env(safe-area-inset-bottom) + 6px); }
   #tabs button { flex:1; padding:11px 4px; background:var(--card); color:var(--dim); font-size:14px; letter-spacing:.5px; position:relative; }
   #tabs button.on { background:#5f6368; color:#fff; }
+  #tabs button.gear { flex:0 0 52px; font-size:20px; padding:7px 0; }
+  .sh { font-size:12px; color:var(--dim); margin:8px 0 3px; text-transform:uppercase; letter-spacing:.5px; }
+  .sh:first-child { margin-top:0; }
+  .srow { display:flex; align-items:center; gap:8px; min-height:38px; }
+  .srow .l { flex:1; } .srow input { width:84px; text-align:right; }
+  .srow .u { width:16px; color:var(--dim); font-size:13px; }
+  .tg { min-width:64px; padding:8px 6px; font-size:13px; border-radius:8px; }
+  .tg.on { background:var(--green); } .tg.offb { background:#5f6368; }
+  .srow.dirty .l { color:#f9ab00; }
   #tabs button .dot { position:absolute; top:6px; right:10px; width:8px; height:8px; border-radius:50%; background:#34a853; display:none; }
 
   /* the answer from the bot: a toast over the header, so nothing on the page moves */
@@ -156,6 +165,16 @@
       <div class="hint" id="scalpHint">Hold to buy, let go to sell. If the app loses touch with your PC for 2 s, the bot sells.</div>
     </div>
 
+    <!-- SETTINGS -->
+    <div class="page" id="pgSet">
+      <div class="card" id="setBox"></div>
+      <div class="row">
+        <button class="grow blue" id="setSave" onclick="saveSettings()">SAVE</button>
+        <button class="grow" onclick="SETDIRTY = false; fillSettings(true)">UNDO CHANGES</button>
+      </div>
+      <div class="hint">CALL limits apply to your next CALL. The bots pick up the rest at the next window.</div>
+    </div>
+
     <!-- WINDOWS -->
     <div class="page" id="pgWins">
       <div class="card wins" style="flex:1 1 auto">
@@ -174,6 +193,7 @@
     <button id="tbCall" onclick="tab('Call')">CALL<span class="dot" id="dotCall"></span></button>
     <button id="tbScalp" onclick="tab('Scalp')">SCALP<span class="dot" id="dotScalp"></span></button>
     <button id="tbWins" onclick="tab('Wins')">WINDOWS</button>
+    <button id="tbSet" class="gear" onclick="tab('Set')" aria-label="Settings">⚙︎</button>
   </div>
 </div>
 
@@ -243,7 +263,7 @@ function banner(status, head, msgs) {
   clearTimeout(bTimer);                 // good news fades quickly, problems stay longer; tap to close
   if (status !== "sending") bTimer = setTimeout(hideBanner, status === "confirmed" ? 4000 : 12000);
 }
-const TABS = ["Call", "Scalp", "Wins"];
+const TABS = ["Call", "Scalp", "Wins", "Set"];
 function tab(t) {
   if (!TABS.includes(t)) t = "Call";
   localStorage.setItem("calldesk_tab", t);
@@ -348,7 +368,7 @@ function maybeReload(s) {           // a new shared screen: reload, but never mi
   if (UI0 === null) { UI0 = s.ui; return; }
   if (s.ui === UI0) return;
   const typing = document.activeElement && document.activeElement.tagName === "INPUT";
-  if (held || beat || starting || (s.scalp && s.scalp.open) || typing) return;
+  if (held || beat || starting || (s.scalp && s.scalp.open) || typing || SETDIRTY) return;
   location.reload();
 }
 // the countdown runs on the phone, second by second, set against the PC's clock on every update
@@ -378,6 +398,67 @@ function tick() {
   if ($("left").textContent !== t) $("left").textContent = t;
 }
 setInterval(tick, 200);
+// ---- settings (12-03): limits, insurance, reversals, scalping - straight into config.json on your PC
+const SETUI = [
+  ["CALL limits"], ["CALL_MAX_ORDER_DOLLARS", "$"], ["CALL_MAX_DOLLARS", "$"],
+  ["Insurance"], ["TP_ENABLED"], ["TP_PRICE", "¢"], ["TP_TRAIL", "¢"],
+  ["Reversals"], ["REVERSAL_ENABLED"], ["REVERSAL_STAKE_PCT", "%"], ["DOWN_ENABLED"], ["DOWN_STAKE_PCT", "%"],
+  ["REVSW_LIVE_BTC"], ["REVSW_LIVE_ETH"], ["REVSW_LIVE_XRP"],
+  ["Scalping"], ["SCALP_ENABLED"], ["SCALP_MAX_DOLLARS", "$"],
+];
+let SETDIRTY = false, SETBUILT = "";
+const shown = (k, v) => v == null ? "" : k.endsWith("_PCT") || k === "TP_PRICE" || k === "TP_TRAIL"
+  ? String(Math.round(v * 10000) / 100) : String(v);
+const stored = (k, t) => { const x = parseFloat(String(t).replace(/[$¢%]/g, ""));
+  return isNaN(x) ? NaN : (k.endsWith("_PCT") || k === "TP_PRICE" || k === "TP_TRAIL") ? Math.round(x * 100) / 10000 : x; };
+function fillSettings(force) {
+  const st = S && S.settings;
+  if (!st) { if (S && SETBUILT !== "old") { SETBUILT = "old"; $("setBox").innerHTML =
+    `<div class="dim" style="font-size:14px">This PC's app server is too old for settings. Ask for the latest app server update (OU.028) and restart it.</div>`; } return; }
+  const keys = SETUI.filter(r => r.length === 2 || r[0] in st).map(r => r[0]).join();
+  if (keys !== SETBUILT) {                       // build the rows this bot has
+    SETBUILT = keys; let h = "", head = null;
+    SETUI.forEach(r => {
+      if (!/^[A-Z_]+$/.test(r[0])) { head = r[0]; return; }
+      const k = r[0], m = st[k]; if (!m) return;
+      if (head) { h += `<div class="sh">${head}</div>`; head = null; }
+      h += m.kind === "bool"
+        ? `<div class="srow" id="r_${k}"><span class="l">${m.label}</span><button class="tg" id="s_${k}" onclick="flipSet('${k}')"></button></div>`
+        : `<div class="srow" id="r_${k}"><span class="l">${m.label}</span><input id="s_${k}" inputmode="decimal" oninput="markSet()"><span class="u">${r[1] || ""}</span></div>`;
+    });
+    $("setBox").innerHTML = h; force = true;
+  }
+  if (SETDIRTY && !force) return;                // don't overwrite what you're typing
+  Object.keys(st).forEach(k => { const el = $("s_" + k); if (!el) return;
+    if (st[k].kind === "bool") setTg(el, !!st[k].v); else el.value = shown(k, st[k].v); });
+  markSet();
+}
+function setTg(el, on) { el.dataset.on = on ? "1" : "0"; el.textContent = on ? "ON" : "OFF"; el.className = "tg " + (on ? "on" : "offb"); }
+function flipSet(k) { const el = $("s_" + k); setTg(el, el.dataset.on !== "1"); markSet(); }
+function setChanges() {
+  const st = (S && S.settings) || {}, ch = {};
+  Object.keys(st).forEach(k => { const el = $("s_" + k); if (!el) return;
+    if (st[k].kind === "bool") { const v = el.dataset.on === "1"; if (v !== !!st[k].v) ch[k] = v; }
+    else { const v = stored(k, el.value); if (el.value.trim() !== shown(k, st[k].v)) ch[k] = isNaN(v) ? el.value : v; } });
+  return ch;
+}
+function markSet() {
+  const ch = setChanges(); SETDIRTY = Object.keys(ch).length > 0;
+  Object.keys((S && S.settings) || {}).forEach(k => { const r = $("r_" + k); if (r) r.classList.toggle("dirty", k in ch); });
+  $("setSave").textContent = SETDIRTY ? `SAVE ${Object.keys(ch).length} CHANGE${Object.keys(ch).length > 1 ? "S" : ""}` : "SAVE";
+}
+async function saveSettings() {
+  const ch = setChanges();
+  if (!Object.keys(ch).length) { banner("refused", "NOTHING TO SAVE", ["change a setting first"]); return; }
+  const live = Object.keys(ch).filter(k => ch[k] === true && (k.startsWith("REV") || k === "DOWN_ENABLED" || k === "SCALP_ENABLED"));
+  if (live.length && !confirm("Turn on " + live.map(k => S.settings[k].label).join(", ") + "? They trade with real money.")) return;
+  banner("sending", "SAVING SETTINGS…");
+  try { const r = await api("/api/settings", {changes: ch});
+    banner(r.status, r.status === "confirmed" ? "SAVED" : "NOT SAVED", r.msgs);
+    if (r.status === "confirmed") { SETDIRTY = false; const st = await api("/api/state"); render(st); fillSettings(true); } }
+  catch (e) { if (e.message !== "401") banner("no_answer", "NO CONNECTION to your PC"); }
+}
+
 // ---- numbers glide from one update to the next instead of jumping (12-03 the owner's idea):
 // each new value is reached just as the next update is due, so the count never stops moving
 const GAP = {last: 0, avg: 1.0};                         // seconds between updates, smoothed
@@ -464,6 +545,7 @@ function render(s) {
     $("hiL" + k).textContent = h ? "24hr High" : "Day High"; $("loL" + k).textContent = h ? "24hr Low" : "Day Low"; });
   STRIP = R ? {R: R, now: s.now, strike: s.strike} : null; strips();
   $("dotCall").style.display = c && !c.cancelled && !c.settled ? "block" : "none";
+  fillSettings(false);
   $("dotScalp").style.display = o ? "block" : "none";
 }
 // Kalshi-style: a smooth line that fades in from the left, a soft gradient glow under it, and a soft
