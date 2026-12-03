@@ -354,7 +354,23 @@ function maybeReload(s) {           // a new shared screen: reload, but never mi
 // the countdown runs on the phone, second by second, set against the PC's clock on every update
 // (updates from the PC can be 1-3 s apart while it asks Kalshi for the book)
 let CLK = 0;
-const MOVE = {last: null, delta: null};
+// profit in the window that's running, like Kalshi's bubble: an open scalp, else the CALL's filled
+// contracts valued at the bid you'd sell into now (less Kalshi's taker fee), plus anything already
+// sold at its take profit, minus what they cost. Trades made on Kalshi's own site aren't in it.
+function livePnl(s) {
+  const o = s.scalp && s.scalp.open;
+  if (o && o.now_pnl != null) return {pnl: o.now_pnl, value: o.bid != null ? o.n * o.bid : 0};
+  const c = s.call;
+  if (!c || !c.open_now || c.cashed || !s.yes_bid || !s.yes_ask) return null;
+  const bid = c.side === "YES" ? s.yes_bid : 1 - s.yes_ask;
+  let cost = 0, held = 0, got = 0, fees = 0, filled = 0;
+  (c.legs || []).forEach(l => { const n = l.n || 0, sold = Math.min(n, l.tp_sold || 0);
+    filled += n; cost += n * (l.price || 0); held += n - sold;
+    if (sold) { got += sold * (l.tp || bid); fees += kfee(sold, l.tp || bid); } });
+  if (!filled) return null;
+  const value = held * bid - (held ? kfee(held, bid) : 0);
+  return {pnl: Math.round((value + got - fees - cost) * 100) / 100, value: value};
+}
 function tick() {
   if (!S) return;
   const l = Math.max(0, Math.floor(S.close - (Date.now() / 1000 + CLK)));
@@ -403,15 +419,14 @@ function render(s) {
   const h = s.h24 || H24web, d = s.day;
   const R = h ? {high: h.high, low: h.low, last: (d && d.last) || h.last, trail: d ? d.trail : []}
               : (d ? {high: d.high, low: d.low, last: d.last, trail: d.trail} : null);
-  if (R && R.last != null && R.last !== MOVE.last) {      // the last move, like Kalshi's live chart
-    if (MOVE.last != null) MOVE.delta = R.last - MOVE.last;
-    MOVE.last = R.last; }
-  if (R) R.delta = MOVE.delta;
-  const mv = $("mv");                                     // the same move, up top next to the clock
-  if (MOVE.delta == null) mv.style.display = "none";
-  else { const f = Math.abs(MOVE.delta) < 0.005, u = MOVE.delta > 0;
+  const P = livePnl(s);                                   // what this window makes if you cash out now
+  if (R) R.delta = P ? P.pnl : null;
+  const mv = $("mv");
+  if (!P) mv.style.display = "none";
+  else { const f = Math.abs(P.pnl) < 0.005, u = P.pnl > 0;
     mv.style.display = "inline-block"; mv.className = "pill" + (f ? "" : u ? " up" : " dn");
-    mv.innerHTML = (f ? "" : `<i>${u ? "▲" : "▼"}</i>`) + "$" + Math.abs(MOVE.delta).toFixed(2); }
+    mv.title = `cash out now: $${P.value.toFixed(2)}`;
+    mv.innerHTML = (f ? "" : `<i>${u ? "▲" : "▼"}</i>`) + "$" + Math.abs(P.pnl).toFixed(2); }
   ["", "2"].forEach(k => {
     $("hi" + k).textContent = R ? fmt(R.high) : "-"; $("lo" + k).textContent = R ? fmt(R.low) : "-";
     $("hiL" + k).textContent = h ? "24hr High" : "Day High"; $("loL" + k).textContent = h ? "24hr Low" : "Day Low";
