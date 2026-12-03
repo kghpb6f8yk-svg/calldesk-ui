@@ -183,6 +183,8 @@
   .bk.flash-up { background:rgba(46,230,160,.38); box-shadow:inset 0 0 0 1px #2ee6a0, 0 0 14px rgba(46,230,160,.45); }
   .bk.flash-dn { background:rgba(255,77,94,.38); box-shadow:inset 0 0 0 1px #ff6b7a, 0 0 14px rgba(255,77,94,.45); }
   .book.none .bk b { font-size:14px; color:var(--dim); }
+  #upd { display:none; margin-left:8px; padding:2px 10px; font-size:11px; border-radius:999px;
+         background:linear-gradient(135deg,#5b8cff,#7a5cff) !important; box-shadow:0 0 10px rgba(91,124,255,.6) !important; }
   @media (max-height: 760px) {            /* shorter phones: the same tiles, a little tighter */
     .bk { padding:3px 8px; } .bk b { font-size:17px; } .book { margin-top:4px; }
     #ring { width:26px; height:26px; } .big { font-size:22px; } .side button { padding:9px 8px; } }
@@ -203,7 +205,8 @@
 <div id="banner" onclick="hideBanner()"></div>
 
 <div id="main">
-  <div id="topgap" class="dim"><span id="conn">connecting…</span></div>
+  <div id="topgap" class="dim"><span id="conn">connecting…</span>
+    <button id="upd" onclick="location.reload()">⟳ New screen – tap to load</button></div>
   <div class="card">
     <div class="head"><div><select id="coin" onchange="setCoin(this.value)" aria-label="Coin"></select>
       <b id="win">-</b></div><div class="row"><span id="mv" class="pill"></span><svg id="ring" viewBox="0 0 36 36"><circle class="bg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2"/><circle class="fg" id="ringfg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="0"/></svg><div class="big" id="left">-</div></div></div>
@@ -367,6 +370,7 @@ function banner(status, head, msgs) {
   const c = {confirmed: "linear-gradient(135deg,rgba(22,196,127,.92),rgba(11,140,90,.92))",
              not_sold: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
              partly_sold: "linear-gradient(135deg,rgba(255,159,28,.92),rgba(220,110,10,.92))",
+             selling: "linear-gradient(135deg,rgba(255,159,28,.92),rgba(220,110,10,.92))",
              refused: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
              expired: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
              no_answer: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
@@ -471,7 +475,9 @@ async function scalpStop() {
   if (starting) { const st = await starting; starting = null; if (st !== "confirmed") return; }
   const r = await api("/api/scalp", {action: "stop"}).catch(() => null);
   beats(false);
-  if (r) banner(r.status, r.status === "confirmed" ? "SOLD" : (HEAD[r.status] || r.status), [r.msg]);
+  if (r) banner(r.status, r.status === "confirmed" ? "SOLD" : r.status === "selling" ? "SELLING – trying again every second"
+    : r.status === "partly_sold" && /still selling/.test(r.msg || "") ? "PARTLY SOLD – still selling the rest"
+    : (HEAD[r.status] || r.status), [r.msg]);
   else banner("no_answer", "NO CONNECTION – the bot sells by itself in 2 s");
 }
 function wireScalp(btn, s) {
@@ -503,9 +509,15 @@ function maybeReload(s) {           // a new shared screen: reload, but never mi
   if (UI0 === null) { UI0 = s.ui; return; }
   if (s.ui === UI0) return;
   const typing = document.activeElement && document.activeElement.tagName === "INPUT";
-  if (held || beat || starting || (s.scalp && s.scalp.open) || typing || SETDIRTY) return;
+  const open = s.scalp && s.scalp.open;
+  if (held && !open && !starting) { HELDX = (HELDX || 0) + 1; if (HELDX > 5) { held = false; HELDX = 0; } } else HELDX = 0;
+  if (held || beat || starting || open || typing || SETDIRTY) {
+    // 12-03 17:14 the owner didn't get the new price tiles: something kept the reload waiting.
+    // Now it says so up top, and one tap loads the new screen.
+    $("upd").style.display = "inline-block"; return; }
   location.reload();
 }
+let HELDX = 0;
 // the countdown runs on the phone, second by second, set against the PC's clock on every update
 // (updates from the PC can be 1-3 s apart while it asks Kalshi for the book)
 let CLK = 0;
@@ -710,7 +722,8 @@ function render(s) {
   $("tRev").className = "grow " + (s.reversals ? "green" : s.reversals === false ? "red" : "");
   const sc = s.scalp || {}, o = sc.open;
   if (o) { const sw = o.side === "YES" ? "UP" : "DOWN";
-    $("scalpInfo").innerHTML = `<b>Holding ${o.n} ${sw}</b> @ ${Math.round(o.buy_px * 100)}¢ · bid ${o.bid != null ? Math.round(o.bid * 100) + "¢" : "-"}` +
+    $("scalpInfo").innerHTML = (o.selling ? `<b style="color:#ffb84d">SELLING ${o.n} ${sw}…</b> trying every second · ` : "") +
+      `<b>Holding ${o.n} ${sw}</b> @ ${Math.round(o.buy_px * 100)}¢ · bid ${o.bid != null ? Math.round(o.bid * 100) + "¢" : "-"}` +
       ` · break-even ${o.break_even ? Math.round(o.break_even * 100) + "¢" : "-"} · now <b class="${o.now_pnl >= 0 ? "pos" : "neg"}">${o.now_pnl != null ? money(o.now_pnl) : "-"}</b>`;
     if (mode === "tap") { const b = o.side === "YES" ? $("sUp") : $("sDown"); b.textContent = "SELL"; }
   } else { $("sUp").textContent = "▲ UP"; $("sDown").textContent = "▼ DOWN";
