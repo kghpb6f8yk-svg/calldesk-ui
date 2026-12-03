@@ -97,6 +97,83 @@
   canvas { width:100%; flex:1; min-height:40px; display:block; margin:3px 0; }
   #login { display:none; margin-top:20px; }
   .hint { font-size:11px; color:var(--dim); }
+  /* ================= 12-03 14:25 the owner: "make this a little flashier ... nicer to look at" =========
+     the same layout, dressed up: a deep night-blue backdrop with soft colour glows, glass cards,
+     gradient buttons that glow when they're the live choice, dark inputs, tabular numbers, a
+     countdown ring round the clock, and icons on the tabs. */
+  :root { --bg:#070b14; --card:rgba(255,255,255,.045); --line:rgba(255,255,255,.09); --fg:#eef2f8; --dim:#8b95a7;
+          --green:#16c47f; --red:#ff4d5e; --orange:#ff9f1c; --blue:#4f7cff; --violet:#8b5cf6; }
+  html,body { background:var(--bg); font-variant-numeric:tabular-nums; }
+  body::before { content:""; position:fixed; inset:-20%; z-index:-1; pointer-events:none;
+    background:radial-gradient(40% 30% at 15% 10%, rgba(79,124,255,.22), transparent 70%),
+               radial-gradient(35% 30% at 90% 30%, rgba(139,92,246,.16), transparent 70%),
+               radial-gradient(45% 35% at 50% 100%, rgba(22,196,127,.10), transparent 70%); }
+  .card { background:linear-gradient(180deg, rgba(255,255,255,.065), rgba(255,255,255,.03));
+          border:1px solid var(--line); border-radius:16px; box-shadow:0 8px 24px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.05);
+          -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px); }
+  h2 { font-weight:800; letter-spacing:.2px; }
+  .pos { color:#2ee6a0; } .neg { color:#ff6b7a; }
+  button { border-radius:12px; transition:transform .08s, box-shadow .2s, filter .2s; }
+  button:active { transform:scale(.97); }
+  button.green { background:linear-gradient(135deg,#22e39a,#0ea66b); box-shadow:0 6px 18px rgba(22,196,127,.35); }
+  button.red { background:linear-gradient(135deg,#ff6b6b,#e0244a); box-shadow:0 6px 18px rgba(255,77,94,.35); }
+  button.blue { background:linear-gradient(135deg,#5b8cff,#7a5cff); box-shadow:0 6px 18px rgba(91,124,255,.4); }
+  button.orange { background:linear-gradient(135deg,#ffb84d,#ff7a1a); box-shadow:0 4px 14px rgba(255,159,28,.35); }
+  button.off { background:rgba(255,255,255,.08); color:#c9d1de; box-shadow:inset 0 0 0 1px var(--line); }
+  button:not(.green):not(.red):not(.blue):not(.orange):not(.off) { background:rgba(255,255,255,.09);
+          box-shadow:inset 0 0 0 1px var(--line); }
+  input { background:rgba(8,12,22,.75); color:#fff; border:1px solid rgba(255,255,255,.12); border-radius:10px;
+          font-weight:600; }
+  input:focus { outline:none; border-color:#5b8cff; box-shadow:0 0 0 3px rgba(91,124,255,.25); }
+  input::placeholder { color:#556; }
+  #coin { background-color:rgba(255,255,255,.1); border-radius:10px; box-shadow:inset 0 0 0 1px var(--line); }
+  .big { font-size:24px; background:linear-gradient(180deg,#fff,#b9c4d8); -webkit-background-clip:text;
+         background-clip:text; color:transparent; }
+  #btc { font-size:16px; }
+  /* the countdown ring */
+  #ring { width:30px; height:30px; flex:none; transform:rotate(-90deg); }
+  #ring .bg { stroke:rgba(255,255,255,.12); } #ring .fg { stroke:#ffb84d; transition:stroke-dashoffset .25s linear, stroke .3s; }
+  #ring.late .fg { stroke:#ff4d5e; }
+  .pill { background:rgba(8,12,22,.8); border-width:2px; font-size:15px; }
+  .pill.up { box-shadow:0 0 14px rgba(46,230,160,.45); } .pill.dn { box-shadow:0 0 14px rgba(255,77,94,.45); }
+  /* tabs: a floating glass bar with icons */
+  #tabs { gap:4px; padding:5px; margin:0 0 calc(env(safe-area-inset-bottom) + 6px); border-radius:18px;
+          background:rgba(255,255,255,.05); border:1px solid var(--line); -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px); }
+  #tabs button { background:transparent !important; box-shadow:none !important; color:var(--dim); font-size:12px;
+          letter-spacing:.6px; padding:6px 2px 5px; display:flex; flex-direction:column; align-items:center; gap:2px; border-radius:13px; }
+  #tabs button svg { width:20px; height:20px; }
+  #tabs button.on { background:linear-gradient(135deg,rgba(91,124,255,.35),rgba(122,92,255,.25)) !important; color:#fff;
+          box-shadow:inset 0 0 0 1px rgba(122,140,255,.45) !important; }
+  #tabs button.gear { flex:0 0 52px; font-size:12px; padding:6px 0 5px; }
+  #tabs button .dot { box-shadow:0 0 8px #2ee6a0; background:#2ee6a0; top:5px; right:14px; }
+  /* the toast */
+  #banner { border-radius:14px; -webkit-backdrop-filter:blur(16px); backdrop-filter:blur(16px);
+            box-shadow:0 12px 32px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.15); }
+  /* CALL tab */
+  .side button { font-size:16px; letter-spacing:.5px; }
+  table.orders td.n { color:#5b8cff; font-weight:800; }
+  .profit { text-shadow:0 0 10px currentColor; }
+  /* scalp pad */
+  .scalpbtns button { font-size:28px; border-radius:22px; letter-spacing:1px; }
+  .scalpbtns button.green { background:radial-gradient(120% 90% at 30% 20%,#3cf5b0,#0b9a62 70%); }
+  .scalpbtns button.red { background:radial-gradient(120% 90% at 30% 20%,#ff8a8a,#c81e44 70%); }
+  .seg { background:rgba(255,255,255,.06); box-shadow:inset 0 0 0 1px var(--line); border-radius:11px; }
+  .seg button { background:transparent !important; box-shadow:none !important; }
+  .seg button.on { background:linear-gradient(135deg,#5b8cff,#7a5cff) !important; }
+  /* windows */
+  .win { border-radius:8px; padding:0 6px; }
+  .win:nth-child(odd) { background:rgba(255,255,255,.035); }
+  .win .a { font-size:12px; }
+  .win .a.pos { text-shadow:0 0 8px rgba(46,230,160,.7); } .win .a.neg { text-shadow:0 0 8px rgba(255,77,94,.7); }
+  /* settings */
+  .sh { color:#7f8ba3; font-weight:700; }
+  .tg.on { background:linear-gradient(135deg,#22e39a,#0ea66b); box-shadow:0 4px 12px rgba(22,196,127,.3); }
+  .tg.offb { background:rgba(255,255,255,.08); color:#c9d1de; }
+  .ib { border-color:#6f7d96; color:#9fb0cc; }
+  .srow + .srow { border-top:1px solid rgba(255,255,255,.04); }
+  @media (max-height: 700px) {            /* small phones (iPhone SE): words-only tabs so everything still fits */
+    #tabs button svg { display:none; } #tabs button { padding:9px 2px; } #tabs button.gear { padding:9px 0; }
+    .card { padding:7px 9px; } #main, .page { gap:5px; } }
 </style>
 </head>
 <body>
@@ -114,7 +191,7 @@
   <div id="topgap" class="dim"><span id="conn">connecting…</span></div>
   <div class="card">
     <div class="head"><div><select id="coin" onchange="setCoin(this.value)" aria-label="Coin"></select>
-      <b id="win">-</b></div><div class="row"><span id="mv" class="pill"></span><div class="big" id="left">-</div></div></div>
+      <b id="win">-</b></div><div class="row"><span id="mv" class="pill"></span><svg id="ring" viewBox="0 0 36 36"><circle class="bg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2"/><circle class="fg" id="ringfg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="0"/></svg><div class="big" id="left">-</div></div></div>
     <div class="head"><div><span id="coinLbl">BTC</span> <b id="btc">-</b></div><div id="dist" class="dim">-</div></div>
     <div class="dim" id="book">-</div>
   </div>
@@ -199,10 +276,10 @@
   </div>
 
   <div id="tabs">
-    <button id="tbCall" onclick="tab('Call')">CALL<span class="dot" id="dotCall"></span></button>
-    <button id="tbScalp" onclick="tab('Scalp')">SCALP<span class="dot" id="dotScalp"></span></button>
-    <button id="tbWins" onclick="tab('Wins')">WINDOWS</button>
-    <button id="tbSet" class="gear" onclick="tab('Set')" aria-label="Settings">⚙︎</button>
+    <button id="tbCall" onclick="tab('Call')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg>CALL<span class="dot" id="dotCall"></span></button>
+    <button id="tbScalp" onclick="tab('Scalp')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>SCALP<span class="dot" id="dotScalp"></span></button>
+    <button id="tbWins" onclick="tab('Wins')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="12" width="4" height="9" rx="1"/><rect x="10" y="7" width="4" height="14" rx="1"/><rect x="17" y="3" width="4" height="18" rx="1"/></svg>WINDOWS</button>
+    <button id="tbSet" class="gear" onclick="tab('Set')" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>SET</button>
   </div>
 </div>
 
@@ -271,8 +348,13 @@ async function api(path, body) {
 let bTimer = null;
 function hideBanner() { $("banner").style.display = "none"; }
 function banner(status, head, msgs) {
-  const c = {confirmed: "#1e8e3e", not_sold: "#c5221f", partly_sold: "#e37400", refused: "#c5221f",
-             expired: "#c5221f", no_answer: "#c5221f", sending: "#5f6368", info: "#3c4043"}[status] || "#5f6368";
+  const c = {confirmed: "linear-gradient(135deg,rgba(22,196,127,.92),rgba(11,140,90,.92))",
+             not_sold: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
+             partly_sold: "linear-gradient(135deg,rgba(255,159,28,.92),rgba(220,110,10,.92))",
+             refused: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
+             expired: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
+             no_answer: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
+             sending: "rgba(40,48,68,.92)", info: "linear-gradient(135deg,rgba(45,58,92,.95),rgba(40,34,80,.95))"}[status] || "rgba(40,48,68,.92)";
   const b = $("banner"); b.style.display = "block"; b.style.background = c;
   b.innerHTML = head + (msgs && msgs.length ? `<small>${msgs.join(" | ").replace(/</g, "&lt;")}</small>` : "");
   clearTimeout(bTimer);                 // good news fades quickly, problems stay longer; tap to close
@@ -418,6 +500,9 @@ function tick() {
   const l = Math.max(0, Math.floor(S.close - (Date.now() / 1000 + CLK)));
   const t = `${Math.floor(l / 60)}:${String(l % 60).padStart(2, "0")}`;
   if ($("left").textContent !== t) $("left").textContent = t;
+  const fr = Math.max(0, Math.min(1, (S.close - (Date.now() / 1000 + CLK)) / 900));    // the ring: time left
+  $("ringfg").setAttribute("stroke-dashoffset", String(Math.round((1 - fr) * 1000) / 10));
+  $("ring").classList.toggle("late", l < 60);
 }
 setInterval(tick, 200);
 // ---- settings (12-03): limits, insurance, reversals, scalping - straight into config.json on your PC
