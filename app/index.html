@@ -400,6 +400,21 @@ function updateTp(i) {
   const d = $("d" + i).value.trim(), p = $("p" + i).value.trim(), x = $("x" + i).value.trim();
   if (!d && !p) { banner("refused", "NOT SENT", [`row ${i + 1} is empty - nothing to update`]); return; }
   let k = 0; for (let j = 0; j <= i; j++) if ($("d" + j).value.trim() || $("p" + j).value.trim()) k++;
+  // 12-03 16:17: a changed price or $ changes the working order itself (CALL SET) - the bid is moved
+  const cl = S && S.call, L = (cl && !cl.cancelled && !cl.cashed && !cl.settled && cl.legs) || [];
+  const leg = L[k - 1], dv = parseFloat(d), pc = cents(p);
+  const changed = !leg || Math.abs(dv - leg.dollars) > 1e-9 || pc == null || Math.abs(pc / 100 - leg.price) > 1e-9;
+  if (changed) {
+    if (!cl || !L.length) { banner("refused", "NOT SENT", ["no CALL working - use SEND CALL"]); return; }
+    if (k > L.length + 1) { banner("refused", "NOT SENT", [`the CALL has ${L.length} order${L.length > 1 ? "s" : ""} - fill row ${L.length + 1} first`]); return; }
+    if (!(dv > 0)) { banner("refused", "NOT SENT", [`row ${i + 1}: spend $ must be a number over 0`]); return; }
+    if (pc == null) { banner("refused", "NOT SENT", [`row ${i + 1}: price must be 1-99c`]); return; }
+    const per = S.limits.order; if (per && dv > per + 1e-9) { banner("refused", "NOT SENT", [`$${dv} is over the $${per} per-order limit`]); return; }
+    let tp = " TP OFF";
+    if (x) { const xc = cents(x); if (xc == null || xc <= pc) { banner("refused", "NOT SENT", [`row ${i + 1}: cash out must be over the ${pc}c price`]); return; }
+      tp = ` TP${(xc / 100).toFixed(2)}`; }
+    return cmd(`CALL SET ${k} ${(pc / 100).toFixed(2)} $${dv.toFixed(2)}${tp}`, `change order ${k}`);
+  }
   if (!x) return cmd(`CALL TP ${k} OFF`, `update order ${k}`);
   const c = cents(x); if (c == null) { banner("refused", "NOT SENT", ["cash out must be 1-99c"]); return; }
   cmd(`CALL TP ${k} ${(c / 100).toFixed(2)}`, `update order ${k}`);
