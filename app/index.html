@@ -232,6 +232,30 @@
     #tabs .trow button svg { display:none !important; } #tabs .trow button { padding:7px 2px !important; }
     #tabs button.setrow { padding:2px 0 !important; font-size:10px; } #tabs button.setrow svg { width:12px !important; height:12px !important; }
   }
+
+  /* 12-03 21:49 the owner's iPhone (393 x 792 inside the app) had to scroll on CALL. The screen now
+     measures itself: if any page would scroll it steps down one size at a time (fit1 = the short-
+     phone layout, fit2 = the small-phone layout, fit3 = slimmer order rows) until it fits. */
+  html.fit1 .bk { padding:3px 8px; }
+  html.fit1 .bk b { font-size:17px; }
+  html.fit1 .book { margin-top:4px; }
+  html.fit1 #ring { width:26px; height:26px; }
+  html.fit1 .big { font-size:22px; }
+  html.fit1 .side button { padding:9px 8px; }
+  html.fit1 #tabs { padding:3px !important; gap:3px; }
+  html.fit1 #tabs .trow { gap:3px; }
+  html.fit1 #tabs .trow button svg { display:none !important; }
+  html.fit1 #tabs .trow button { padding:7px 2px !important; }
+  html.fit1 #tabs button.setrow { padding:2px 0 !important; font-size:10px; }
+  html.fit1 #tabs button.setrow svg { width:12px !important; height:12px !important; }
+  html.fit2 #tabs button svg { display:none; }
+  html.fit2 #tabs button { padding:9px 2px; }
+  html.fit2 #tabs button.gear { padding:9px 0; }
+  html.fit2 .card { padding:7px 9px; }
+  html.fit2 #main, html.fit2 .page { gap:5px; }
+  html.fit3 table.orders td { padding-top:1px !important; padding-bottom:1px !important; }
+  html.fit3 input { padding-top:5px; padding-bottom:5px; } html.fit3 .card { padding:6px 9px; }
+  html.fit3 #main, html.fit3 .page { gap:4px; } html.fit3 .side button { padding:7px 8px; }
 </style>
 </head>
 <body>
@@ -445,7 +469,19 @@ function moveHL(instant) {                                   // the highlight sl
   h.style.transform = `translate(${q.left - r.left - tb.clientLeft}px, ${q.top - r.top - tb.clientTop}px)`;
   document.documentElement.style.setProperty("--tabsH", Math.max(0, innerHeight - r.top + 4) + "px");
 }
-addEventListener("resize", () => moveHL(true));
+addEventListener("resize", () => { FIT = 0; fit(); moveHL(true); });
+let FIT = 0;
+function overflow() {                                        // the most any of the three pages would scroll
+  return Math.max(...STRIPTABS.map(x => { const p = $("pg" + x); return p.scrollHeight - p.clientHeight; }),
+                  document.scrollingElement.scrollHeight - innerHeight);
+}
+function fit() {                                             // step down a size until nothing has to scroll
+  const h = document.documentElement;
+  if (!FIT) { h.classList.remove("fit1", "fit2", "fit3"); }
+  while (FIT < 3 && overflow() > 0) { FIT++; h.classList.add("fit" + FIT); }
+  moveHL(true);
+}
+setInterval(() => { if (overflow() > 0) fit(); }, 1000);   // new text (a long message, a 2nd line) - fit again
 const HEAD = {confirmed: "CONFIRMED", not_sold: "NOT SOLD – still holding, riding to settlement",
   partly_sold: "PARTLY SOLD – the rest rides to settlement", refused: "REFUSED",
   expired: "NOT ACTED ON – too old", no_answer: "NO ANSWER – is the bot running?"};
@@ -924,7 +960,8 @@ function render(s) {
     if (mode === "tap") { const b = o.side === "YES" ? $("sUp") : $("sDown"); b.textContent = "SELL"; }
   } else { $("sUp").textContent = "▲ UP"; $("sDown").textContent = "▼ DOWN";
     const la = sc.last; $("scalpInfo").innerHTML = la ? `Last scalp: ${la.sold} of ${la.n} sold` + (la.pnl != null ? ` · <b class="${la.pnl >= 0 ? "pos" : "neg"}">${money(la.pnl)}</b>` : "") +
-      (la.left ? ` · ${la.left} riding` : "") + (la.how === "dead-man" ? " · sold by the safety cut-off" : "") : "no scalp yet"; }
+      (la.left ? ` · ${la.left} riding` : "") + (la.how === "dead-man" ? " · sold by the safety cut-off" : la.how === "auto-close" ? " · cashed out before the window closed"
+      : la.how === "closed" ? " · window closed before it sold – settles at Kalshi" : "") : "no scalp yet"; }
   $("wins").innerHTML = (s.windows || []).map(w => `<div class="win"><span class="t">${hm(w.close - 900)}–${hm(w.close)}</span>
     <span class="a ${w.result === "yes" ? "pos" : "neg"}">${w.result === "yes" ? "▲" : "▼"}</span>
     <span class="v ${w.result === "yes" ? "pos" : "neg"}">${w.diff == null ? "" : moneyP(w.diff)}</span></div>`).join("");
@@ -1018,7 +1055,7 @@ function start() {
 }
 $("coin").innerHTML = COINS.map(c => `<option value="${c}">${c}</option>`).join(""); $("coin").value = COIN;
 $("coinLbl").textContent = COIN;
-buildRows(); setSide("UP"); setMode(mode); tab(localStorage.getItem("calldesk_tab") || "Call"); moveHL(true); addEventListener("load", () => moveHL(true)); setTimeout(() => moveHL(true), 400);
+buildRows(); setSide("UP"); setMode(mode); tab(localStorage.getItem("calldesk_tab") || "Call"); fit(); moveHL(true); addEventListener("load", () => moveHL(true)); setTimeout(() => moveHL(true), 400);
 wireScalp($("sUp"), "UP"); wireScalp($("sDown"), "DOWN");
 document.querySelectorAll("#rng button").forEach(b => b.onclick = () => setRange(+b.dataset.r)); setRange(RANGE);
 start();
