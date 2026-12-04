@@ -1111,13 +1111,19 @@ function drawStrip(cv, d, now, strike) {
   g.shadowColor = `rgba(${rgb},.55)`; g.shadowBlur = 8 * u; g.lineWidth = 2.2 * u; g.lineJoin = "round"; g.lineCap = "round";
   g.strokeStyle = sg; path(); g.stroke(); g.shadowBlur = 0;
   // the day's high and low, marked where they happened
+  const open_ = C[0][3], up_ = d.last >= open_;
+  g.font = `700 ${Math.round(11 * u)}px -apple-system, "Segoe UI", Roboto, sans-serif`;
+  const PILL = {w: g.measureText((up_ ? "▲ " : "▼ ") + Math.abs((d.last - open_) / open_ * 100).toFixed(2) + "% 24h").width + 14 * u + 2 * u, h: 18 * u};
   const mark = (t, p, col, lbl, below) => {
     if (t == null) return; const mx = X(t + 150), my = Y(p);
     g.fillStyle = `rgba(${col},1)`; g.beginPath(); g.arc(mx, my, 3.2 * u, 0, 7); g.fill();
     g.strokeStyle = "rgba(10,14,24,.9)"; g.lineWidth = 1.5 * u; g.stroke();
     g.font = `700 ${Math.round(9.5 * u)}px -apple-system, "Segoe UI", Roboto, sans-serif`;
     const tw = g.measureText(lbl).width; let lx = mx + 6 * u; if (lx + tw > endX - 30 * u) lx = mx - 6 * u - tw;
-    g.fillStyle = `rgba(${col},.95)`; g.textAlign = "left"; g.fillText(lbl, lx, below ? my + 12 * u : my + 3.5 * u);
+    let ly = below ? my + 12 * u : my + 3.5 * u;
+    if (ly - 10 * u < PILL.h + 2 * u && lx < PILL.w + 4 * u) lx = PILL.w + 6 * u;   // never under the 24h pill
+    if (lx + tw > W - 70 * u && ly < 22 * u) ly = Math.max(ly, 30 * u);           // nor under "% of range"
+    g.fillStyle = `rgba(${col},.95)`; g.textAlign = "left"; g.fillText(lbl, lx, ly);
   };
   const hm12 = t => { const z = new Date(t * 1000), h = z.getHours(); return (h % 12 || 12) + ":" + String(z.getMinutes()).padStart(2, "0") + (h < 12 ? "a" : "p"); };
   mark(hiT, ch_, "92,240,140", "▲ " + hm12(hiT), true);
