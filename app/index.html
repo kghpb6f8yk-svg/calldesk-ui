@@ -51,6 +51,11 @@
   /* one screen, no scrolling: header on top, the page in the middle, tabs at the bottom */
   #main { height:100%; display:none; flex-direction:column; gap:6px; }
   #main > #topgap { margin-bottom:-6px; }
+  #bal { color:#e8ecff; font-weight:700; cursor:pointer; white-space:nowrap; }
+  #bal:not(:empty)::before { content:"·"; color:var(--dim); font-weight:400; margin:0 6px; }
+  #bal i { font-style:normal; color:#8fd8ff; }
+  #balBox .bx { display:flex; justify-content:space-between; align-items:baseline; padding:3px 0; font-size:14px; }
+  #balBox .bx b { font-size:16px; } #balBox .bx.big b { font-size:22px; color:#fff; }
   #pages { flex:1; min-height:0; position:relative; }
   .page { position:absolute; inset:0; display:none; flex-direction:column; gap:6px; overflow-y:auto; }
   .page.on { display:flex; }
@@ -271,7 +276,7 @@
 <div id="banner" onclick="hideBanner()"></div>
 
 <div id="main">
-  <div id="topgap" class="dim"><span id="conn">connecting…</span>
+  <div id="topgap" class="dim"><span id="conn">connecting…</span><span id="bal" onclick="balInfo()"></span>
     <button id="upd" onclick="location.reload()">⟳ New screen – tap to load</button></div>
   <div class="card">
     <div class="head"><div><select id="coin" onchange="setCoin(this.value)" aria-label="Coin"></select>
@@ -339,6 +344,7 @@
 
     <!-- SETTINGS -->
     <div class="page" id="pgSet">
+      <div class="card" id="balBox" style="display:none"></div>
       <div class="card" id="setBox"></div>
       <div class="row">
         <button class="grow blue" id="setSave" onclick="saveSettings()">SAVE</button>
@@ -433,6 +439,30 @@ async function api(path, body) {
 }
 let bTimer = null;
 function hideBanner() { $("banner").style.display = "none"; }
+// 12-03 22:28 the owner: Kalshi balances in the app. The PC reads /portfolio/balance every 10 s
+// while a phone is watching; the cash is on the top line (tap it for the breakdown) and in Settings.
+let BAL = null;
+const usd = v => "$" + Number(v).toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+function showBal(b) {
+  BAL = b || null;
+  $("bal").innerHTML = b ? `<i>Kalshi</i> ${usd(b.cash)}` : "";
+  const box = $("balBox");
+  if (!b) { box.style.display = "none"; return; }
+  const sh = Object.entries(b.shards || {});
+  box.style.display = "block";
+  box.innerHTML = `<h2 style="margin-bottom:4px">Kalshi balance</h2>
+    <div class="bx big"><span class="dim">Cash</span><b>${usd(b.cash)}</b></div>` +
+    (b.positions != null ? `<div class="bx"><span class="dim">In open positions</span><b>${usd(b.positions)}</b></div>
+    <div class="bx"><span class="dim">Total</span><b>${usd(b.cash + b.positions)}</b></div>` : "") +
+    (sh.length > 1 ? sh.map(([k, v]) => `<div class="bx"><span class="dim">Shard ${k}</span><span>${usd(v)}</span></div>`).join("") : "");
+}
+function balInfo() {
+  const b = BAL; if (!b) return;
+  const sh = Object.entries(b.shards || {});
+  banner("info", "Kalshi balance: " + usd(b.cash) + " cash",
+    (b.positions != null ? ["In open positions " + usd(b.positions), "Total " + usd(b.cash + b.positions)] : [])
+      .concat(sh.length > 1 ? sh.map(([k, v]) => "Shard " + k + " " + usd(v)) : []));
+}
 function banner(status, head, msgs) {
   const c = {confirmed: "linear-gradient(135deg,rgba(22,196,127,.92),rgba(11,140,90,.92))",
              not_sold: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
@@ -950,6 +980,7 @@ function render(s) {
   S = s;
   maybeReload(s);
   $("conn").textContent = "live · " + new Date().toLocaleTimeString();
+  showBal(s.balance);
   $("win").textContent = `${hm(s.close - 900)}–${hm(s.close)}`;
   CLK = s.now - Date.now() / 1000; tick();
   noteGap(); G.btc.set(s.btc || null);
