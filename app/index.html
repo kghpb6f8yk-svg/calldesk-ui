@@ -191,12 +191,47 @@
   .legend i { display:inline-block; width:12px; height:3px; border-radius:2px; margin-left:4px; }
   .legend .lk { background:#ffb84d; box-shadow:0 0 6px #ffb84d; }
   .legend .lc { background:linear-gradient(90deg,#8b95a7,#2ee6a0 50%,#ff4d5e); }
+
+  /* 12-03 21:12 the owner: the highlighted box SLIDES to the tab you pick and the screen slides with
+     it; SETTINGS sits under the three tabs - the highlight slides down to it and the settings menu
+     is pulled down from the top of the screen. */
+  #pages { overflow:hidden; }
+  .page { display:flex !important; visibility:hidden; will-change:transform;
+          transition:transform .36s cubic-bezier(.22,.8,.24,1), visibility 0s linear .36s; }
+  .page.on { visibility:visible; transition:transform .36s cubic-bezier(.22,.8,.24,1), visibility 0s; }
+  #pgSet { position:fixed; left:8px; right:8px; top:0; bottom:var(--tabsH, 120px); z-index:8;
+           padding:calc(env(safe-area-inset-top) + 10px) 10px 10px; border-radius:0 0 20px 20px;
+           transform:translateY(calc(-100% - 40px));
+           background:linear-gradient(180deg, rgba(14,19,32,.98), rgba(10,14,24,.98)); border:1px solid var(--line); border-top:0;
+           box-shadow:0 18px 40px rgba(0,0,0,.6);
+           transition:transform .42s cubic-bezier(.2,.9,.25,1.04) .12s, visibility 0s linear .54s; }
+  #pgSet.on { transform:translateY(0); transition:transform .42s cubic-bezier(.2,.9,.25,1.04) .12s, visibility 0s; }
+  #pgSet::after { content:""; display:block; width:44px; height:5px; border-radius:3px; background:rgba(255,255,255,.25);
+           margin:8px auto 0; flex:none; }
+  #tabs { position:relative; flex-direction:column; gap:4px; }
+  #tabs .trow { display:flex; gap:4px; position:relative; z-index:1; }
+  #tabs .trow button { flex:1; }
+  #tabs button { position:relative; z-index:1; }
+  #tabs button.on { background:transparent !important; box-shadow:none !important; color:#fff; }
+  #hl { position:absolute; left:0; top:0; width:0; height:0; z-index:0; border-radius:13px; pointer-events:none;
+        background:linear-gradient(135deg,rgba(91,124,255,.45),rgba(122,92,255,.32));
+        box-shadow:inset 0 0 0 1px rgba(122,140,255,.55), 0 4px 14px rgba(91,124,255,.25);
+        transition:transform .36s cubic-bezier(.22,.8,.24,1), width .36s cubic-bezier(.22,.8,.24,1), height .36s cubic-bezier(.22,.8,.24,1); }
+  #hl.instant { transition:none; }
+  #tabs button.setrow { flex:none; flex-direction:row !important; justify-content:center; align-items:center; gap:6px !important;
+        padding:6px 0 !important; font-size:11px; letter-spacing:1px; }
+  #tabs button.setrow svg { width:15px !important; height:15px !important; display:block !important; margin:0 !important; }
   @media (max-height: 760px) {            /* shorter phones: the same tiles, a little tighter */
     .bk { padding:3px 8px; } .bk b { font-size:17px; } .book { margin-top:4px; }
     #ring { width:26px; height:26px; } .big { font-size:22px; } .side button { padding:9px 8px; } }
   @media (max-height: 700px) {            /* small phones (iPhone SE): words-only tabs so everything still fits */
     #tabs button svg { display:none; } #tabs button { padding:9px 2px; } #tabs button.gear { padding:9px 0; }
     .card { padding:7px 9px; } #main, .page { gap:5px; } }
+  @media (max-height: 760px) {   /* short phones: the extra SETTINGS row must not push anything off screen */
+    #tabs { padding:3px !important; gap:3px; } #tabs .trow { gap:3px; }
+    #tabs .trow button svg { display:none !important; } #tabs .trow button { padding:7px 2px !important; }
+    #tabs button.setrow { padding:2px 0 !important; font-size:10px; } #tabs button.setrow svg { width:12px !important; height:12px !important; }
+  }
 </style>
 </head>
 <body>
@@ -301,11 +336,11 @@
     </div>
   </div>
 
-  <div id="tabs">
+  <div id="tabs"><span id="hl"></span><div class="trow">
     <button id="tbCall" onclick="tab('Call')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg>CALL<span class="dot" id="dotCall"></span></button>
     <button id="tbScalp" onclick="tab('Scalp')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>SCALP<span class="dot" id="dotScalp"></span></button>
-    <button id="tbWins" onclick="tab('Wins')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="12" width="4" height="9" rx="1"/><rect x="10" y="7" width="4" height="14" rx="1"/><rect x="17" y="3" width="4" height="18" rx="1"/></svg>WINDOWS</button>
-    <button id="tbSet" class="gear" onclick="tab('Set')" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>SET</button>
+    <button id="tbWins" onclick="tab('Wins')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="12" width="4" height="9" rx="1"/><rect x="10" y="7" width="4" height="14" rx="1"/><rect x="17" y="3" width="4" height="18" rx="1"/></svg>WINDOWS</button></div>
+    <button id="tbSet" class="setrow" onclick="tab(TAB === 'Set' ? LASTTAB : 'Set')" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>SETTINGS</span></button>
   </div>
 </div>
 
@@ -388,12 +423,29 @@ function banner(status, head, msgs) {
   if (status !== "sending") bTimer = setTimeout(hideBanner, status === "confirmed" ? 4000 : 12000);
 }
 const TABS = ["Call", "Scalp", "Wins", "Set"];
+let TAB = "Call", LASTTAB = "Call";
+const STRIPTABS = ["Call", "Scalp", "Wins"];
 function tab(t) {
   if (!TABS.includes(t)) t = "Call";
+  TAB = t; if (t !== "Set") LASTTAB = t;
   localStorage.setItem("calldesk_tab", t);
-  TABS.forEach(x => { $("pg" + x).classList.toggle("on", x === t); $("tb" + x).classList.toggle("on", x === t); });
+  const under = t === "Set" ? LASTTAB : t, ai = STRIPTABS.indexOf(under);
+  STRIPTABS.forEach((x, i) => { const p = $("pg" + x);       // the three pages sit side by side and slide to `under`
+    p.style.transform = `translateX(${(i - ai) * 104}%)`; p.classList.toggle("on", x === under); });
+  $("pgSet").classList.toggle("on", t === "Set");            // settings is pulled down from the top
+  TABS.forEach(x => $("tb" + x).classList.toggle("on", x === t));
+  moveHL();
   if (S) render(S);
 }
+function moveHL(instant) {                                   // the highlight slides to the chosen button
+  const tb = $("tabs"), b = $("tb" + TAB), h = $("hl"), r = tb.getBoundingClientRect(), q = b.getBoundingClientRect();
+  if (!q.width) return;
+  h.classList.toggle("instant", !!instant);
+  h.style.width = q.width + "px"; h.style.height = q.height + "px";
+  h.style.transform = `translate(${q.left - r.left - tb.clientLeft}px, ${q.top - r.top - tb.clientTop}px)`;
+  document.documentElement.style.setProperty("--tabsH", Math.max(0, innerHeight - r.top + 4) + "px");
+}
+addEventListener("resize", () => moveHL(true));
 const HEAD = {confirmed: "CONFIRMED", not_sold: "NOT SOLD – still holding, riding to settlement",
   partly_sold: "PARTLY SOLD – the rest rides to settlement", refused: "REFUSED",
   expired: "NOT ACTED ON – too old", no_answer: "NO ANSWER – is the bot running?"};
@@ -667,8 +719,8 @@ function strips() {                                       // the chart: ball and
   if (!STRIP) return;
   const R = Object.assign({}, STRIP.R, {delta: G.pnl.v});
   if (G.btc.v != null) R.last = G.btc.v;
-  if ($("strip").offsetParent) drawStrip($("strip"), R, STRIP.now, STRIP.strike);
-  if ($("strip2").offsetParent) drawScalp($("strip2"));
+  if (TAB === "Wins") drawStrip($("strip"), R, STRIP.now, STRIP.strike);
+  if (TAB === "Scalp") drawScalp($("strip2"));
 }
 
 // ---- the scalp chart (12-03 17:53 the owner): "Coinbase's chart jumps up and down where Kalshi's
@@ -809,7 +861,7 @@ function drawScalp(cv) {
 }
 function frame() {                                       // the scalp chart ~30 frames a second (15M / 1H: 20)
   G.btc.step(); G.pnl.step();
-  const every = $("strip2").offsetParent ? (RANGE > 300 ? 50 : 33) : 100;
+  const every = TAB === "Scalp" ? (RANGE > 300 ? 50 : 33) : 100;
   if (performance.now() - stripAt > every) strips();
   requestAnimationFrame(frame); }
 requestAnimationFrame(frame);
@@ -966,7 +1018,7 @@ function start() {
 }
 $("coin").innerHTML = COINS.map(c => `<option value="${c}">${c}</option>`).join(""); $("coin").value = COIN;
 $("coinLbl").textContent = COIN;
-buildRows(); setSide("UP"); setMode(mode); tab(localStorage.getItem("calldesk_tab") || "Call");
+buildRows(); setSide("UP"); setMode(mode); tab(localStorage.getItem("calldesk_tab") || "Call"); moveHL(true); addEventListener("load", () => moveHL(true)); setTimeout(() => moveHL(true), 400);
 wireScalp($("sUp"), "UP"); wireScalp($("sDown"), "DOWN");
 document.querySelectorAll("#rng button").forEach(b => b.onclick = () => setRange(+b.dataset.r)); setRange(RANGE);
 start();
