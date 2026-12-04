@@ -347,7 +347,7 @@
         <button id="sUp" class="green">▲ UP</button>
         <button id="sDown" class="red">▼ DOWN</button>
       </div>
-      <div class="hint" id="scalpHint">Hold to buy, let go to sell. If the app loses touch with your PC for 2 s, the bot sells.</div>
+      <div class="hint" id="scalpHint">Hold to buy, let go to sell. If the app loses touch with your PC for a few seconds, the bot sells.</div>
     </div>
 
     <!-- SETTINGS -->
@@ -418,8 +418,8 @@ function setSide(s) { side = s; $("bUp").className = "grow " + (s === "UP" ? "gr
   $("bDown").className = "grow " + (s === "DOWN" ? "red" : "off"); }
 function setMode(m) { mode = m; localStorage.setItem("calldesk_mode", m);
   $("mHold").className = m === "hold" ? "on" : ""; $("mTap").className = m === "tap" ? "on" : "";
-  $("scalpHint").textContent = m === "hold" ? "Hold to buy, let go to sell. If the app loses touch with your PC for 2 s, the bot sells."
-    : "Tap to buy, tap again to sell. Keep the app open: if it closes or loses touch for 2 s, the bot sells."; }
+  $("scalpHint").textContent = m === "hold" ? "Hold to buy, let go to sell. If the app loses touch with your PC for a few seconds, the bot sells."
+    : "Tap to buy, tap again to sell. Keep the app open: if it closes or loses touch for a few seconds, the bot sells."; }
 
 function buildRows() {
   const tb = $("rows"); tb.innerHTML = "";
@@ -623,7 +623,7 @@ async function scalpStop() {
   if (r) banner(r.status, r.status === "confirmed" ? "SOLD" : r.status === "selling" ? "SELLING – trying again every second"
     : r.status === "partly_sold" && /still selling/.test(r.msg || "") ? "PARTLY SOLD – still selling the rest"
     : (HEAD[r.status] || r.status), [r.msg]);
-  else banner("no_answer", "NO CONNECTION – the bot sells by itself in 2 s");
+  else banner("no_answer", "NO CONNECTION – the bot sells by itself in a few seconds");
 }
 function wireScalp(btn, s) {
   const down = e => { e.preventDefault();
