@@ -617,8 +617,10 @@ async function scalpStart(s) {
   return starting;
 }
 async function scalpStop() {
+  banner("sending", "SCALP – selling…");
   if (starting) { const st = await starting; starting = null; if (st !== "confirmed") return; }
-  const r = await api("/api/scalp", {action: "stop"}).catch(() => null);
+  // 12-04: the phone says when it sent the sell, so the PC can log how long the trip took
+  const r = await api("/api/scalp", {action: "stop", sent: Date.now() / 1000 + CLK}).catch(() => null);
   beats(false);
   if (r) banner(r.status, r.status === "confirmed" ? "SOLD" : r.status === "selling" ? "SELLING – trying again every second"
     : r.status === "partly_sold" && /still selling/.test(r.msg || "") ? "PARTLY SOLD – still selling the rest"
