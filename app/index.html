@@ -677,9 +677,12 @@ function strips() {                                       // the chart: ball and
 // that fades to gray, and when it goes down a streak of red that fades to gray. Live, 5m, 15m, 1hr"
 let RANGE = [120, 300, 900, 3600].includes(+localStorage.getItem("calldesk_rng")) ? +localStorage.getItem("calldesk_rng") : 120;
 let HIST = [], HISTCOIN = null;                          // [[t, price]] - Coinbase, 1 s apart, up to an hour
+let TIPAT = 0;                                           // when the newest price arrived (performance.now)
 function liveAdd(pts) {
   const last = HIST.length ? HIST[HIST.length - 1][0] : 0;
-  pts.forEach(p => { if (p[0] > last + 0.01) HIST.push(p); });
+  let added = false;
+  pts.forEach(p => { if (p[0] > last + 0.01) { HIST.push(p); added = true; } });
+  if (added) TIPAT = performance.now();
   const cut = (Date.now() / 1000 + CLK) - 3700;
   if (HIST.length && HIST[0][0] < cut) HIST = HIST.filter(p => p[0] >= cut);
 }
@@ -703,29 +706,60 @@ function avg60(pts) {                                    // Kalshi's way: the me
   return out;
 }
 function mixRGB(a, b, f) { return a.map((v, i) => Math.round(v + (b[i] - v) * f)); }
+// 12-03 20:51 "Is there a way to make the charts smoother? Also the one hour chart looks weird":
+// curves instead of corners, the newest step grows in over the second instead of appearing at once,
+// the price scale eases instead of jumping, 30 frames a second, and a chart with less history than
+// its range (just after a restart) spreads what it has across the width and says how much it is.
+const SC = {lo: null, hi: null, r: null};
+function curve(g, pts, x, y) {                           // a smooth line through the points
+  if (pts.length < 2) return;
+  g.moveTo(x(pts[0][0]), y(pts[0][1]));
+  for (let i = 1; i < pts.length - 1; i++) {
+    const mx = (x(pts[i][0]) + x(pts[i + 1][0])) / 2, my = (y(pts[i][1]) + y(pts[i + 1][1])) / 2;
+    g.quadraticCurveTo(x(pts[i][0]), y(pts[i][1]), mx, my);
+  }
+  const e = pts[pts.length - 1]; g.lineTo(x(e[0]), y(e[1]));
+}
+function grow(pts, f) {                                  // the last step drawn only part-way (f: 0-1)
+  if (pts.length < 2 || f >= 1) return pts;
+  const a = pts[pts.length - 2], b = pts[pts.length - 1];
+  return pts.slice(0, -1).concat([[a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]]);
+}
 function drawScalp(cv) {
   const dpr = window.devicePixelRatio || 1, cw = Math.round(cv.clientWidth * dpr), ch = Math.round(cv.clientHeight * dpr);
   if (cw < 10 || ch < 10) return;
   if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
   const g = cv.getContext("2d"), W = cw, H = ch, k = dpr;
   g.clearRect(0, 0, W, H);
-  const now = Date.now() / 1000 + CLK, t0 = now - RANGE;
+  const now = Date.now() / 1000 + CLK;
+  let t0 = now - RANGE;
   const all = HIST.filter(p => p[0] >= t0 - 61);
   let raw = all.filter(p => p[0] >= t0);
+  let partial = "";
+  if (raw.length > 1 && raw[0][0] > t0 + RANGE * 0.1) {  // not a full range yet: use what there is
+    t0 = raw[0][0]; const m = Math.max(1, Math.round((now - t0) / 60));
+    partial = `last ${m} min - fills in as it runs`; }
+  const span = now - t0;
   const step = RANGE / 600;                              // at most ~600 steps drawn (15M / 1H)
   if (step > 1.01 && raw.length > 600) { const r2 = []; let nb = -1;
     raw.forEach(p => { const b = Math.floor(p[0] / step); if (b !== nb) { r2.push(p); nb = b; } else r2[r2.length - 1] = p; });
     raw = r2; }
   if (raw.length < 2) { g.fillStyle = "#8b95a7"; g.font = `${12 * k}px -apple-system, sans-serif`;
     g.fillText(HIST.length ? "collecting prices…" : "waiting for prices…", 10 * k, H / 2); return; }
-  const smooth = avg60(all).filter(p => p[0] >= t0);
+  let smooth = avg60(all).filter(p => p[0] >= t0);
+  const f = Math.min(1, (performance.now() - TIPAT) / 1000 / Math.max(0.5, Math.min(2, GAP.avg)));
+  raw = grow(raw, f); smooth = grow(smooth, f);
   let lo = Infinity, hi = -Infinity;
   raw.concat(smooth).forEach(p => { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); });
   const strike = S && S.strike;
   if (strike && strike > lo - (hi - lo) * 0.6 && strike < hi + (hi - lo) * 0.6) { lo = Math.min(lo, strike); hi = Math.max(hi, strike); }
   if (hi - lo < 1e-9) { hi += 0.5; lo -= 0.5; }
+  const m = (hi - lo) * 0.08; lo -= m; hi += m;          // a little air above and below
+  if (SC.r !== RANGE + COIN || SC.lo == null) { SC.lo = lo; SC.hi = hi; SC.r = RANGE + COIN; }
+  else { SC.lo += (lo - SC.lo) * 0.12; SC.hi += (hi - SC.hi) * 0.12; }   // the scale eases, never jumps
+  lo = Math.min(SC.lo, lo); hi = Math.max(SC.hi, hi);
   const padT = 10 * k, padB = 10 * k, endX = W - 26 * k, padL = 2 * k;
-  const x = t => padL + (t - t0) / RANGE * (endX - padL);
+  const x = t => padL + (t - t0) / span * (endX - padL);
   const y = v => padT + (hi - v) / (hi - lo) * (H - padT - padB);
   // the strike: a dashed TARGET line
   if (strike && strike >= lo && strike <= hi) {
@@ -736,18 +770,26 @@ function drawScalp(cv) {
   // Coinbase, behind: each 1-second step green (up) or red (down), fading to gray as it ages
   const fade = RANGE * 0.3, GR = [46, 230, 160], RD = [255, 77, 94], GY = [107, 114, 128];
   g.lineCap = "round"; g.lineWidth = 1.6 * k;
-  for (let i = 1; i < raw.length; i++) {
+  const mid = (a, b) => [(x(a[0]) + x(b[0])) / 2, (y(a[1]) + y(b[1])) / 2];
+  for (let i = 1; i < raw.length; i++) {                 // midpoint to midpoint, curving through each price
     const a = raw[i - 1], b = raw[i], d = b[1] - a[1];
-    const f = Math.min(1, Math.max(0, (now - b[0]) / fade));
-    const c = d > 0 ? mixRGB(GR, GY, f) : d < 0 ? mixRGB(RD, GY, f) : GY;
-    g.strokeStyle = `rgba(${c[0]},${c[1]},${c[2]},${(0.95 - 0.55 * f).toFixed(2)})`;
-    g.beginPath(); g.moveTo(x(a[0]), y(a[1])); g.lineTo(x(b[0]), y(b[1])); g.stroke();
+    const fa = Math.min(1, Math.max(0, (now - b[0]) / fade));
+    const c = d > 0 ? mixRGB(GR, GY, fa) : d < 0 ? mixRGB(RD, GY, fa) : GY;
+    g.strokeStyle = `rgba(${c[0]},${c[1]},${c[2]},${(0.95 - 0.55 * fa).toFixed(2)})`;
+    const p0 = i > 1 ? mid(raw[i - 2], a) : [x(a[0]), y(a[1])];
+    const p1 = i < raw.length - 1 ? mid(a, b) : [x(b[0]), y(b[1])];
+    g.beginPath(); g.moveTo(p0[0], p0[1]);
+    if (i < raw.length - 1) g.quadraticCurveTo(x(a[0]), y(a[1]), p1[0], p1[1]);
+    else { const q = mid(a, b); g.quadraticCurveTo(x(a[0]), y(a[1]), q[0], q[1]); g.lineTo(p1[0], p1[1]); }
+    g.stroke();
   }
   // Kalshi's 60-second average, in front: smooth, glowing, with the ball at its end
   g.save(); g.shadowColor = "rgba(255,184,77,.65)"; g.shadowBlur = 8 * k;
   g.strokeStyle = "#ffb84d"; g.lineWidth = 3 * k; g.lineJoin = "round";
-  g.beginPath(); smooth.forEach((p, i) => i ? g.lineTo(x(p[0]), y(p[1])) : g.moveTo(x(p[0]), y(p[1]))); g.stroke();
+  g.beginPath(); curve(g, smooth, x, y); g.stroke();
   g.restore();
+  if (partial) { g.fillStyle = "rgba(139,149,167,.85)"; g.font = `${10 * k}px -apple-system, sans-serif`;
+    g.fillText(partial, padL + 4 * k, H - 4 * k); }
   const e = smooth[smooth.length - 1], bx = x(e[0]), by = y(e[1]);
   pulse = (pulse + 1) % 60;
   g.fillStyle = "rgba(255,184,77,.25)"; g.beginPath(); g.arc(bx, by, (9 + 2 * Math.sin(pulse / 60 * 6.283)) * k, 0, 7); g.fill();
@@ -765,7 +807,11 @@ function drawScalp(cv) {
     g.fillStyle = "#fff"; g.textBaseline = "middle"; g.fillText(txt, px + 9 * k, py + ph / 2 + k); g.textBaseline = "alphabetic";
   }
 }
-function frame() { G.btc.step(); G.pnl.step(); if (performance.now() - stripAt > 100) strips(); requestAnimationFrame(frame); }
+function frame() {                                       // the scalp chart ~30 frames a second (15M / 1H: 20)
+  G.btc.step(); G.pnl.step();
+  const every = $("strip2").offsetParent ? (RANGE > 300 ? 50 : 33) : 100;
+  if (performance.now() - stripAt > every) strips();
+  requestAnimationFrame(frame); }
 requestAnimationFrame(frame);
 function setCoin(c) {
   if (!COINS.includes(c)) c = "BTC";
