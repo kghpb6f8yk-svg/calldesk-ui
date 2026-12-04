@@ -255,6 +255,7 @@
   html.fit2 #main, html.fit2 .page { gap:5px; }
   html.fit3 table.orders td { padding-top:1px !important; padding-bottom:1px !important; }
   html.fit3 input { padding-top:5px; padding-bottom:5px; } html.fit3 .card { padding:6px 9px; }
+  html.fit3 #rows tr:has(> td.profit:empty) { display:none; }   /* the empty "profit" line under each order row */
   html.fit3 #main, html.fit3 .page { gap:4px; } html.fit3 .side button { padding:7px 8px; }
 </style>
 </head>
@@ -598,6 +599,23 @@ async function h24web() {
   } catch (e) { /* no luck: the Day numbers stay */ }
 }
 setInterval(h24web, 5000); setTimeout(h24web, 500);
+// 12-03 22:11 the owner: the 24hr card "looks ridiculous" - a 10-minute squiggle in a 24-hour box.
+// Now it draws the whole 24 hours: Coinbase's 5-minute candles (straight from the phone), plus the
+// live price at the end.
+let CANDLES = null, CANDLES_COIN = null, DRAWIN = 0;
+async function candles() {
+  const coin = COIN;
+  try {
+    const r = await fetch(`https://api.exchange.coinbase.com/products/${coin}-USD/candles?granularity=300`, {cache: "no-store"});
+    const j = await r.json();
+    if (!Array.isArray(j) || j.length < 12 || coin !== COIN) return;
+    const c = j.map(x => [+x[0], +x[1], +x[2], +x[3], +x[4]]).filter(x => x[4] > 0).sort((a, b) => a[0] - b[0]);
+    const end = c[c.length - 1][0];
+    if (CANDLES_COIN !== coin || !CANDLES) DRAWIN = performance.now();   // draw it in, left to right
+    CANDLES = c.filter(x => x[0] >= end - 86400 + 300); CANDLES_COIN = coin;
+  } catch (e) { /* no candles: the card falls back to the live trail */ }
+}
+setInterval(candles, 60000); setTimeout(candles, 600);
 let UI0 = null;
 function maybeReload(s) {           // a new shared screen: reload, but never mid-scalp or while typing
   if (!s.ui) return;
@@ -906,7 +924,7 @@ function setCoin(c) {
   if (c === COIN && S && (S.coin || "BTC") === c) return;
   COIN = c; localStorage.setItem("calldesk_coin", c); $("coin").value = c;
   $("coinLbl").textContent = c;
-  H24web = null; S = null; STRIP = null;                 // nothing of the last coin carries over
+  H24web = null; S = null; STRIP = null; CANDLES = null; candles();   // nothing of the last coin carries over
   G.btc.v = G.btc.to = null; G.pnl.v = G.pnl.to = null; G.btc.draw(null); G.pnl.draw(null);
   $("wins").innerHTML = ""; setBook(null, null, true);
   if (TOKEN) start();
@@ -979,11 +997,111 @@ function render(s) {
   $("dotCall").style.display = c && !c.cancelled && !c.settled ? "block" : "none";
   fillSettings(false);
   $("dotScalp").style.display = o ? "block" : "none";
+  if (overflow() > 0) fit();                             // new text pushed something off screen: fit again now
 }
 // Kalshi-style: a smooth line that fades in from the left, a soft gradient glow under it, and a soft
 // glowing ball at its end on the current price. Top = 24hr high (green line), bottom = 24hr low (red).
 let pulse = 0;
 function drawStrip(cv, d, now, strike) {
+  const C = CANDLES && CANDLES_COIN === COIN ? CANDLES : null;
+  if (!C) return drawStripOld(cv, d, now, strike);
+  const dpr = window.devicePixelRatio || 1, cw = Math.round(cv.clientWidth * dpr), ch = Math.round(cv.clientHeight * dpr);
+  if (cw < 10 || ch < 10) return;
+  if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+  const g = cv.getContext("2d"), W = cv.width, H = cv.height, u = dpr;
+  g.clearRect(0, 0, W, H);
+  if (!d || d.last == null) return;
+  const t1 = now, t0 = now - 86400, endX = W - 16 * u, top = 9 * u, bot = H - 15 * u;
+  // the range: Coinbase's 24hr high/low, widened to whatever the candles show
+  let hi = d.high, lo = d.low, hiT = null, loT = null, ch_ = -Infinity, cl_ = Infinity;
+  for (const [t, l, h] of C) { if (t < t0 - 300) continue; if (h > ch_) { ch_ = h; hiT = t; } if (l < cl_) { cl_ = l; loT = t; } }
+  hi = Math.max(hi || ch_, ch_, d.last); lo = Math.min(lo || cl_, cl_, d.last);
+  if (!(hi > lo)) { hi = d.last * 1.001; lo = d.last * 0.999; }
+  const X = t => Math.max(0, Math.min(endX, (t - t0) / 86400 * endX));
+  const Y = p => top + (hi - p) / (hi - lo) * (bot - top);
+  // the reveal: the line draws itself in over ~1 s when the card first gets its candles
+  const rv = Math.min(1, (performance.now() - DRAWIN) / 1100), ease = 1 - Math.pow(1 - rv, 3), clipX = ease * W;
+  // background: quarter lines and the clock every 6 hours
+  g.lineWidth = u; g.setLineDash([2 * u, 5 * u]); g.strokeStyle = "rgba(255,255,255,.07)";
+  for (const f of [.25, .5, .75]) { const yy = top + f * (bot - top); g.beginPath(); g.moveTo(0, yy); g.lineTo(W, yy); g.stroke(); }
+  g.setLineDash([]);
+  g.font = `600 ${Math.round(9.5 * u)}px -apple-system, "Segoe UI", Roboto, sans-serif`; g.textBaseline = "alphabetic";
+  const d0 = new Date(t0 * 1000); d0.setMinutes(0, 0, 0);
+  for (let t = d0.getTime() / 1000; t < t1; t += 3600) {
+    const hr = new Date(t * 1000).getHours(); if (t < t0 || hr % 6) continue;
+    const xx = X(t); g.strokeStyle = "rgba(255,255,255,.06)"; g.beginPath(); g.moveTo(xx, top - 4 * u); g.lineTo(xx, bot); g.stroke();
+    const lab = hr === 0 ? "12a" : hr === 12 ? "12p" : hr > 12 ? (hr - 12) + "p" : hr + "a";
+    g.fillStyle = "rgba(255,255,255,.32)"; g.textAlign = "center"; g.fillText(lab, Math.min(W - 12 * u, Math.max(10 * u, xx)), H - 3 * u);
+  }
+  // the 24h path: candle closes, then the live trail, ending on the price now
+  let pts = C.filter(c => c[0] >= t0 - 300).map(c => [X(c[0] + 300), Y(c[4])]);
+  const tail = (d.trail || []).filter(q => q[0] > C[C.length - 1][0] + 300).map(([t, p]) => [X(t), Y(p)]);
+  pts = pts.concat(tail); pts.push([endX, Y(d.last)]);
+  const open = C[0][3], chg = (d.last - open) / open * 100, up = d.last >= open;
+  const rgb = up ? "52,199,89" : "255,69,58";
+  g.save(); g.beginPath(); g.rect(0, 0, clipX, H); g.clip();
+  const path = () => { g.beginPath(); g.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length - 1; i++) { const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+      g.quadraticCurveTo(pts[i][0], pts[i][1], mx, my); }
+    g.lineTo(pts[pts.length - 1][0], pts[pts.length - 1][1]); };
+  // where it opened 24 hours ago: a dashed line, the area between the line and it shaded green above / red below
+  const yo = Y(open);
+  g.setLineDash([4 * u, 4 * u]); g.strokeStyle = "rgba(255,255,255,.22)"; g.lineWidth = u;
+  g.beginPath(); g.moveTo(0, yo); g.lineTo(endX, yo); g.stroke(); g.setLineDash([]);
+  for (const [above, col] of [[true, "52,199,89"], [false, "255,69,58"]]) {
+    g.save(); g.beginPath(); above ? g.rect(0, 0, W, yo) : g.rect(0, yo, W, H); g.clip();
+    path(); g.lineTo(endX, yo); g.lineTo(pts[0][0], yo); g.closePath();
+    const f = g.createLinearGradient(0, above ? top : bot, 0, yo);
+    f.addColorStop(0, `rgba(${col},.30)`); f.addColorStop(1, `rgba(${col},.02)`);
+    g.fillStyle = f; g.fill(); g.restore();
+  }
+  // the line: green where it is above the open, red below - with a soft glow
+  const sg = g.createLinearGradient(0, top, 0, bot), fo = Math.max(0.001, Math.min(.999, (yo - top) / (bot - top)));
+  sg.addColorStop(0, "#5cf08c"); sg.addColorStop(fo, "#5cf08c"); sg.addColorStop(fo, "#ff6b5e"); sg.addColorStop(1, "#ff6b5e");
+  g.shadowColor = `rgba(${rgb},.55)`; g.shadowBlur = 8 * u; g.lineWidth = 2.2 * u; g.lineJoin = "round"; g.lineCap = "round";
+  g.strokeStyle = sg; path(); g.stroke(); g.shadowBlur = 0;
+  // the day's high and low, marked where they happened
+  const mark = (t, p, col, lbl, below) => {
+    if (t == null) return; const mx = X(t + 150), my = Y(p);
+    g.fillStyle = `rgba(${col},1)`; g.beginPath(); g.arc(mx, my, 3.2 * u, 0, 7); g.fill();
+    g.strokeStyle = "rgba(10,14,24,.9)"; g.lineWidth = 1.5 * u; g.stroke();
+    g.font = `700 ${Math.round(9.5 * u)}px -apple-system, "Segoe UI", Roboto, sans-serif`;
+    const tw = g.measureText(lbl).width; let lx = mx + 6 * u; if (lx + tw > endX - 30 * u) lx = mx - 6 * u - tw;
+    g.fillStyle = `rgba(${col},.95)`; g.textAlign = "left"; g.fillText(lbl, lx, below ? my + 12 * u : my + 3.5 * u);
+  };
+  const hm12 = t => { const z = new Date(t * 1000), h = z.getHours(); return (h % 12 || 12) + ":" + String(z.getMinutes()).padStart(2, "0") + (h < 12 ? "a" : "p"); };
+  mark(hiT, ch_, "92,240,140", "▲ " + hm12(hiT), true);
+  mark(loT, cl_, "255,107,94", "▼ " + hm12(loT), false);
+  g.restore();
+  // 24h change, top left
+  const txt = (up ? "▲ " : "▼ ") + Math.abs(chg).toFixed(2) + "% 24h";
+  g.font = `700 ${Math.round(11 * u)}px -apple-system, "Segoe UI", Roboto, sans-serif`;
+  const pw = g.measureText(txt).width + 14 * u, ph = 18 * u, px = 2 * u, py = top - 6 * u < 0 ? 0 : 0;
+  g.beginPath(); g.roundRect ? g.roundRect(px, py, pw, ph, ph / 2) : g.rect(px, py, pw, ph);
+  g.fillStyle = `rgba(${rgb},.16)`; g.fill(); g.strokeStyle = `rgba(${rgb},.6)`; g.lineWidth = u; g.stroke();
+  g.fillStyle = `rgba(${rgb},1)`; g.textAlign = "left"; g.textBaseline = "middle"; g.fillText(txt, px + 7 * u, py + ph / 2 + .5 * u);
+  g.textBaseline = "alphabetic";
+  if (rv < 1) return;
+  // the price now: a dotted guide to the edge and the glowing ball
+  const by = Y(d.last), r = 5.5 * u;
+  g.setLineDash([1.5 * u, 3 * u]); g.strokeStyle = `rgba(${rgb},.5)`; g.lineWidth = u;
+  g.beginPath(); g.moveTo(endX, by); g.lineTo(W, by); g.stroke(); g.setLineDash([]);
+  pulse = (pulse + 1) % 60; const halo = (13 + 4 * Math.sin(pulse / 60 * Math.PI * 2)) * u;
+  const glow = g.createRadialGradient(endX, by, r * .5, endX, by, halo);
+  glow.addColorStop(0, `rgba(${rgb},.5)`); glow.addColorStop(1, `rgba(${rgb},0)`);
+  g.fillStyle = glow; g.beginPath(); g.arc(endX, by, halo, 0, 7); g.fill();
+  const body = g.createRadialGradient(endX - r * .35, by - r * .35, 1, endX, by, r);
+  body.addColorStop(0, "#ffffff"); body.addColorStop(.35, `rgba(${rgb},1)`); body.addColorStop(1, `rgba(${rgb},.8)`);
+  g.fillStyle = body; g.beginPath(); g.arc(endX, by, r, 0, 7); g.fill();
+  // where the price sits in the 24h range, as a %
+  const pos = Math.round((d.last - lo) / (hi - lo) * 100);
+  const t2 = pos + "% of range";
+  g.font = `600 ${Math.round(9.5 * u)}px -apple-system, "Segoe UI", Roboto, sans-serif`;
+  g.fillStyle = "rgba(255,255,255,.55)"; g.textAlign = "right";
+  g.textBaseline = "middle"; g.fillText(t2, W - 2 * u, 9 * u + .5 * u); g.textBaseline = "alphabetic";   // top right, beside the 24h pill
+  g.textAlign = "left";
+}
+function drawStripOld(cv, d, now, strike) {   // no candles yet: the last 10 minutes
   const dpr = window.devicePixelRatio || 1, cw = Math.round(cv.clientWidth * dpr), ch = Math.round(cv.clientHeight * dpr);
   if (cw < 10 || ch < 10) return;
   if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
