@@ -651,7 +651,9 @@ function sendCall() {
   if (err) { banner("refused", "NOT SENT", [err]); return; }
   cmd(`CALL ${COIN === "BTC" ? "" : COIN + " "}${side} ${legs.join(" ")}`, (COIN === "BTC" ? "" : COIN + " ") + "call");
 }
-function cashOut() { cmd("CALL CASHOUT", "cashout"); }
+// 12-05 14:38 a CALL per coin: CASH OUT / SET / TP name the coin you're on (none = BTC, as before)
+const cw = () => COIN === "BTC" ? "" : COIN + " ";
+function cashOut() { cmd(`CALL ${cw()}CASHOUT`, cw().toLowerCase() + "cashout"); }
 function updateTp(i) {
   const d = $("d" + i).value.trim(), p = $("p" + i).value.trim(), x = $("x" + i).value.trim();
   if (!d && !p) { banner("refused", "NOT SENT", [`row ${i + 1} is empty - nothing to update`]); return; }
@@ -669,11 +671,11 @@ function updateTp(i) {
     let tp = " TP OFF";
     if (x) { const xc = cents(x); if (xc == null || xc <= pc) { banner("refused", "NOT SENT", [`row ${i + 1}: cash out must be over the ${pc}c price`]); return; }
       tp = ` TP${(xc / 100).toFixed(2)}`; }
-    return cmd(`CALL SET ${k} ${(pc / 100).toFixed(2)} $${dv.toFixed(2)}${tp}`, `change order ${k}`);
+    return cmd(`CALL ${cw()}SET ${k} ${(pc / 100).toFixed(2)} $${dv.toFixed(2)}${tp}`, `change order ${k}`);
   }
-  if (!x) return cmd(`CALL TP ${k} OFF`, `update order ${k}`);
+  if (!x) return cmd(`CALL ${cw()}TP ${k} OFF`, `update order ${k}`);
   const c = cents(x); if (c == null) { banner("refused", "NOT SENT", ["cash out must be 1-99c"]); return; }
-  cmd(`CALL TP ${k} ${(c / 100).toFixed(2)}`, `update order ${k}`);
+  cmd(`CALL ${cw()}TP ${k} ${(c / 100).toFixed(2)}`, `update order ${k}`);
 }
 function flip() { const v = parseFloat($("flip").value);
   if (COIN !== "BTC") { banner("refused", "NOT SENT", ["FLIP works on BTC only - switch to BTC"]); return; }
@@ -1274,13 +1276,13 @@ function render(s) {
   const t = s.today; $("today").textContent = !t ? "Today: reading Kalshi…" : !t.n ? "Today: no CALLs settled yet"
     : `Today ${money(t.pnl)} · Won ${t.won} of ${t.n} (${Math.round(100 * t.won / t.n)}%)`;
   $("today").className = !t || !t.n ? "dim" : (t.pnl >= 0 ? "pos" : "neg");
-  const c = s.call;
-  if (!c) $("working").innerHTML = `<span class="dim">no CALL working</span>`;
+  const c = s.call, oth = (s.calls_other || []).length ? ` <span class="dim">· also working: ${s.calls_other.join(", ")}</span>` : "";
+  if (!c) $("working").innerHTML = `<span class="dim">no ${COIN === "BTC" ? "" : COIN + " "}CALL working</span>` + oth;
   else { const sw = ((c.coin && c.coin !== "BTC") ? c.coin + " " : "") + (c.side === "YES" ? "UP" : "DOWN");
     const legs = c.legs.map(x => `${Math.round(x.price * 100)}¢ $${x.dollars}${x.tp ? " TP" + Math.round(x.tp * 100) : ""}`).join(" / ");
     const sold = c.legs.reduce((a, x) => a + (x.tp_sold || 0), 0);
     $("working").innerHTML = `<b>${sw}</b> ${legs} — ${c.n}/${c.n_want} filled, ${hm(c.close - 900)}–${hm(c.close)}` +
-      (c.cancelled ? " · cancelled" : "") + (sold ? ` · ${sold} sold at TP` : "") + (c.open_now ? "" : " · waiting for its window"); }
+      (c.cancelled ? " · cancelled" : "") + (sold ? ` · ${sold} sold at TP` : "") + (c.open_now ? "" : " · waiting for its window") + oth; }
   $("tIns").textContent = "INSURANCE: " + (s.insurance == null ? "?" : s.insurance ? "ON" : "OFF");
   $("tIns").className = "grow " + (s.insurance ? "green" : s.insurance === false ? "red" : "");
   $("tRev").textContent = "REVERSALS: " + (s.reversals == null ? "?" : s.reversals ? "ON" : "OFF");
