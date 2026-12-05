@@ -315,7 +315,7 @@
   .chBk span { flex:1; border-radius:10px; padding:4px 8px; font-weight:800; font-size:13px; display:flex; justify-content:space-between; font-variant-numeric:tabular-nums; }
   .chBk .u { background:rgba(46,230,160,.12); color:#5cf0a8; border:1px solid rgba(46,230,160,.3); }
   .chBk .d { background:rgba(255,77,94,.12); color:#ff7a86; border:1px solid rgba(255,77,94,.3); }
-  .chCard canvas { width:100%; height:92px; display:block; margin-top:6px; }
+  .chCard canvas { width:100%; height:130px; display:block; margin-top:6px; }
 </style>
 </head>
 <body>
@@ -806,7 +806,7 @@ setInterval(tick, 200);
 // their contract prices listed as well ... switch between live, 5m, 15m, and 1hr". The PC sends every
 // coin at once (/api/multi, once a second while this page is open); the hour before it started watching
 // a coin comes from Coinbase's 1-minute candles, fetched by the phone.
-let CH = {open: false, timer: null, ctimer: null, data: {}, cand: {}, range: +(localStorage.getItem("calldesk_chr") || 120), first: true};
+let CH = {sc: {}, open: false, timer: null, ctimer: null, data: {}, cand: {}, range: +(localStorage.getItem("calldesk_chr") || 120), first: true};
 function openCharts() {
   CH.open = true; CH.first = true; $("chartsPg").classList.add("on"); $("chartsPg").setAttribute("aria-hidden", "false");
   chRangeUI(); buildCharts(); chPoll(); chCandles(); clearInterval(CH.timer); clearInterval(CH.ctimer);
@@ -818,7 +818,7 @@ function closeCharts() {
 }
 function chRangeUI() { [...$("chRng").children].forEach(b => b.classList.toggle("on", +b.dataset.r === CH.range)); }
 $("chRng").addEventListener("click", e => { const r = e.target.dataset && +e.target.dataset.r; if (!r) return;
-  CH.range = r; localStorage.setItem("calldesk_chr", String(r)); chRangeUI(); drawCharts(); });
+  CH.range = r; localStorage.setItem("calldesk_chr", String(r)); chRangeUI(); CH.sc = {}; drawCharts(); });
 function buildCharts() {
   const coins = (S && S.coins) || ["BTC", "DOGE", "ETH", "SOL", "XRP"];
   if ($("chList").dataset.k === coins.join()) return;
@@ -838,7 +838,7 @@ async function chPoll() {
     const d = CH.data[c.coin] || (CH.data[c.coin] = {pts: []});
     const tr = (c.trail || []).map(x => [x[0], x[1]]);
     if (full || !d.pts.length) d.pts = tr;
-    else { const last = d.pts.length ? d.pts[d.pts.length - 1][0] : 0; tr.forEach(x => { if (x[0] > last) d.pts.push(x); }); }
+    else { const last = d.pts.length ? d.pts[d.pts.length - 1][0] : 0; tr.forEach(x => { if (x[0] > last) { d.pts.push(x); d.tipAt = performance.now(); } }); }
     const cut = Date.now() / 1000 + CLK - 3700; while (d.pts.length && d.pts[0][0] < cut) d.pts.shift();
     Object.assign(d, {px: c.px, strike: c.strike, yb: c.yes_bid, ya: c.yes_ask, ticker: c.ticker});
   });
@@ -875,7 +875,9 @@ function drawCharts() {
     const ok = d.yb && d.ya && d.yb < d.ya;
     $("chu_" + c).textContent = ok ? `${Math.round(d.yb * 100)}/${Math.round(d.ya * 100)}¢` : "-";
     $("chd_" + c).textContent = ok ? `${Math.round((1 - d.ya) * 100)}/${Math.round((1 - d.yb) * 100)}¢` : "-";
-    drawMini($("chg_" + c), pts, d.strike, from, now, px);
+    CH.sc[c] = CH.sc[c] || {lo: null, hi: null, r: null};
+    drawPriceChart($("chg_" + c), {hist: chSeries(c, now - 3700), range: CH.range, coin: c, strike: d.strike, tipAt: d.tipAt || 0,
+      sc: CH.sc[c], pnl: c === COIN ? G.pnl.v : null, cand: CH.cand[c] || null, pulse: false});
   });
 }
 function drawMini(cv, pts, strike, t0, t1, px) {
@@ -1058,19 +1060,19 @@ async function minuteCandles() {
   } catch (e) { /* fall back to the live prices */ }
 }
 setInterval(minuteCandles, 30000); setTimeout(minuteCandles, 800);
-function minuteCloses(now) {                             // [[minute end, close]] up to the last full minute
+function minuteCloses(now, cand = MCAND && MCAND_COIN === COIN ? MCAND : null, hist = HIST) {   // [[minute end, close]] up to the last full minute
   const end = Math.floor(now / 60) * 60;
   let m = [];
-  if (MCAND && MCAND_COIN === COIN) m = MCAND.filter(c => c[0] <= end);
+  if (cand) m = cand.filter(c => c[0] <= end);
   const byMin = new Map();
-  HIST.forEach(p => { const e = Math.floor(p[0] / 60) * 60 + 60; if (e <= end) byMin.set(e, p[1]); });   // last price of each minute
+  hist.forEach(p => { const e = Math.floor(p[0] / 60) * 60 + 60; if (e <= end) byMin.set(e, p[1]); });   // last price of each minute
   const last = m.length ? m[m.length - 1][0] : -Infinity;
   [...byMin.keys()].sort((a, b) => a - b).forEach(e => { if (e > last) m.push([e, byMin.get(e)]); });
   if (!m.length) m = [...byMin.entries()].sort((a, b) => a[0] - b[0]);
   return m;
 }
-function ma20(now, live, from) {                         // [[t, 20 MA]] from `from` to now; the minute in progress uses the live price
-  const m = minuteCloses(now), out = [];
+function ma20(now, live, from, cand, hist) {             // [[t, 20 MA]] from `from` to now; the minute in progress uses the live price
+  const m = cand === undefined ? minuteCloses(now) : minuteCloses(now, cand, hist || []), out = [];
   for (let i = 19; i < m.length; i++) {
     if (m[i][0] - m[i - 19][0] > 25 * 60) continue;     // a hole in the data: no average across it
     if (m[i][0] < from - 60) continue;
@@ -1113,6 +1115,13 @@ function grow(pts, f) {                                  // the last step drawn 
   return pts.slice(0, -1).concat([[a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]]);
 }
 function drawScalp(cv) {
+  drawPriceChart(cv, {hist: HIST, range: RANGE, coin: COIN, strike: S && S.strike, tipAt: TIPAT, sc: SC, pnl: G.pnl.v});
+}
+// 12-05 10:08 the owner: the Charts page "need[s] to include all this data" - so every coin's card is
+// drawn by the same code as the scalp chart (o: hist, range, coin, strike, tipAt, sc = its scale memory,
+// pnl = profit bubble or null, cand = 1-minute closes for the 20 MA when it isn't the scalp chart's coin).
+function drawPriceChart(cv, o) {
+  const RANGE = o.range, COIN = o.coin, HIST = o.hist, TIPAT = o.tipAt, SC = o.sc;
   const dpr = window.devicePixelRatio || 1, cw = Math.round(cv.clientWidth * dpr), ch = Math.round(cv.clientHeight * dpr);
   if (cw < 10 || ch < 10) return;
   if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
@@ -1138,13 +1147,13 @@ function drawScalp(cv) {
   raw = grow(raw, f); smooth = grow(smooth, f);
   let lo = Infinity, hi = -Infinity;
   raw.concat(smooth).forEach(p => { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); });
-  const MA = ma20(now, raw[raw.length - 1][1], t0);
+  const MA = o.cand === undefined ? ma20(now, raw[raw.length - 1][1], t0) : ma20(now, raw[raw.length - 1][1], t0, o.cand, HIST);
   if (MA.length) {                                       // keep the 20 MA in view unless it's far off (then an edge tag)
     const band = Math.max(hi - lo, 1e-9) * 1.5, mlo = Math.min(...MA.map(p => p[1])), mhi = Math.max(...MA.map(p => p[1]));
     if (mlo > lo - band) lo = Math.min(lo, mlo);
     if (mhi < hi + band) hi = Math.max(hi, mhi);
   }
-  const strike = S && S.strike;
+  const strike = o.strike;
   if (strike && strike > lo - (hi - lo) * 0.6 && strike < hi + (hi - lo) * 0.6) { lo = Math.min(lo, strike); hi = Math.max(hi, strike); }
   if (hi - lo < 1e-9) { hi += 0.5; lo -= 0.5; }
   const m = (hi - lo) * 0.08; lo -= m; hi += m;          // a little air above and below
@@ -1197,11 +1206,11 @@ function drawScalp(cv) {
   if (partial) { g.fillStyle = "rgba(139,149,167,.85)"; g.font = `${10 * k}px -apple-system, sans-serif`;
     g.fillText(partial, padL + 4 * k, H - 4 * k); }
   const e = smooth[smooth.length - 1], bx = x(e[0]), by = y(e[1]);
-  pulse = (pulse + 1) % 60;
+  if (o.pulse !== false) pulse = (pulse + 1) % 60;
   g.fillStyle = "rgba(255,184,77,.25)"; g.beginPath(); g.arc(bx, by, (9 + 2 * Math.sin(pulse / 60 * 6.283)) * k, 0, 7); g.fill();
   g.fillStyle = "#ffb84d"; g.beginPath(); g.arc(bx, by, 5 * k, 0, 7); g.fill();
   // the profit bubble, while you hold something in this window
-  const pv = G.pnl.v;
+  const pv = o.pnl;
   if (pv != null) {
     const up = pv > 0.004, dn = pv < -0.004, col = up ? "46,230,160" : dn ? "255,77,94" : "154,160,166";
     const txt = (up ? "▲ " : dn ? "▼ " : "") + "$" + Math.abs(pv).toFixed(2);
@@ -1215,6 +1224,7 @@ function drawScalp(cv) {
 }
 function frame() {                                       // the scalp chart ~30 frames a second (15M / 1H: 20)
   G.btc.step(); G.pnl.step();
+  if (CH.open && performance.now() - (CH.drawAt || 0) > 100) { CH.drawAt = performance.now(); drawCharts(); }   // the Charts page, 10 frames a second
   const every = TAB === "Scalp" ? (RANGE > 300 ? 50 : 33) : 100;
   if (performance.now() - stripAt > every) strips();
   requestAnimationFrame(frame); }
