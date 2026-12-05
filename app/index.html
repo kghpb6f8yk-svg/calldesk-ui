@@ -315,6 +315,7 @@
   .chBk span { flex:1; border-radius:10px; padding:4px 8px; font-weight:800; font-size:13px; display:flex; justify-content:space-between; font-variant-numeric:tabular-nums; }
   .chBk .u { background:rgba(46,230,160,.12); color:#5cf0a8; border:1px solid rgba(46,230,160,.3); }
   .chBk .d { background:rgba(255,77,94,.12); color:#ff7a86; border:1px solid rgba(255,77,94,.3); }
+  .chWhy { font-size:11px; color:#ffb84d; margin-top:4px; } .chWhy:empty { display:none; }
   .chCard canvas { width:100%; height:130px; display:block; margin-top:6px; }
 </style>
 </head>
@@ -826,12 +827,14 @@ function buildCharts() {
   $("chList").innerHTML = coins.map(c => `<div class="chCard" id="chc_${c}"><div class="chTop"><b class="c">${c}</b>
     <span class="px" id="chp_${c}">-</span><span class="vs dim" id="chv_${c}"></span></div>
     <div class="chBk"><span class="u">UP <b id="chu_${c}">-</b></span><span class="d">DOWN <b id="chd_${c}">-</b></span></div>
+    <div class="chWhy" id="chw_${c}"></div>
     <canvas id="chg_${c}"></canvas></div>`).join("");
 }
 async function chPoll() {
   if (!CH.open || CH.busy) return;               // never two asks in flight
   CH.busy = true; let r;
-  try { r = await api("/api/multi" + (CH.first ? "?full=1" : "")); } catch (e) { return; } finally { CH.busy = false; }
+  try { r = await api("/api/multi" + (CH.first ? "?full=1" : "")); CH.err = r && r.coins ? null : "the PC's app server needs a restart"; }
+  catch (e) { CH.err = "the PC isn't answering"; drawCharts(); return; } finally { CH.busy = false; }
   if (!r || !r.coins) return;
   const full = CH.first; CH.first = false; CH.close = r.close;
   r.coins.forEach(c => {
@@ -840,7 +843,7 @@ async function chPoll() {
     if (full || !d.pts.length) d.pts = tr;
     else { const last = d.pts.length ? d.pts[d.pts.length - 1][0] : 0; tr.forEach(x => { if (x[0] > last) { d.pts.push(x); d.tipAt = performance.now(); } }); }
     const cut = Date.now() / 1000 + CLK - 3700; while (d.pts.length && d.pts[0][0] < cut) d.pts.shift();
-    Object.assign(d, {px: c.px, strike: c.strike, yb: c.yes_bid, ya: c.yes_ask, ticker: c.ticker});
+    Object.assign(d, {px: c.px, strike: c.strike, yb: c.yes_bid, ya: c.yes_ask, ticker: c.ticker, why: c.why});
   });
   drawCharts();
 }
@@ -872,9 +875,10 @@ function drawCharts() {
     const diff = px != null && d.strike ? px - d.strike : null;
     $("chv_" + c).innerHTML = diff == null ? "" :
       `<span class="${diff >= 0 ? "pos" : "neg"}">${diff >= 0 ? "+" : "-"}${chMoney(Math.abs(diff), dp)}</span> vs ${chMoney(d.strike, dp)}`;
-    const ok = d.yb && d.ya && d.yb < d.ya;
+    const ok = !CH.err && d.yb != null && d.ya != null && d.yb <= d.ya;    // 0/1¢ near the close is a real price
     $("chu_" + c).textContent = ok ? `${Math.round(d.yb * 100)}/${Math.round(d.ya * 100)}¢` : "-";
     $("chd_" + c).textContent = ok ? `${Math.round((1 - d.ya) * 100)}/${Math.round((1 - d.yb) * 100)}¢` : "-";
+    $("chw_" + c).textContent = ok ? "" : (d.why ? "No contract prices: " + d.why : CH.err ? "No contract prices: " + CH.err : "");
     CH.sc[c] = CH.sc[c] || {lo: null, hi: null, r: null};
     drawPriceChart($("chg_" + c), {hist: chSeries(c, now - 3700), range: CH.range, coin: c, strike: d.strike, tipAt: d.tipAt || 0,
       sc: CH.sc[c], pnl: c === COIN ? G.pnl.v : null, cand: CH.cand[c] || null, pulse: false});
