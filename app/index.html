@@ -412,7 +412,7 @@
     <div class="page" id="pgWins">
       <div class="card wins" style="flex:1 1 auto">
         <div class="head" style="margin-bottom:2px"><h2>Last 15 windows</h2>
-          <button id="chBtn" class="chbtn" onclick="openCharts()">📈 Charts</button></div>
+          <button id="chBtn" class="chbtn" onclick="openCharts()">Charts</button></div>
         <div id="wins" class="wins"></div>
       </div>
       <div class="card stripbox" style="flex:0 1 170px">
@@ -862,10 +862,11 @@ function chMoney(v, dp) { return v == null ? "-" : "$" + Number(v).toLocaleStrin
 function drawCharts() {
   if (!CH.open) return;
   const now = Date.now() / 1000 + CLK, from = now - CH.range;
-  if (CH.close) { const l = Math.max(0, Math.floor(CH.close - now)); $("chLeft").textContent = `${Math.floor(l / 60)}:${String(l % 60).padStart(2, "0")} left`; }
-  Object.keys(CH.data).forEach(c => {
+  const cl = CH.close || Math.ceil(now / 900) * 900;
+  { const l = Math.max(0, Math.floor(cl - now)); $("chLeft").textContent = `${Math.floor(l / 60)}:${String(l % 60).padStart(2, "0")} left`; }
+  ((S && S.coins) || ["BTC", "DOGE", "ETH", "SOL", "XRP"]).forEach(c => {     // every card, even before the PC answers
     if (!$("chp_" + c)) return;
-    const d = CH.data[c], dp = DEC[c] != null ? DEC[c] : 2, pts = chSeries(c, from);
+    const d = CH.data[c] || {pts: []}, dp = DEC[c] != null ? DEC[c] : 2, pts = chSeries(c, from);
     const px = d.px != null ? d.px : (pts.length ? pts[pts.length - 1][1] : null);
     $("chp_" + c).textContent = chMoney(px, dp);
     const diff = px != null && d.strike ? px - d.strike : null;
