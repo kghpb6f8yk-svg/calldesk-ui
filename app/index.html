@@ -293,6 +293,29 @@
   #hl.moving { box-shadow:inset 0 1px 1px rgba(255,255,255,.85), inset 0 -3px 8px rgba(0,0,0,.18), 0 8px 24px rgba(0,0,0,.4),
                    0 0 26px rgba(140,160,255,.35) !important; }
   #tabs button.on { text-shadow:0 1px 6px rgba(160,180,255,.6); }
+
+  /* Double Down + Charts (12-05) */
+  .ddb { margin-left:auto; padding:7px 10px; border-radius:12px; font-weight:800; font-size:12px; letter-spacing:.4px; color:#fff;
+         background:linear-gradient(135deg,#ff9f1c,#ff5e3a); border:1px solid rgba(255,255,255,.25); box-shadow:0 4px 14px rgba(255,120,40,.35); }
+  .ddb:disabled { opacity:.5; }
+  .chbtn { padding:6px 11px; border-radius:12px; font-weight:700; font-size:13px; color:#fff;
+           background:linear-gradient(135deg,rgba(91,124,255,.55),rgba(122,92,255,.45)); border:1px solid rgba(255,255,255,.22); }
+  #chartsPg { position:fixed; inset:0; z-index:8; display:flex; flex-direction:column; gap:8px; overflow-y:auto; -webkit-overflow-scrolling:touch;
+              padding:calc(env(safe-area-inset-top) + 10px) 10px calc(env(safe-area-inset-bottom) + 14px);
+              background:#0b0f1b;
+              transform:translateY(100%); visibility:hidden; transition:transform .3s cubic-bezier(.2,.9,.25,1), visibility 0s linear .3s; }
+  #chartsPg.on { transform:none; visibility:visible; transition:transform .3s cubic-bezier(.2,.9,.25,1), visibility 0s; }
+  .chHead { display:flex; align-items:center; gap:10px; } .chHead h2 { margin:0; } .chHead .dim { margin-left:auto; font-variant-numeric:tabular-nums; }
+  .chx { width:34px; height:34px; border-radius:50%; font-size:16px; color:#fff; background:rgba(255,255,255,.1); border:1px solid rgba(255,255,255,.18); }
+  #chRng { align-self:flex-start; }
+  .chCard { background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.09); border-radius:16px; padding:9px 10px 8px; flex:none; }
+  .chTop { display:flex; align-items:baseline; gap:8px; } .chTop b.c { font-size:16px; } .chTop .px { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; font-weight:700; font-variant-numeric:tabular-nums; }
+  .chTop .vs { margin-left:auto; font-size:12px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .chBk { display:flex; gap:6px; margin-top:6px; }
+  .chBk span { flex:1; border-radius:10px; padding:4px 8px; font-weight:800; font-size:13px; display:flex; justify-content:space-between; font-variant-numeric:tabular-nums; }
+  .chBk .u { background:rgba(46,230,160,.12); color:#5cf0a8; border:1px solid rgba(46,230,160,.3); }
+  .chBk .d { background:rgba(255,77,94,.12); color:#ff7a86; border:1px solid rgba(255,77,94,.3); }
+  .chCard canvas { width:100%; height:92px; display:block; margin-top:6px; }
 </style>
 </head>
 <body>
@@ -357,7 +380,8 @@
           <div class="seg"><button id="mTap" onclick="setMode('tap')">Tap</button>
             <button id="mHold" class="on" onclick="setMode('hold')">Hold</button></div></div>
         <div class="row" style="margin-top:7px"><span class="dim">Size $</span><input id="sz" type="number"
-          inputmode="decimal" value="5" style="width:80px"><span class="dim" id="szcap"></span></div>
+          inputmode="decimal" value="5" style="width:80px"><span class="dim" id="szcap"></span>
+          <button id="dd" class="ddb" style="display:none" onclick="doubleDown()">⇈ DOUBLE DOWN</button></div>
         <div id="scalpInfo" style="margin-top:6px; min-height:34px" class="dim">-</div>
       </div>
       <div class="card stripbox" style="flex:0 1 170px">
@@ -387,7 +411,8 @@
     <!-- WINDOWS -->
     <div class="page" id="pgWins">
       <div class="card wins" style="flex:1 1 auto">
-        <h2 style="margin-bottom:2px">Last 15 windows</h2>
+        <div class="head" style="margin-bottom:2px"><h2>Last 15 windows</h2>
+          <button id="chBtn" class="chbtn" onclick="openCharts()">📈 Charts</button></div>
         <div id="wins" class="wins"></div>
       </div>
       <div class="card stripbox" style="flex:0 1 170px">
@@ -404,6 +429,13 @@
     <button id="tbWins" onclick="tab('Wins')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="12" width="4" height="9" rx="1"/><rect x="10" y="7" width="4" height="14" rx="1"/><rect x="17" y="3" width="4" height="18" rx="1"/></svg>WINDOWS</button></div>
     <button id="tbSet" class="setrow" onclick="tab(TAB === 'Set' ? LASTTAB : 'Set')" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>SETTINGS</span></button>
   </div>
+</div>
+<!-- 12-05 the owner: a Charts page - every coin's chart with its contract prices, LIVE/5M/15M/1H -->
+<div id="chartsPg" aria-hidden="true">
+  <div class="chHead"><h2>Charts</h2><span class="dim" id="chLeft"></span>
+    <button class="chx" onclick="closeCharts()" aria-label="Close">✕</button></div>
+  <div class="seg rng" id="chRng"><button data-r="120" class="on">LIVE</button><button data-r="300">5M</button><button data-r="900">15M</button><button data-r="3600">1H</button></div>
+  <div id="chList"></div>
 </div>
 
 <script>
@@ -439,7 +471,16 @@ function cleanTok(v) {               // a pasted line like  "token": "Ab3x-_9", 
 function saveTok() { TOKEN = cleanTok($("tok").value); localStorage.setItem("calldesk_token", TOKEN); start(); }
 function setSide(s) { side = s; $("bUp").className = "grow " + (s === "UP" ? "green" : "off");
   $("bDown").className = "grow " + (s === "DOWN" ? "red" : "off"); }
-function setMode(m) { mode = m; localStorage.setItem("calldesk_mode", m);
+let DDBUSY = false;
+async function doubleDown() {
+  if (DDBUSY) return; DDBUSY = true; $("dd").disabled = true;
+  banner("sending", "DOUBLE DOWN…");
+  try { const r = await api("/api/scalp", {action: "double"});
+    banner(r.status, r.status === "confirmed" ? "DOUBLED DOWN" : "NOT DOUBLED", [r.msg]);
+  } catch (e) { banner("refused", "NOT DOUBLED", ["couldn't reach your PC"]); }
+  DDBUSY = false; $("dd").disabled = false;
+}
+function setMode(m) { mode = m; localStorage.setItem("calldesk_mode", m); if (S) setTimeout(() => render(S), 0);
   $("mHold").className = m === "hold" ? "on" : ""; $("mTap").className = m === "tap" ? "on" : "";
   $("scalpHint").textContent = m === "hold" ? "Hold to buy, let go to sell. If the app loses touch with your PC for a few seconds, the bot sells."
     : "Tap to buy, tap again to sell. Keep the app open: if it closes or loses touch for a few seconds, the bot sells."; }
@@ -761,12 +802,110 @@ function tick() {
   $("ring").classList.toggle("late", l < 60);
 }
 setInterval(tick, 200);
+// ---- Charts page (12-05 08:30 the owner): "display all the charts for each coin we have in the app with
+// their contract prices listed as well ... switch between live, 5m, 15m, and 1hr". The PC sends every
+// coin at once (/api/multi, once a second while this page is open); the hour before it started watching
+// a coin comes from Coinbase's 1-minute candles, fetched by the phone.
+let CH = {open: false, timer: null, ctimer: null, data: {}, cand: {}, range: +(localStorage.getItem("calldesk_chr") || 120), first: true};
+function openCharts() {
+  CH.open = true; CH.first = true; $("chartsPg").classList.add("on"); $("chartsPg").setAttribute("aria-hidden", "false");
+  chRangeUI(); buildCharts(); chPoll(); chCandles(); clearInterval(CH.timer); clearInterval(CH.ctimer);
+  CH.timer = setInterval(chPoll, 1000); CH.ctimer = setInterval(chCandles, 60000);
+}
+function closeCharts() {
+  CH.open = false; $("chartsPg").classList.remove("on"); $("chartsPg").setAttribute("aria-hidden", "true");
+  clearInterval(CH.timer); clearInterval(CH.ctimer);
+}
+function chRangeUI() { [...$("chRng").children].forEach(b => b.classList.toggle("on", +b.dataset.r === CH.range)); }
+$("chRng").addEventListener("click", e => { const r = e.target.dataset && +e.target.dataset.r; if (!r) return;
+  CH.range = r; localStorage.setItem("calldesk_chr", String(r)); chRangeUI(); drawCharts(); });
+function buildCharts() {
+  const coins = (S && S.coins) || ["BTC", "DOGE", "ETH", "SOL", "XRP"];
+  if ($("chList").dataset.k === coins.join()) return;
+  $("chList").dataset.k = coins.join();
+  $("chList").innerHTML = coins.map(c => `<div class="chCard" id="chc_${c}"><div class="chTop"><b class="c">${c}</b>
+    <span class="px" id="chp_${c}">-</span><span class="vs dim" id="chv_${c}"></span></div>
+    <div class="chBk"><span class="u">UP <b id="chu_${c}">-</b></span><span class="d">DOWN <b id="chd_${c}">-</b></span></div>
+    <canvas id="chg_${c}"></canvas></div>`).join("");
+}
+async function chPoll() {
+  if (!CH.open || CH.busy) return;               // never two asks in flight
+  CH.busy = true; let r;
+  try { r = await api("/api/multi" + (CH.first ? "?full=1" : "")); } catch (e) { return; } finally { CH.busy = false; }
+  if (!r || !r.coins) return;
+  const full = CH.first; CH.first = false; CH.close = r.close;
+  r.coins.forEach(c => {
+    const d = CH.data[c.coin] || (CH.data[c.coin] = {pts: []});
+    const tr = (c.trail || []).map(x => [x[0], x[1]]);
+    if (full || !d.pts.length) d.pts = tr;
+    else { const last = d.pts.length ? d.pts[d.pts.length - 1][0] : 0; tr.forEach(x => { if (x[0] > last) d.pts.push(x); }); }
+    const cut = Date.now() / 1000 + CLK - 3700; while (d.pts.length && d.pts[0][0] < cut) d.pts.shift();
+    Object.assign(d, {px: c.px, strike: c.strike, yb: c.yes_bid, ya: c.yes_ask, ticker: c.ticker});
+  });
+  drawCharts();
+}
+async function chCandles() {
+  const coins = (S && S.coins) || ["BTC", "DOGE", "ETH", "SOL", "XRP"];
+  await Promise.all(coins.map(async c => { try {
+    const j = await (await fetch(`https://api.exchange.coinbase.com/products/${c}-USD/candles?granularity=60`, {cache: "no-store"})).json();
+    if (Array.isArray(j)) CH.cand[c] = j.map(x => [+x[0] + 60, +x[4]]).filter(x => x[1] > 0).sort((a, b) => a[0] - b[0]);
+  } catch (e) {} }));
+  drawCharts();
+}
+function chSeries(c, from) {                     // Coinbase minutes before the PC's 1-second prices, then those
+  const d = CH.data[c] || {pts: []}, live = d.pts.filter(p => p[0] >= from);
+  const t0 = live.length ? live[0][0] : Infinity;
+  const older = (CH.cand[c] || []).filter(p => p[0] >= from && p[0] < t0);
+  return older.concat(live);
+}
+function chMoney(v, dp) { return v == null ? "-" : "$" + Number(v).toLocaleString("en-US", {minimumFractionDigits: dp, maximumFractionDigits: dp}); }
+function drawCharts() {
+  if (!CH.open) return;
+  const now = Date.now() / 1000 + CLK, from = now - CH.range;
+  if (CH.close) { const l = Math.max(0, Math.floor(CH.close - now)); $("chLeft").textContent = `${Math.floor(l / 60)}:${String(l % 60).padStart(2, "0")} left`; }
+  Object.keys(CH.data).forEach(c => {
+    if (!$("chp_" + c)) return;
+    const d = CH.data[c], dp = DEC[c] != null ? DEC[c] : 2, pts = chSeries(c, from);
+    const px = d.px != null ? d.px : (pts.length ? pts[pts.length - 1][1] : null);
+    $("chp_" + c).textContent = chMoney(px, dp);
+    const diff = px != null && d.strike ? px - d.strike : null;
+    $("chv_" + c).innerHTML = diff == null ? "" :
+      `<span class="${diff >= 0 ? "pos" : "neg"}">${diff >= 0 ? "+" : "-"}${chMoney(Math.abs(diff), dp)}</span> vs ${chMoney(d.strike, dp)}`;
+    const ok = d.yb && d.ya && d.yb < d.ya;
+    $("chu_" + c).textContent = ok ? `${Math.round(d.yb * 100)}/${Math.round(d.ya * 100)}¢` : "-";
+    $("chd_" + c).textContent = ok ? `${Math.round((1 - d.ya) * 100)}/${Math.round((1 - d.yb) * 100)}¢` : "-";
+    drawMini($("chg_" + c), pts, d.strike, from, now, px);
+  });
+}
+function drawMini(cv, pts, strike, t0, t1, px) {
+  const dpr = window.devicePixelRatio || 1, W = Math.round(cv.clientWidth * dpr), H = Math.round(cv.clientHeight * dpr);
+  if (W < 10 || H < 10) return;
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  const g = cv.getContext("2d"), k = dpr; g.clearRect(0, 0, W, H);
+  if (px != null) pts = pts.concat([[t1, px]]);
+  if (pts.length < 2) { g.fillStyle = "rgba(255,255,255,.35)"; g.font = `${11 * k}px -apple-system, sans-serif`;
+    g.fillText("waiting for prices…", 8 * k, H / 2); return; }
+  let lo = Math.min(...pts.map(p => p[1])), hi = Math.max(...pts.map(p => p[1]));
+  if (strike && strike > lo - (hi - lo) * 1.5 && strike < hi + (hi - lo) * 1.5) { lo = Math.min(lo, strike); hi = Math.max(hi, strike); }
+  if (hi - lo < 1e-9) { hi += Math.abs(hi) * 1e-4 + 1e-9; lo -= Math.abs(lo) * 1e-4 + 1e-9; }
+  const pad = (hi - lo) * 0.1; lo -= pad; hi += pad;
+  const endX = W - 10 * k, x = t => Math.max(0, (t - t0) / (t1 - t0)) * endX, y = v => 4 * k + (hi - v) / (hi - lo) * (H - 8 * k);
+  const ys = strike ? Math.min(H, Math.max(0, y(strike))) : H, fr = Math.max(0.001, Math.min(.999, ys / H));
+  const grad = g.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "#5cf08c"); grad.addColorStop(fr, "#5cf08c"); grad.addColorStop(fr, "#ff6b5e"); grad.addColorStop(1, "#ff6b5e");
+  if (strike && ys > 0 && ys < H) { g.setLineDash([4 * k, 4 * k]); g.strokeStyle = "rgba(255,255,255,.3)"; g.lineWidth = k;
+    g.beginPath(); g.moveTo(0, ys); g.lineTo(W, ys); g.stroke(); g.setLineDash([]); }
+  g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(x(p[0]), y(p[1])) : g.moveTo(x(p[0]), y(p[1])));
+  g.strokeStyle = grad; g.lineWidth = 2 * k; g.lineJoin = "round"; g.stroke();
+  const lp = pts[pts.length - 1], up = !strike || lp[1] >= strike;
+  g.fillStyle = up ? "#5cf08c" : "#ff6b5e"; g.beginPath(); g.arc(x(lp[0]), y(lp[1]), 3.5 * k, 0, 7); g.fill();
+}
 // ---- settings (12-03): limits, insurance, reversals, scalping - straight into config.json on your PC
 const SETUI = [
   ["CALL limits"], ["CALL_MAX_ORDER_DOLLARS", "$"], ["CALL_MAX_DOLLARS", "$"],
   ["Insurance"], ["TP_ENABLED"], ["TP_PRICE", "¢"], ["TP_TRAIL", "¢"],
   ["Reversal bet (after Insurance)"], ["TP_REVERSE_PCT", "%"], ["TP_REVERSE_MAX", "$"], ["TP_LADDER_PCT", "%"],
-  ["Scalping"], ["SCALP_ENABLED"], ["SCALP_MAX_DOLLARS", "$"],
+  ["Scalping"], ["SCALP_ENABLED"], ["SCALP_MAX_DOLLARS", "$"], ["SCALP_DD_REPEAT"],
 ];
 let SETDIRTY = false, SETBUILT = "";
 // 12-03 13:38 the owner: 'the little "i" ... so users can have an explanation of each function'
@@ -779,7 +918,8 @@ const INFO = {
   TP_REVERSE_PCT: "When Insurance sells a winner, this share of that sale's profit immediately buys the OTHER side, to catch a reversal. 20 = 20% of the profit. 0 = off. The REVERSALS button on the CALL tab turns it off and back on to the same %.",
   TP_REVERSE_MAX: "The most one reversal bet can spend, however big Insurance's profit was.",
   TP_LADDER_PCT: "Another share of the same profit rests small buy orders on the other side, one every 1¢ from just under the reversal bet's price down to 1¢ - so a bigger reversal fills more. 0 = no ladder.",
-  SCALP_ENABLED: "Lets the SCALP tab trade. Hold (or tap) UP or DOWN to buy, let go (or tap again) to sell. If the app loses touch with your PC for 2 seconds, the bot sells for you. OFF: the scalp buttons can't buy anything.",
+  SCALP_ENABLED: "Lets the SCALP tab trade. Hold (or tap) UP or DOWN to buy, let go (or tap again) to sell. If the app loses touch with your PC for a few seconds, the bot sells for you. OFF: the scalp buttons can't buy anything.",
+  SCALP_DD_REPEAT: "Double Down (Tap mode, while a scalp is open) buys the same side again for the scalp's current $, so the bet doubles - never past Max $ per window. OFF: once per scalp. ON: it can double again ($5 → $10 → $20 …) until the window budget is reached.",
   SCALP_MAX_DOLLARS: "The most one scalp can spend. The Size $ on the SCALP tab can't go over this.",
 };
 function info(k) { const m = S && S.settings && S.settings[k];
@@ -1136,7 +1276,11 @@ function render(s) {
       `<b>Holding ${o.n} ${sw}</b> @ ${Math.round(o.buy_px * 100)}¢ · bid ${o.bid != null ? Math.round(o.bid * 100) + "¢" : "-"}` +
       ` · break-even ${o.break_even ? Math.round(o.break_even * 100) + "¢" : "-"} · now <b class="${o.now_pnl >= 0 ? "pos" : "neg"}">${o.now_pnl != null ? money(o.now_pnl) : "-"}</b>`;
     if (mode === "tap") { const b = o.side === "YES" ? $("sUp") : $("sDown"); b.textContent = "SELL"; }
-  } else { $("sUp").textContent = "▲ UP"; $("sDown").textContent = "▼ DOWN";
+    // 12-05 the owner: Double Down - Tap mode only, while a scalp is open and there's room in the window budget
+    const dd = $("dd"), canDD = mode === "tap" && !o.selling && o.dd_add > 0 && (o.coin || "BTC") === COIN;
+    dd.style.display = canDD ? "" : "none";
+    if (canDD) dd.textContent = `⇈ DOUBLE DOWN +$${Number(o.dd_add).toFixed(2)}`;
+  } else { $("sUp").textContent = "▲ UP"; $("sDown").textContent = "▼ DOWN"; $("dd").style.display = "none";
     const la = sc.last; $("scalpInfo").innerHTML = la ? `Last scalp: ${la.sold} of ${la.n} sold` + (la.pnl != null ? ` · <b class="${la.pnl >= 0 ? "pos" : "neg"}">${money(la.pnl)}</b>` : "") +
       (la.left ? ` · ${la.left} riding` : "") + (la.how === "dead-man" ? " · sold by the safety cut-off" : la.how === "auto-close" ? " · cashed out before the window closed"
       : la.how === "closed" ? " · window closed before it sold – settles at Kalshi" : "") : "no scalp yet"; }
