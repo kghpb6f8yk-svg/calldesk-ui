@@ -543,36 +543,30 @@ function moveHL(instant) {                                   // the glass drople
   const from = HLAT, same = from && Math.abs(from.x - to.x) < 1 && Math.abs(from.y - to.y) < 1 && Math.abs(from.w - to.w) < 1;
   HLAT = to;
   const put = o => { h.style.width = o.w + "px"; h.style.height = o.h + "px"; h.style.transform = `translate(${o.x}px, ${o.y}px)`; };
-  if (instant || !from || same || !h.animate) { if (HLANIM && !same) HLANIM.cancel(); if (!HLANIM || !same) put(to); return; }
-  // liquid: it stretches across both tabs (thinner while it's stretched), lands a touch wide and squat,
-  // springs back the other way, then settles
-  const f = o => ({transform: `translate(${o.x}px, ${o.y}px)`, width: o.w + "px", height: o.h + "px"});
-  const sideways = Math.abs(to.y - from.y) < 4;              // same row: stretch sideways, else stretch tall
-  const cur = HLANIM ? (() => { const c = h.getBoundingClientRect(); return {x: c.left - r.left - tb.clientLeft, y: c.top - r.top - tb.clientTop, w: c.width, h: c.height}; })() : from;
-  if (HLANIM) HLANIM.cancel();
-  let mid;
-  if (sideways) {
-    // 12-04 20:59 the owner: "a little over exaggerated - make it minimal": a gentle stretch, barely any squish
-    const x0 = Math.min(cur.x, to.x), x1 = Math.max(cur.x + cur.w, to.x + to.w), hh = (cur.h + to.h) / 2 * 0.95;
-    const mw = to.w + (x1 - x0 - to.w) * 0.45;
-    mid = {x: (cur.x + to.x) / 2 + (to.w - mw) / 2, y: (cur.y + to.y) / 2 + ((cur.h + to.h) / 2 - hh) / 2, w: mw, h: hh};
-  } else {
-    const y0 = Math.min(cur.y, to.y), y1 = Math.max(cur.y + cur.h, to.y + to.h), ww = Math.min(cur.w, to.w) * 0.9;
-    const mh = to.h + (y1 - y0 - to.h) * 0.45;
-    mid = {x: (cur.x + to.x) / 2 + ((cur.w + to.w) / 2 - ww) / 2, y: (cur.y + to.y) / 2 + (to.h - mh) / 2, w: ww, h: mh};
-  }
-  const k = sideways ? {w: 1.015, h: 0.985} : {w: 0.985, h: 1.02};
-  const over = {x: to.x - to.w * (k.w - 1) / 2, y: to.y - to.h * (k.h - 1) / 2, w: to.w * k.w, h: to.h * k.h};
-  const back = {x: to.x + to.w * (k.w - 1) / 4, y: to.y + to.h * (k.h - 1) / 4, w: to.w * (2 - k.w) ** 0.5, h: to.h * (2 - k.h) ** 0.5};
-  back.x = to.x - (back.w - to.w) / 2; back.y = to.y - (back.h - to.h) / 2;
-  put(to);
+  if (instant || !from || same) { if (HLANIM && !same) HLANIM.stop(); if (!HLANIM || !same) put(to); return; }
+  // 12-04 21:11 the owner: no jiggle. The edge on the side you're heading goes all the way to where it
+  // ends while the other edge lags behind - the bubble stretches a little - then the back edge catches
+  // up and it rests in place. No overshoot, no squash.
+  const cur = HLANIM ? HLANIM.now() : from;
+  if (HLANIM) HLANIM.stop();
+  const E = {l: cur.x, r: cur.x + cur.w, t: cur.y, b: cur.y + cur.h};
+  const T = {l: to.x, r: to.x + to.w, t: to.y, b: to.y + to.h};
+  const right = T.l + T.r > E.l + E.r, down = T.t + T.b > E.t + E.b + 2;
+  const LEAD = 150, TRAIL = 260;                       // ms: quick - the front edge lands first, the back edge a beat later (21:11 "quick and intuitive")
+  const out = q => 1 - Math.pow(1 - q, 3), inout = q => q < .5 ? 4 * q * q * q : 1 - Math.pow(-2 * q + 2, 3) / 2;
+  const lead = k => (e) => out(Math.min(1, e / LEAD)), trail = k => (e) => out(Math.min(1, e / TRAIL));
+  const ease = {l: right ? trail() : lead(), r: right ? lead() : trail(), t: down ? trail() : lead(), b: down ? lead() : trail()};
+  const t0 = performance.now(); let raf = 0, live = Object.assign({}, E);
+  const step = () => {
+    const e = performance.now() - t0;
+    for (const s of ["l", "r", "t", "b"]) live[s] = E[s] + (T[s] - E[s]) * ease[s](e);
+    put({x: live.l, y: live.t, w: live.r - live.l, h: live.b - live.t});
+    if (e < TRAIL) raf = requestAnimationFrame(step); else { put(to); h.classList.remove("moving"); HLANIM = null; }
+  };
   h.classList.add("moving");
-  HLANIM = h.animate([
-    Object.assign(f(cur), {offset: 0, easing: "cubic-bezier(.4,0,.6,1)"}),
-    Object.assign(f(mid), {offset: 0.45, easing: "cubic-bezier(.25,.8,.3,1)"}),
-    Object.assign(f(over), {offset: 0.82, easing: "ease-out"}),
-    Object.assign(f(to), {offset: 1})], {duration: 420});
-  HLANIM.onfinish = HLANIM.oncancel = () => { h.classList.remove("moving"); HLANIM = null; };
+  HLANIM = {now: () => ({x: live.l, y: live.t, w: live.r - live.l, h: live.b - live.t}),
+            stop: () => { cancelAnimationFrame(raf); h.classList.remove("moving"); HLANIM = null; }};
+  step();
 }
 addEventListener("resize", () => { FIT = 0; fit(); moveHL(true); });
 let FIT = 0;
