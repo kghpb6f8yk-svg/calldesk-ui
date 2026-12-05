@@ -486,6 +486,25 @@ function setMode(m) { mode = m; localStorage.setItem("calldesk_mode", m); if (S)
   $("scalpHint").textContent = m === "hold" ? "Hold to buy, let go to sell. If the app loses touch with your PC for a few seconds, the bot sells."
     : "Tap to buy, tap again to sell. Keep the app open: if it closes or loses touch for a few seconds, the bot sells."; }
 
+// the live CALL's orders go into the empty rows once (per CALL), so Upd only needs the new cash out
+let FILLED_FOR = null, LAST_FILL = null;
+function rowVals() { return [0, 1, 2].map(i => ["d", "p", "x"].map(k => $(k + i).value.trim()).join("|")).join("/"); }
+function fillFromCall(c) {
+  const rows = [0, 1, 2], now = rowVals();
+  if (rows.some(i => ["d", "p", "x"].some(k => $(k + i) === document.activeElement))) return;   // never while typing
+  if (!c || c.cancelled || c.cashed || !c.legs || !c.legs.length) {      // no CALL here: take back only what WE filled in
+    if (LAST_FILL && now === LAST_FILL) { rows.forEach(i => ["d", "p", "x"].forEach(k => $(k + i).value = "")); rows.forEach(showProfit); }
+    FILLED_FOR = LAST_FILL = null; return;
+  }
+  const key = (c.coin || "BTC") + c.close + ":" + c.legs.map(l => l.price + "," + l.dollars + "," + l.tp).join(";");
+  if (FILLED_FOR === key) return;
+  FILLED_FOR = key;
+  if (now.replace(/[|/]/g, "") && now !== LAST_FILL) return;             // what you typed stays
+  rows.forEach(i => { const l = c.legs[i];
+    $("d" + i).value = l ? String(+l.dollars) : ""; $("p" + i).value = l ? String(Math.round(l.price * 100)) : "";
+    $("x" + i).value = l && l.tp ? String(Math.round(l.tp * 100)) : ""; showProfit(i); });
+  LAST_FILL = rowVals();
+}
 function buildRows() {
   const tb = $("rows"); tb.innerHTML = "";
   for (let i = 0; i < 3; i++) {
@@ -656,7 +675,15 @@ const cw = () => COIN === "BTC" ? "" : COIN + " ";
 function cashOut() { cmd(`CALL ${cw()}CASHOUT`, cw().toLowerCase() + "cashout"); }
 function updateTp(i) {
   const d = $("d" + i).value.trim(), p = $("p" + i).value.trim(), x = $("x" + i).value.trim();
-  if (!d && !p) { banner("refused", "NOT SENT", [`row ${i + 1} is empty - nothing to update`]); return; }
+  // 12-05 16:20 the owner: Update must re-set the cash out of a live bet - a cash out alone (spend and
+  // price left empty) changes that order's cash out; the rows are also filled in from the live CALL
+  const cl0 = S && S.call, L0 = (cl0 && !cl0.cancelled && !cl0.cashed && cl0.legs) || [];
+  if (!d && !p) {
+    if (!L0[i]) { banner("refused", "NOT SENT", [L0.length ? `the CALL has no order ${i + 1}` : `no ${cw()}CALL working - row ${i + 1} is empty`]); return; }
+    if (!x) return cmd(`CALL ${cw()}TP ${i + 1} OFF`, `update order ${i + 1}`);
+    const c0 = cents(x); if (c0 == null) { banner("refused", "NOT SENT", ["cash out must be 1-99c"]); return; }
+    return cmd(`CALL ${cw()}TP ${i + 1} ${(c0 / 100).toFixed(2)}`, `update order ${i + 1}`);
+  }
   let k = 0; for (let j = 0; j <= i; j++) if ($("d" + j).value.trim() || $("p" + j).value.trim()) k++;
   // 12-03 16:17: a changed price or $ changes the working order itself (CALL SET) - the bid is moved
   const cl = S && S.call, L = (cl && !cl.cancelled && !cl.cashed && !cl.settled && cl.legs) || [];
@@ -1236,6 +1263,7 @@ function frame() {                                       // the scalp chart ~30 
   requestAnimationFrame(frame); }
 requestAnimationFrame(frame);
 function setCoin(c) {
+  FILLED_FOR = null; LAST_FILL = rowVals();     // the rows follow the coin: its CALL's orders, or empty
   if (!COINS.includes(c)) c = "BTC";
   if (c === COIN && S && (S.coin || "BTC") === c) return;
   COIN = c; localStorage.setItem("calldesk_coin", c); $("coin").value = c;
@@ -1276,6 +1304,7 @@ function render(s) {
   const t = s.today; $("today").textContent = !t ? "Today: reading Kalshi…" : !t.n ? "Today: no CALLs settled yet"
     : `Today ${money(t.pnl)} · Won ${t.won} of ${t.n} (${Math.round(100 * t.won / t.n)}%)`;
   $("today").className = !t || !t.n ? "dim" : (t.pnl >= 0 ? "pos" : "neg");
+  fillFromCall(s.call);
   const c = s.call, oth = (s.calls_other || []).length ? ` <span class="dim">· also working: ${s.calls_other.join(", ")}</span>` : "";
   if (!c) $("working").innerHTML = `<span class="dim">no ${COIN === "BTC" ? "" : COIN + " "}CALL working</span>` + oth;
   else { const sw = ((c.coin && c.coin !== "BTC") ? c.coin + " " : "") + (c.side === "YES" ? "UP" : "DOWN");
