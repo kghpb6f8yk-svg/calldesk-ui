@@ -89,6 +89,11 @@
   .profit { font-size:11px; font-weight:700; white-space:nowrap; height:14px; line-height:14px; }
   .side button { padding:11px 8px; font-size:15px; }
   #working { font-size:13px; }
+  .fbcard { display:flex; flex-direction:column; gap:8px; }
+  .fbbtn { width:100%; font-weight:700; }
+  #fbForm { display:flex; flex-direction:column; gap:8px; }
+  #fbForm input, #fbForm textarea { width:100%; box-sizing:border-box; font:inherit; font-size:16px; color:inherit;
+    background:#0b0f1b; border:1px solid rgba(255,255,255,.15); border-radius:10px; padding:9px 10px; resize:vertical; }
   .seg { display:flex; background:#3c4043; border-radius:9px; padding:3px; }
   .seg button { flex:1; padding:6px 12px; background:transparent; font-size:13px; border-radius:7px; }
   .seg button.on { background:#5f6368; }
@@ -407,6 +412,16 @@
         <button class="grow" onclick="SETDIRTY = false; fillSettings(true)">UNDO CHANGES</button>
       </div>
       <div class="hint">CALL limits apply to your next CALL. The bots pick up the rest at the next window.</div>
+      <div class="card fbcard">
+        <button class="grow fbbtn" id="fbOpen" onclick="fbToggle()">Feedback</button>
+        <div id="fbForm" style="display:none">
+          <div class="seg" id="fbKind"><button data-k="problem" class="on">Problem</button><button data-k="suggestion">Suggestion</button></div>
+          <input id="fbName" placeholder="Your name" maxlength="40" autocomplete="name">
+          <textarea id="fbText" rows="5" maxlength="2500" placeholder="What happened, or what would make the app better?"></textarea>
+          <div class="hint" id="fbHint">Sent with your name, the coin, the screen and the last message you saw.</div>
+          <button class="grow blue" id="fbSend" onclick="fbSend()">SEND FEEDBACK</button>
+        </div>
+      </div>
     </div>
 
     <!-- WINDOWS -->
@@ -565,7 +580,9 @@ function balInfo() {
     (b.positions != null ? ["In open positions " + usd(b.positions), "Total " + usd(b.cash + b.positions)] : [])
       .concat(sh.length > 1 ? sh.map(([k, v]) => "Shard " + k + " " + usd(v)) : []));
 }
+let LASTBAN = "";
 function banner(status, head, msgs) {
+  LASTBAN = (head + " " + (msgs || []).join(" ")).slice(0, 180);
   const c = {confirmed: "linear-gradient(135deg,rgba(22,196,127,.92),rgba(11,140,90,.92))",
              not_sold: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
              partly_sold: "linear-gradient(135deg,rgba(255,159,28,.92),rgba(220,110,10,.92))",
@@ -936,6 +953,31 @@ function drawMini(cv, pts, strike, t0, t1, px) {
   const lp = pts[pts.length - 1], up = !strike || lp[1] >= strike;
   g.fillStyle = up ? "#5cf08c" : "#ff6b5e"; g.beginPath(); g.arc(x(lp[0]), y(lp[1]), 3.5 * k, 0, 7); g.fill();
 }
+// ---- Feedback (12-05 16:32 the owner): suggestions or problems from anyone's app, collected on the owner's PC
+let FBKIND = "problem", FBLAST = "";
+function fbToggle(force) {
+  const f = $("fbForm"), on = force != null ? force : f.style.display === "none";
+  f.style.display = on ? "" : "none"; $("fbOpen").textContent = on ? "Close feedback" : "Feedback";
+  if (on) { FBLAST = LASTBAN;                // the last message before the form opened
+    $("fbName").value = localStorage.getItem("calldesk_fbname") || ""; setTimeout(() => $("fbText").focus(), 50); }
+}
+$("fbKind").addEventListener("click", e => { const k = e.target.dataset && e.target.dataset.k; if (!k) return;
+  FBKIND = k; [...$("fbKind").children].forEach(b => b.classList.toggle("on", b.dataset.k === k)); });
+async function fbSend() {
+  const text = $("fbText").value.trim(), name = $("fbName").value.trim();
+  if (!text) { banner("refused", "NOT SENT", ["type your feedback first"]); return; }
+  localStorage.setItem("calldesk_fbname", name);
+  $("fbSend").disabled = true; banner("sending", "SENDING FEEDBACK…", []);
+  const ctx = {coin: COIN, tab: LASTTAB || TAB, last: FBLAST, mode: typeof mode !== "undefined" ? mode : "",
+               screen: innerWidth + "x" + innerHeight, app: (navigator.userAgent.match(/(iPhone|Android|iPad|Windows|Mac)/) || ["?"])[0]};
+  try {
+    const r = await api("/api/feedback", {text, name, kind: FBKIND, ctx});
+    if (r && r.status === "confirmed") { banner("confirmed", "FEEDBACK SENT", [r.msg]); $("fbText").value = ""; fbToggle(false); }
+    else banner("refused", "NOT SENT", [(r && r.msg) || "the PC's app server needs the newest update for Feedback"]);
+  } catch (e) { banner("refused", "NOT SENT", ["the PC's app server needs the newest update for Feedback"]); }
+  $("fbSend").disabled = false;
+}
+
 // ---- settings (12-03): limits, insurance, reversals, scalping - straight into config.json on your PC
 const SETUI = [
   ["CALL limits"], ["CALL_MAX_ORDER_DOLLARS", "$"], ["CALL_MAX_DOLLARS", "$"],
