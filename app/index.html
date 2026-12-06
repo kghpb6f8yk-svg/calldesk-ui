@@ -89,6 +89,8 @@
   .profit { font-size:11px; font-weight:700; white-space:nowrap; height:14px; line-height:14px; }
   .side button { padding:11px 8px; font-size:15px; }
   #working { font-size:13px; }
+  #sendBtn.armed { background:linear-gradient(135deg,#ffb84d,#ff7a1a) !important; animation:armp .5s ease-in-out infinite alternate; }
+  @keyframes armp { from { filter:brightness(1); } to { filter:brightness(1.25); } }
   .fbcard { display:flex; flex-direction:column; gap:8px; }
   .fbbtn { width:100%; font-weight:700; }
   #fbForm { display:flex; flex-direction:column; gap:8px; }
@@ -366,7 +368,7 @@
           <tbody id="rows"></tbody>
         </table>
         <div class="row" style="margin-top:4px">
-          <button class="grow blue" onclick="sendCall()">SEND CALL</button>
+          <button class="grow blue" id="sendBtn" onclick="sendCall()">SEND CALL</button>
           <button class="grow" style="background:#5f6368; white-space:nowrap; font-size:13px" onclick="cashOut()">CANCEL / CASH OUT</button>
         </div>
       </div>
@@ -491,7 +493,7 @@ function cleanTok(v) {               // a pasted line like  "token": "Ab3x-_9", 
   const m = v.match(/token"?\s*:\s*"([^"]+)"/i); if (m) v = m[1];
   return v.replace(/[^A-Za-z0-9_-]/g, ""); }
 function saveTok() { TOKEN = cleanTok($("tok").value); localStorage.setItem("calldesk_token", TOKEN); start(); }
-function setSide(s) { side = s; $("bUp").className = "grow " + (s === "UP" ? "green" : "off");
+function setSide(s) { if (s !== side) disarm(); side = s; $("bUp").className = "grow " + (s === "UP" ? "green" : "off");
   $("bDown").className = "grow " + (s === "DOWN" ? "red" : "off"); }
 let DDBUSY = false;
 async function doubleDown() {
@@ -691,11 +693,24 @@ function sendCall() {
   if (!legs.length && !err) err = "fill in at least one order";
   const cap = S && S.limits.window; if (!err && cap && tot > cap + 1e-9) err = `$${tot} is over the $${cap} limit`;
   if (err) { banner("refused", "NOT SENT", [err]); return; }
-  cmd(`CALL ${COIN === "BTC" ? "" : COIN + " "}${side} ${legs.join(" ")}`, (COIN === "BTC" ? "" : COIN + " ") + "call");
+  // 12-05 20:32 the owner: a $75 CALL he says he never placed. A CALL now takes TWO taps: the first shows
+  // exactly what would be sent, the second (within 4 s, same CALL) sends it. Anything else cancels it.
+  const text = `CALL ${COIN === "BTC" ? "" : COIN + " "}${side} ${legs.join(" ")}`, b = $("sendBtn");
+  if (!ARMED || ARMED.text !== text || Date.now() - ARMED.at > 4000) {
+    ARMED = {text, at: Date.now()}; clearTimeout(ARMED_T);
+    b.textContent = `TAP AGAIN: ${COIN === "BTC" ? "" : COIN + " "}${side} $${tot % 1 ? tot.toFixed(2) : tot}`;
+    b.classList.add("armed");
+    ARMED_T = setTimeout(disarm, 4000);
+    return;
+  }
+  disarm();
+  cmd(text, (COIN === "BTC" ? "" : COIN + " ") + "call");
 }
+let ARMED = null, ARMED_T = null;
+function disarm() { ARMED = null; clearTimeout(ARMED_T); const b = $("sendBtn"); if (b) { b.textContent = "SEND CALL"; b.classList.remove("armed"); } }
 // 12-05 14:38 a CALL per coin: CASH OUT / SET / TP name the coin you're on (none = BTC, as before)
 const cw = () => COIN === "BTC" ? "" : COIN + " ";
-function cashOut() { cmd(`CALL ${cw()}CASHOUT`, cw().toLowerCase() + "cashout"); }
+function cashOut() { disarm(); cmd(`CALL ${cw()}CASHOUT`, cw().toLowerCase() + "cashout"); }
 function updateTp(i) {
   const d = $("d" + i).value.trim(), p = $("p" + i).value.trim(), x = $("x" + i).value.trim();
   // 12-05 16:20 the owner: Update must re-set the cash out of a live bet - a cash out alone (spend and
@@ -1311,6 +1326,7 @@ function frame() {                                       // the scalp chart ~30 
   requestAnimationFrame(frame); }
 requestAnimationFrame(frame);
 function setCoin(c) {
+  disarm();
   FILLED_FOR = null; LAST_FILL = rowVals();     // the rows follow the coin: its CALL's orders, or empty
   if (!COINS.includes(c)) c = "BTC";
   if (c === COIN && S && (S.coin || "BTC") === c) return;
