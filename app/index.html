@@ -300,8 +300,14 @@
   #tabs button.on { text-shadow:0 1px 6px rgba(160,180,255,.6); }
 
   /* Double Down + Charts (12-05) */
-  .ddb { margin-left:auto; padding:7px 10px; border-radius:12px; font-weight:800; font-size:12px; letter-spacing:.4px; color:#fff;
-         background:linear-gradient(135deg,#ff9f1c,#ff5e3a); border:1px solid rgba(255,255,255,.25); box-shadow:0 4px 14px rgba(255,120,40,.35); }
+  /* 12-05 19:20 the owner: Double Down as wide as the Tap/Hold switch, and gold like FLIP (class orange) */
+  #pgScalp .head .seg { width:var(--ddw); box-sizing:border-box; }
+  #pgScalp .head .seg button { flex:1; }
+  .ddb { margin-left:auto; width:var(--ddw); box-sizing:border-box; padding:8px 6px; border-radius:12px; font-weight:800;
+         font-size:12.5px; letter-spacing:.2px; white-space:nowrap; color:#fff; }
+  #pgScalp { --ddw:176px; }
+  #pgScalp .ddb, #pgScalp .head .seg { flex:none; }
+  #pgScalp #sz { flex:0 1 80px; min-width:52px; width:auto !important; }
   .ddb:disabled { opacity:.5; }
   .chbtn { padding:6px 11px; border-radius:12px; font-weight:700; font-size:13px; color:#fff;
            background:linear-gradient(135deg,rgba(91,124,255,.55),rgba(122,92,255,.45)); border:1px solid rgba(255,255,255,.22); }
@@ -387,7 +393,7 @@
             <button id="mHold" class="on" onclick="setMode('hold')">Hold</button></div></div>
         <div class="row" style="margin-top:7px"><span class="dim">Size $</span><input id="sz" type="number"
           inputmode="decimal" value="5" style="width:80px"><span class="dim" id="szcap"></span>
-          <button id="dd" class="ddb" style="display:none" onclick="doubleDown()">⇈ DOUBLE DOWN</button></div>
+          <button id="dd" class="ddb orange" style="display:none" onclick="doubleDown()">⇈ DOUBLE DOWN</button></div>
         <div id="scalpInfo" style="margin-top:6px; min-height:34px" class="dim">-</div>
       </div>
       <div class="card stripbox" style="flex:0 1 170px">
@@ -1367,7 +1373,7 @@ function render(s) {
     // 12-05 the owner: Double Down - Tap mode only, while a scalp is open and there's room in the window budget
     const dd = $("dd"), canDD = mode === "tap" && !o.selling && o.dd_add > 0 && (o.coin || "BTC") === COIN;
     dd.style.display = canDD ? "" : "none";
-    if (canDD) dd.textContent = `⇈ DOUBLE DOWN +$${Number(o.dd_add).toFixed(2)}`;
+    if (canDD) { const a = Number(o.dd_add); dd.textContent = `⇈ DOUBLE DOWN +$${a % 1 ? a.toFixed(2) : a.toFixed(0)}`; }
   } else { $("sUp").textContent = "▲ UP"; $("sDown").textContent = "▼ DOWN"; $("dd").style.display = "none";
     const la = sc.last; $("scalpInfo").innerHTML = la ? `Last scalp: ${la.sold} of ${la.n} sold` + (la.pnl != null ? ` · <b class="${la.pnl >= 0 ? "pos" : "neg"}">${money(la.pnl)}</b>` : "") +
       (la.left ? ` · ${la.left} riding` : "") + (la.how === "dead-man" ? " · sold by the safety cut-off" : la.how === "auto-close" ? " · cashed out before the window closed"
