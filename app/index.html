@@ -1564,7 +1564,7 @@ function drawStripOld(cv, d, now, strike) {   // no candles yet: the last 10 min
 }
 function showLogin(msg) { $("main").style.display = "none"; $("login").style.display = "block";
   if (msg) $("login").querySelector(".dim").textContent = msg; }
-let es = null;
+let es = null, PXAT = 0;
 function start() {
   if (!TOKEN) return showLogin();
   $("login").style.display = "none"; $("main").style.display = "flex";
@@ -1573,6 +1573,12 @@ function start() {
   if (es) es.close();
   es = new EventSource("/api/stream?t=" + encodeURIComponent(TOKEN) + "&coin=" + COIN);
   es.onmessage = e => { try { render(JSON.parse(e.data)); } catch (x) {} };
+  // 12-05 19:24 the owner: faster contract prices - between the full updates the PC sends the prices (from
+  // Kalshi's live WebSocket) and the open scalp every 0.25 s; they go straight onto the screen
+  es.addEventListener("px", e => { try { const q = JSON.parse(e.data);
+    if (!S || (q.coin || "BTC") !== COIN || (S.coin || "BTC") !== COIN) return;
+    render(Object.assign({}, S, {yes_bid: q.yes_bid, yes_ask: q.yes_ask, book_src: q.src, scalp: q.scalp || S.scalp, now: q.now}));
+    PXAT = Date.now(); } catch (x) {} });
   es.onerror = () => { $("conn").textContent = "reconnecting…"; };
 }
 $("coin").innerHTML = COINS.map(c => `<option value="${c}">${c}</option>`).join(""); $("coin").value = COIN;
