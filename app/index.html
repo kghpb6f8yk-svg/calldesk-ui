@@ -1125,11 +1125,32 @@ let HIST = [], HISTCOIN = null;                          // [[t, price]] - Coinb
 let TIPAT = 0;                                           // when the newest price arrived (performance.now)
 function liveAdd(pts) {
   const last = HIST.length ? HIST[HIST.length - 1][0] : 0;
+  // 12-08 17:55 the owner: "1 hour chart looks weird" - a straight line across the time the phone had
+  // the app in the background (no prices came in). The PC kept them: fetch the hour again.
+  if (last && pts.length && pts[0][0] - last > GAPFILL) refillHistory();
   let added = false;
   pts.forEach(p => { if (p[0] > last + 0.01) { HIST.push(p); added = true; } });
   if (added) TIPAT = performance.now();
   const cut = (Date.now() / 1000 + CLK) - 3700;
   if (HIST.length && HIST[0][0] < cut) HIST = HIST.filter(p => p[0] >= cut);
+}
+const GAPFILL = 8, GAPDRAW = 20;                       // refetch after an 8 s hole; never draw across 20 s
+let REFILL_AT = 0;
+function mergeHist(a, b) {                               // both [[t, price]], one per second, sorted
+  const m = new Map(); a.concat(b).forEach(p => m.set(Math.round(p[0]), p));
+  return [...m.values()].sort((x, y) => x[0] - y[0]);
+}
+function refillHistory() {
+  if (Date.now() - REFILL_AT < 10000) return;            // at most every 10 s
+  REFILL_AT = Date.now(); const c = COIN;
+  api("/api/history?coin=" + c).then(r => { if (c !== COIN || !r || !r.trail) return;
+    HIST = mergeHist(r.trail, HIST); }).catch(() => {});
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { REFILL_AT = 0; refillHistory(); } });
+function segs(pts, gap = GAPDRAW) {                      // split where prices are missing for over `gap` s
+  const out = []; let cur = [];
+  pts.forEach(p => { if (cur.length && p[0] - cur[cur.length - 1][0] > gap) { out.push(cur); cur = []; } cur.push(p); });
+  if (cur.length) out.push(cur); return out;
 }
 function loadHistory() {
   const c = COIN; HIST = []; HISTCOIN = c;
@@ -1238,7 +1259,7 @@ function drawPriceChart(cv, o) {
     raw = r2; }
   if (raw.length < 2) { g.fillStyle = "#8b95a7"; g.font = `${12 * k}px -apple-system, sans-serif`;
     g.fillText(HIST.length ? "collecting prices…" : "waiting for prices…", 10 * k, H / 2); return; }
-  let smooth = avg60(all).filter(p => p[0] >= t0);
+  let smooth = [].concat(...segs(all, Math.max(GAPDRAW, step * 2.5)).map(avg60)).filter(p => p[0] >= t0);
   const f = Math.min(1, (performance.now() - TIPAT) / 1000 / Math.max(0.5, Math.min(2, GAP.avg)));
   raw = grow(raw, f); smooth = grow(smooth, f);
   let lo = Infinity, hi = -Infinity;
@@ -1271,6 +1292,7 @@ function drawPriceChart(cv, o) {
   const mid = (a, b) => [(x(a[0]) + x(b[0])) / 2, (y(a[1]) + y(b[1])) / 2];
   for (let i = 1; i < raw.length; i++) {                 // midpoint to midpoint, curving through each price
     const a = raw[i - 1], b = raw[i], d = b[1] - a[1];
+    if (b[0] - a[0] > Math.max(GAPDRAW, step * 2.5)) continue;   // a hole in the prices: leave it empty
     const fa = Math.min(1, Math.max(0, (now - b[0]) / fade));
     const c = d > 0 ? mixRGB(GR, GY, fa) : d < 0 ? mixRGB(RD, GY, fa) : GY;
     g.strokeStyle = `rgba(${c[0]},${c[1]},${c[2]},${(0.95 - 0.55 * fa).toFixed(2)})`;
@@ -1297,7 +1319,7 @@ function drawPriceChart(cv, o) {
   // Kalshi's 60-second average, in front: smooth, glowing, with the ball at its end
   g.save(); g.shadowColor = "rgba(255,184,77,.65)"; g.shadowBlur = 8 * k;
   g.strokeStyle = "#ffb84d"; g.lineWidth = 3 * k; g.lineJoin = "round";
-  g.beginPath(); curve(g, smooth, x, y); g.stroke();
+  g.beginPath(); segs(smooth, Math.max(GAPDRAW, step * 2.5)).forEach(sg => curve(g, sg, x, y)); g.stroke();
   g.restore();
   if (partial) { g.fillStyle = "rgba(139,149,167,.85)"; g.font = `${10 * k}px -apple-system, sans-serif`;
     g.fillText(partial, padL + 4 * k, H - 4 * k); }
@@ -1595,7 +1617,8 @@ function start() {
     if (!S || (q.coin || "BTC") !== COIN || (S.coin || "BTC") !== COIN) return;
     render(Object.assign({}, S, {yes_bid: q.yes_bid, yes_ask: q.yes_ask, book_src: q.src, scalp: q.scalp || S.scalp, now: q.now}));
     PXAT = Date.now(); } catch (x) {} });
-  es.onerror = () => { $("conn").textContent = "reconnecting…"; };
+  es.onerror = () => { $("conn").textContent = "reconnecting…"; REFILL_AT = 0; };
+  es.onopen = () => refillHistory();
 }
 $("coin").innerHTML = COINS.map(c => `<option value="${c}">${c}</option>`).join(""); $("coin").value = COIN;
 $("coinLbl").textContent = COIN;
