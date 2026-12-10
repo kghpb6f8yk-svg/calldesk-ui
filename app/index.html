@@ -114,6 +114,21 @@
   #acctBox { display:none; flex-direction:column; gap:6px; } #acctBox .row { gap:6px; }
   #updBox { display:none; flex-direction:column; gap:6px; } #updBox .row { gap:6px; } #updBox ul { margin:2px 0 0 18px; padding:0; }
   #updBox .grow { width:100%; } .updErr { color:#ffb84d; font-size:13px; }
+  #wn { position:fixed; inset:0; z-index:60; display:none; align-items:center; justify-content:center;
+    background:rgba(3,6,14,.72); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); padding:18px; }
+  #wn.show { display:flex; }
+  #wnCard { position:relative; width:100%; max-width:420px; max-height:calc(100% - 20px); overflow:auto;
+    background:linear-gradient(180deg,#1b2233,#121726); border:1px solid rgba(255,255,255,.12); border-radius:18px;
+    padding:16px 16px 64px; box-shadow:0 20px 60px rgba(0,0,0,.6); }
+  #wnTag { font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:#8ea2ff; font-weight:700; }
+  #wnImg { width:100%; border-radius:12px; margin:10px 0 12px; display:block; background:#0b0f1a;
+    border:1px solid rgba(255,255,255,.08); max-height:46vh; object-fit:contain; }
+  #wnImg[src=""] { display:none; }
+  #wnTitle { font-size:20px; font-weight:800; margin:2px 0 6px; } #wnText { color:#c9d1e6; line-height:1.45; font-size:15px; }
+  #wnDots { position:absolute; left:16px; bottom:24px; display:flex; gap:6px; }
+  #wnDots i { width:7px; height:7px; border-radius:50%; background:rgba(255,255,255,.22); } #wnDots i.on { background:#8ea2ff; }
+  #wnNext { position:absolute; right:14px; bottom:12px; min-width:52px; height:44px; border-radius:22px; font-size:22px; }
+  #wnNext.close { font-size:16px; font-weight:800; padding:0 20px; }
   #invOut { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:13px; }
   .invList { font-size:13px; line-height:1.5; }
   .hint { font-size:11px; color:var(--dim); }
@@ -364,12 +379,23 @@
 
 <div id="banner" onclick="hideBanner()"></div>
 
+<!-- 12-09 13:54 the owner: "when updates are pushed to users let's have it show a what's new when they open the
+app with a picture of the feature and a description ... an arrow button in the bottom right ... the last page
+having a close button" -->
+<div id="wn" role="dialog" aria-modal="true"><div id="wnCard">
+  <div id="wnTag">What's new</div>
+  <img id="wnImg" src="" alt="">
+  <div id="wnTitle"></div><div id="wnText"></div>
+  <div id="wnDots"></div>
+  <button id="wnNext" class="blue" onclick="wnNext()" aria-label="Next">→</button>
+</div></div>
+
 <div id="main">
   <div id="topgap" class="dim"><span id="conn">connecting…</span><span id="bal" onclick="balInfo()"></span>
     <button id="upd" onclick="location.reload()">⟳ New screen – tap to load</button></div>
   <div class="card">
     <div class="head"><div><select id="coin" onchange="setCoin(this.value)" aria-label="Coin"></select>
-      <b id="win">-</b></div><div class="row"><span id="mv" class="pill"></span><svg id="ring" viewBox="0 0 36 36"><circle class="bg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2"/><circle class="fg" id="ringfg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="0"/></svg><div class="big" id="left">-</div></div></div>
+      <b id="win">-</b></div><div class="row"><span id="mv" class="pill" onclick="pnlParts()"></span><svg id="ring" viewBox="0 0 36 36"><circle class="bg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2"/><circle class="fg" id="ringfg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="0"/></svg><div class="big" id="left">-</div></div></div>
     <div class="head"><div><span id="coinLbl">BTC</span> <b id="btc">-</b></div><div id="dist" class="dim">-</div></div>
     <div id="book" class="book"><div class="bk up" id="bkUp"><span class="bl">UP</span><b id="bkU">-</b></div>
       <div class="bk dn" id="bkDn"><span class="bl">DOWN</span><b id="bkD">-</b></div></div>
@@ -443,6 +469,7 @@
         <button class="grow" onclick="SETDIRTY = false; fillSettings(true)">UNDO CHANGES</button>
       </div>
       <div class="hint">CALL limits apply to your next CALL. The bots pick up the rest at the next window.</div>
+      <button class="grow" id="wnLink" onclick="whatsNew(true)">What's new</button>
       <div class="card fbcard">
         <button class="grow fbbtn" id="fbOpen" onclick="fbToggle()">Feedback</button>
         <div id="fbForm" style="display:none">
@@ -812,6 +839,7 @@ async function scalpStop() {
 }
 function wireScalp(btn, s) {
   const down = e => { e.preventDefault();
+    if (mode === "hold" && !held && S && S.scalp && S.scalp.open && !starting) { scalpStop(); return; }   // held while away: a tap sells it
     if (mode === "hold") { if (held) return; held = true; scalpStart(s); }
     else { if (S && S.scalp && S.scalp.open) scalpStop(); else scalpStart(s); } };
   const up = e => { if (mode === "hold" && held) { e.preventDefault(); held = false; scalpStop(); } };
@@ -871,9 +899,57 @@ let CLK = 0;
 // profit in the window that's running, like Kalshi's bubble: an open scalp, else the CALL's filled
 // contracts valued at the bid you'd sell into now (less Kalshi's taker fee), plus anything already
 // sold at its take profit, minus what they cost. Trades made on Kalshi's own site aren't in it.
+// 12-09 13:59 the owner: "if I'm in a bet and decide to scalp as well it will replace the profit and loss with
+// only the scalps profit and loss. Instead it needs to reflect the combined total" - the CALL and the scalp
+// are added up; tap the pill for each one.
 function livePnl(s) {
+  const parts = [], o = s.scalp && s.scalp.open;
+  if (o && o.now_pnl != null && (o.coin || "BTC") === COIN) parts.push({k: "Scalp", pnl: o.now_pnl, value: o.bid != null ? o.n * o.bid : 0});
+  const c = callPnl(s);
+  if (c) parts.push(Object.assign({k: "Call"}, c));
+  if (!parts.length) return null;
+  return {pnl: Math.round(parts.reduce((a, x) => a + x.pnl, 0) * 100) / 100,
+          value: parts.reduce((a, x) => a + x.value, 0), parts: parts};
+}
+let WN = null, WNI = 0;
+async function whatsNew(force) {
+  let w; try { w = await api("/api/whatsnew"); } catch (e) { return; }
+  if (!w || !w.version || !(w.items || []).length) return;
+  if (!force && localStorage.getItem("calldesk_wn_seen") === w.version) return;
+  WN = w; WNI = 0; wnShow(); $("wn").classList.add("show");
+}
+function wnShow() {
+  const it = WN.items[WNI], last = WNI === WN.items.length - 1;
+  $("wnTag").textContent = `What's new in ${WN.version}` + (WN.items.length > 1 ? ` · ${WNI + 1} of ${WN.items.length}` : "");
+  $("wnImg").src = it.image ? it.image + "?v=" + encodeURIComponent(WN.version) : ""; $("wnImg").alt = it.title || "";
+  $("wnTitle").textContent = it.title || ""; $("wnText").textContent = it.text || "";
+  $("wnDots").innerHTML = WN.items.length > 1 ? WN.items.map((x, i) => `<i class="${i === WNI ? "on" : ""}"></i>`).join("") : "";
+  const b = $("wnNext"); b.textContent = last ? "Close" : "→"; b.classList.toggle("close", last);
+  b.setAttribute("aria-label", last ? "Close" : "Next");
+}
+function wnNext() {
+  if (WNI < WN.items.length - 1) { WNI++; return wnShow(); }
+  $("wn").classList.remove("show"); localStorage.setItem("calldesk_wn_seen", WN.version);
+}
+let LASTP = null, HELDTOLD = null;
+function heldAway(s) {                     // 12-09 Hold While Away: say so once when you come back
   const o = s.scalp && s.scalp.open;
-  if (o && o.now_pnl != null && (o.coin || "BTC") === COIN) return {pnl: o.now_pnl, value: o.bid != null ? o.n * o.bid : 0};
+  if (!o || !o.held_away || HELDTOLD === o.held_away) return;
+  HELDTOLD = o.held_away;
+  banner("confirmed", `HELD WHILE YOU WERE AWAY - ${o.n} ${o.side === "YES" ? "UP" : "DOWN"}`,
+    [`Now ${o.now_pnl != null ? money(o.now_pnl) : "-"}. Tap UP or DOWN on the Scalp page to sell.`]);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden" && S && S.scalp && S.scalp.open && TOKEN)
+    fetch("/api/scalp", {method: "POST", keepalive: true, headers: {"X-Token": TOKEN, "X-Session": SESSION,
+      "Content-Type": "application/json"}, body: JSON.stringify({action: "away"})}).catch(() => {});
+});
+function pnlParts() {
+  if (!LASTP) return;
+  const t = LASTP.parts.map(x => `${x.k} ${money(x.pnl)}`).join(" · ");
+  banner("confirmed", LASTP.parts.length > 1 ? `${t} · Total ${money(LASTP.pnl)}` : `${t} - cash out now: $${LASTP.value.toFixed(2)}`);
+}
+function callPnl(s) {
   const c = s.call;
   if (!c || !c.open_now || c.cashed || !s.yes_bid || !s.yes_ask || (c.coin || "BTC") !== COIN) return null;
   const bid = c.side === "YES" ? s.yes_bid : 1 - s.yes_ask;
@@ -1029,7 +1105,7 @@ const SETUI = [
   ["CALL limits"], ["CALL_MAX_ORDER_DOLLARS", "$"], ["CALL_MAX_DOLLARS", "$"],
   ["Insurance"], ["TP_ENABLED"], ["TP_PRICE", "¢"], ["TP_TRAIL", "¢"],
   ["Reversal bet (after Insurance)"], ["TP_REVERSE_PCT", "%"], ["TP_REVERSE_MAX", "$"], ["TP_LADDER_PCT", "%"],
-  ["Scalping"], ["SCALP_ENABLED"], ["SCALP_MAX_DOLLARS", "$"], ["SCALP_DD_REPEAT"],
+  ["Scalping"], ["SCALP_ENABLED"], ["SCALP_MAX_DOLLARS", "$"], ["SCALP_DD_REPEAT"], ["SCALP_HOLD_AWAY"],
 ];
 let SETDIRTY = false, SETBUILT = "";
 // 12-03 13:38 the owner: 'the little "i" ... so users can have an explanation of each function'
@@ -1043,6 +1119,7 @@ const INFO = {
   TP_REVERSE_MAX: "The most one reversal bet can spend, however big Insurance's profit was.",
   TP_LADDER_PCT: "Another share of the same profit rests small buy orders on the other side, one every 1¢ from just under the reversal bet's price down to 1¢ - so a bigger reversal fills more. 0 = no ladder.",
   SCALP_ENABLED: "Lets the SCALP tab trade. Hold (or tap) UP or DOWN to buy, let go (or tap again) to sell. If the app loses touch with your PC for a few seconds, the bot sells for you. OFF: the scalp buttons can't buy anything.",
+  SCALP_HOLD_AWAY: "ON: if you leave the app (or it loses touch with your PC) with a scalp open, the bot does NOT sell it - it rides until you come back and tap UP or DOWN to sell, or settles at Kalshi when the window ends. OFF: the bot sells a few seconds after the app goes away, and cashes out 20 s before the window ends.",
   SCALP_DD_REPEAT: "Double Down (Tap mode, while a scalp is open) buys the same side again for the scalp's current $, so the bet doubles - never past Max $ per window. OFF: once per scalp. ON: it can double again ($5 → $10 → $20 …) until the window budget is reached.",
   SCALP_MAX_DOLLARS: "The most one scalp can spend. The Size $ on the SCALP tab can't go over this.",
 };
@@ -1448,7 +1525,7 @@ function render(s) {
   const h = s.h24 || H24web, d = s.day;
   const R = h ? {high: h.high, low: h.low, last: (d && d.last) || h.last, trail: d ? d.trail : []}
               : (d ? {high: d.high, low: d.low, last: d.last, trail: d.trail} : null);
-  const P = livePnl(s);                                   // what this window makes if you cash out now
+  const P = livePnl(s); LASTP = P; heldAway(s);                        // what this window makes if you cash out now
   G.pnl.set(P ? P.pnl : null, 0);                         // a new position counts up from $0
   $("mv").title = P ? `cash out now: $${P.value.toFixed(2)}` : "";
   $("hi").textContent = R ? fmt(R.high) : "-"; $("lo").textContent = R ? fmt(R.low) : "-";
@@ -1773,6 +1850,7 @@ async function start() {
   if (a) AUTH = a;
   if (AUTH && AUTH.login && !AUTH.signed_in) { if (SESSION) setSession(""); return showAuth(); }
   $("login").style.display = "none"; $("auth").style.display = "none"; $("main").style.display = "flex";
+  if (!WN) setTimeout(() => whatsNew(false), 700);
   api("/api/state?coin=" + COIN).then(render).catch(() => {});
   loadHistory();
   if (es) es.close();
