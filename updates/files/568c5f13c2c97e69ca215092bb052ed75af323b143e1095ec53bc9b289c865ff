@@ -1,0 +1,2870 @@
+"""call.py - the CALL feature (11-22 12:07 the owner).
+
+The owner watches BTC and sometimes knows what the next 15-minute window will do.
+From his phone he publishes to a private ntfy command topic:
+
+    CALL UP .40 $10 <secret>        (or DOWN; price .40 / 40 / 40c; $10 or 10$)
+    CALL CANCEL <secret>            drops a CALL that has not settled yet
+    CALL UP .45 $10 .40 $10 .35 $5 <secret>   a LADDER (12-01 17:33 the owner: "give me 3
+                                    spend and price options. Effectively allowing me to place
+                                    a ladder of my own"): each price with the $ after it is its
+                                    own order on the same side in the same window, up to
+                                    MAX_LEGS; CALL_MAX_DOLLARS caps the TOTAL
+    INSURANCE ON|OFF <secret>       turns Insurance (takeprofit.py, TP_ENABLED in config.json)
+                                    on or off (12-02 08:29 the owner: "an insurance toggle
+                                    button for the call desk"); the desk's Insurance button
+                                    sends this. Off = Insurance sells nothing, positions ride
+    REVERSALS ON|OFF <secret>       (12-02 09:06 the owner: "a reversal toggle next to the
+                                    insurance button") OFF turns every LIVE reversal switch off
+                                    (REVERSAL_ENABLED, DOWN_ENABLED, REVSW_LIVE_BTC/ETH/XRP) and
+                                    remembers which were on in rev_toggle.json; ON turns exactly
+                                    those back on (none remembered: the 6 PM Up + Down and XRP 8 PM)
+    ... TP<price> after a price     TAKE PROFIT for that order (12-02 09:38 the owner: "Add a take
+                                    profit to the call desk. So for each order when I place a call
+                                    I can set a cash out price"): CALL UP .45 $10 TP.80 .40 $10 TP75
+                                    - once our side's bid reaches that order's TP, its resting buy is
+                                    pulled and what it holds is sold (immediate-or-cancel, never under
+                                    the TP); what does not sell keeps trying while the window is open
+    CALL CASHOUT <secret>           CANCEL, and SELLS what the CALL holds while its
+                                    window is still open (12-01 17:31 the owner: "I want
+                                    my cancel call button to also act as a cash out
+                                    button if I'm in an active order") - the desk's
+                                    CANCEL button sends this
+
+For the NEXT 15-minute window (the one that opens after the message):
+  * the CALL order: buy that side, up to $X including any fee, at no more than
+    the price. If the ask is already at or under the price it buys at the ask
+    at once (taker); otherwise it rests a post-only bid at the price. Whatever
+    has not filled is cancelled as the window closes. Held to settlement.
+  * all the 15-minute bots follow (11-22 12:10 the owner: "All bots follow"):
+    in that window the 15-minute hybrid and the 15-minute Martingale bet the
+    CALL side instead of their own. A Martingale run keeps its own side for its
+    later bets. The hourly bots are not affected.
+
+Safety: the secret word must be in the message; messages older than 2 minutes
+or seen before are ignored; CALL_MAX_DOLLARS (default $25) caps a CALL;
+CALL_ENABLED switches it. Every CALL gets a push back (taken / refused /
+filled / result), and its own log (call_log.csv) so the calls' hit rate can be
+measured against the prices paid.
+
+The topic and the secret live only in call_config.json on the PC
+({"topic": "...", "secret": "..."}) - never in code or in a shared package.
+
+DESKTOP (12-01 15:43 the owner: "a desktop version of a flip and call system ...
+input the amount of money I'd like to spend and what price I'd like the resting
+order to be placed. The bot can check every few seconds for my input and it should
+say confirmed whenever it's registered. It will also need a cancel button"):
+call_desk.py (a window on the PC) writes ONE command to call_desk.json -
+{"id": "...", "time": <unix>, "text": "CALL UP 0.40 $10" / "CALL CANCEL" /
+"FLIP $5"}. listen() reads it every POLL_SECS, runs it through the SAME handle()
+as a phone message (same limits, same next-window rule, same pushes), and writes
+the answer to call_desk_status.json - {"id", "status": "confirmed" / "refused" /
+"expired", "msgs": [...]} - which the window shows. No secret word: the file is on
+the PC itself. A command older than MAX_AGE or already seen is never acted on.
+"""
+import json
+import re
+import os
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+
+import kalshi_trade as kt
+import martingale as mg
+import takeprofit
+import hybrid
+
+LOG = "call_log.csv"
+SCALP_LOG = "scalp_app_log.csv"      # the phone app's scalps (app_server.py)
+SCALP_STATE = "scalp_app_state.json"
+PNL = "call_pnl.json"          # 12-02 12:01: each CALL window's REAL P&L, from Kalshi's own fills
+PNL_SINCE = 1796160641         # 2026-12-01 15:50:41 CT - the CALL desk went live
+PNL_POLL = 15.0                # s between passes (12-02 13:39: "update its P&L in real time")
+PNL_AFTER = 20                 # s after a window's close before its result is asked for
+PNL_PER_PASS = 3               # markets read per pass (keeps clear of the rate limit)
+STATE = "call_state.json"
+CONFIG = "call_config.json"
+STANDALONE = False        # 12-06: True when the Call Desk runs on its own (calldesk.py) - no bots follow a CALL
+CONSOLE = "call_console.log"
+MANUAL_ORDERS = "manual_orders.log"      # FLIP orders: the owner's own, though placed by this bot
+LOCK = "call.lock"
+COLS = ["at", "msg_time", "ticker", "close", "side", "price", "dollars", "n_want", "n", "cost", "how",
+        "result", "pnl", "note"]
+PERIOD = 900
+POLL_SECS = 1.0           # how often the queue from the ntfy stream is read (no network)
+ORDER_POLL = 4.0
+CANCEL_BEFORE = 4          # s before the close the unfilled part is cancelled
+HELD_CHECK_SECS = 10       # 12-05: how often a CALL holding contracts checks the account still has them
+MAX_AGE = 120              # s - older messages are ignored
+DESK = "call_desk.json"            # the desktop window's command (call_desk.py)
+DESK_STATUS = "call_desk_status.json"
+DESK_TOKEN = "__desk__"            # stands in for the secret on desktop commands
+APP = "call_app.json"              # 12-02 19:19: the phone app's command (app_server.py) - same protocol
+APP_STATUS = "call_app_status.json"
+SIDES = {"UP": "YES", "YES": "YES", "DOWN": "NO", "NO": "NO"}
+CASH_CROSS = 2             # cents under the bid a cash-out sale may take, so it actually fills
+CASH_TRIES = 3             # sale attempts, a second apart, re-reading the book each time
+CASH_MIN_LEFT = 5          # s - no sale this close to the close; it rides to settlement
+TP_POLL = 1.0              # s between take-profit book checks while an order with a TP holds contracts
+MAX_LEGS = 3               # price/$ pairs in one CALL (the desk has three rows)
+# 12-03 13:20 the owner: "This should work across all tokens ... DOGE, XRP, ETH, and SOL".
+# CALL DOGE UP .45 $10 (no coin = BTC). A CALL on another coin is only the owner's order and its
+# cash-out / take profit: the BTC bots never follow it (side_for) and it trades on its market's own shard.
+COINS = ("BTC", "DOGE", "ETH", "SOL", "XRP")
+
+
+def ticker_of(close, coin="BTC"):
+    """The 15-minute market for `coin` closing at `close` (BTC exactly as the Martingale names it)."""
+    coin = (coin or "BTC").upper()
+    if coin == "BTC":
+        return mg.Martingale.ticker_for(None, close)
+    et = kt.slot_et(close)
+    return "KX%s15M-%s-%s" % (coin, et.strftime("%y%b%d%H%M").upper(), et.strftime("%M"))
+
+
+def tk(c):
+    """The market a CALL record trades."""
+    return ticker_of(c["close"], c.get("coin") or "BTC")
+
+
+def coin_in(text):
+    """The coin named in a command (BTC if none)."""
+    for t in (text or "").upper().replace(",", " ").split():
+        if t in COINS:
+            return t
+    return "BTC"
+
+
+def side_for(close, path=STATE):
+    """The CALL side ('YES'/'NO') for the 15-minute window closing at `close`, or None.
+    Read by the 15-minute hybrid and Martingale before each bet."""
+    try:
+        with open(path) as f:
+            c = (json.load(f) or {}).get("call") or {}
+    except Exception:
+        return None
+    if c.get("close") == int(close) and not c.get("cancelled") and (c.get("coin") or "BTC") == "BTC":
+        return c.get("side")
+    return None
+
+
+def size(p, dollars):
+    if p <= 0:
+        return 0
+    n = int(dollars / p)
+    while n > 0 and n * p + mg.kfee(n, p) > dollars + 1e-9:
+        n -= 1
+    return n
+
+
+REV_KEYS = ["REVERSAL_ENABLED", "DOWN_ENABLED", "REVSW_LIVE_BTC", "REVSW_LIVE_ETH", "REVSW_LIVE_XRP"]
+REV_DEFAULT_ON = ["REVERSAL_ENABLED", "DOWN_ENABLED", "REVSW_LIVE_XRP"]
+REV_MEMORY = "rev_toggle.json"
+REV_NAMES = {"REVERSAL_ENABLED": "6 PM Up Reversal", "DOWN_ENABLED": "6 PM Down",
+             "REVSW_LIVE_BTC": "BTC rev switch", "REVSW_LIVE_ETH": "ETH rev switch",
+             "REVSW_LIVE_XRP": "XRP 8 PM"}
+
+
+def rev_names(keys):
+    return [REV_NAMES.get(k, k) for k in keys]
+
+
+def parse(text, secret):
+    """('call', side, price, dollars) / ('flip', dollars) / ('cancel',) / ('bad', why) /
+    None (not a CALL or FLIP)."""
+    toks = (text or "").replace(",", " ").split()
+    if toks and toks[0].upper() in ("INSURANCE", "INS", "REVERSALS", "REVERSAL", "REV"):
+        what = "insurance" if toks[0].upper() in ("INSURANCE", "INS") else "reversals"
+        if not secret or secret.lower() not in [t.lower() for t in toks[1:]]:
+            return ("bad", "secret word missing or wrong")
+        rest = [t.upper() for t in toks[1:] if t.lower() != secret.lower()]
+        if rest and rest[0] in ("ON", "OFF"):
+            return (what, rest[0] == "ON")
+        return ("bad", "say %s ON or %s OFF" % ((what.upper(),) * 2))
+    if not toks or toks[0].upper() not in ("CALL", "FLIP"):
+        return None
+    if toks[0].upper() == "FLIP":
+        if not secret or secret.lower() not in [t.lower() for t in toks[1:]]:
+            return ("bad", "secret word missing or wrong")
+        rest = [t for t in toks[1:] if t.lower() != secret.lower()]
+        try:
+            d = float(rest[0].replace("$", "")) if rest else None
+        except ValueError:
+            return ("bad", "FLIP needs a $ profit, e.g. FLIP $5")
+        if not d or d <= 0:
+            return ("bad", "FLIP needs a $ profit, e.g. FLIP $5")
+        return ("flip", round(d, 2))
+    if not secret or secret.lower() not in [t.lower() for t in toks[1:]]:
+        return ("bad", "secret word missing or wrong")
+    rest = [t for t in toks[1:] if t.lower() != secret.lower()]
+    rest = [t for t in rest if t.upper() not in COINS]   # 12-05: the coin is read by coin_in(), wherever it is
+    up = [t.upper() for t in rest]
+    if up and up[0] in ("CANCEL", "OFF", "STOP"):
+        return ("cancel",)
+    if up and up[0] in ("CASHOUT", "CASH", "SELL"):
+        return ("cashout",)
+    if up and (up[0] in ("TPOFF", "NOTP") or up[:2] == ["TP", "OFF"]):
+        return ("tpoff",)                  # 12-02 14:01: "remove the auto sell at 70 cents on my current order"
+    if up and up[0] in ("SET", "AMEND", "CHANGE"):
+        # 12-03 16:17 the owner pressed the row's Upd after changing its price ("it didn't place the
+        # order") - CALL SET <order #> <price> $<dollars> [TP <price>|TP OFF]: change an order of the
+        # live CALL (or add the next one): the resting bid is pulled and put back at the new price.
+        bad = ("bad", "say CALL SET <order 1-3> <price> $<dollars> [TP <price>|TP OFF]")
+        try:
+            k = int(up[1])
+        except (IndexError, ValueError):
+            return bad
+        if not 1 <= k <= MAX_LEGS:
+            return bad
+        price = dollars = None
+        tp = "keep"
+        i = 2
+        while i < len(up):
+            u = up[i]
+            if u in ("TPOFF", "NOTP") or (u == "TP" and i + 1 < len(up) and up[i + 1] in ("OFF", "NONE", "0")):
+                tp = None
+                i += 1 if u != "TP" else 2
+                continue
+            if u.startswith("TP"):
+                v = u[2:] or (up[i + 1] if i + 1 < len(up) else "")
+                i += 1 if u[2:] else 2
+                try:
+                    v = float(v.rstrip("C").rstrip("¢"))
+                except ValueError:
+                    return ("bad", "can't read the take profit %r" % v)
+                tp = round(v if v < 1 else v / 100.0, 2)
+                if not 0.02 <= tp <= 0.99:
+                    return ("bad", "take profit must be 2c-99c")
+                continue
+            try:
+                if u.startswith("$"):
+                    dollars = float(u[1:])
+                else:
+                    v = float(u.rstrip("C").rstrip("¢"))
+                    price = round(v if v < 1 else v / 100.0, 2)
+            except ValueError:
+                return ("bad", "can't read %r" % rest[i])
+            i += 1
+        if price is None or dollars is None:
+            return bad
+        if not 0.01 <= price <= 0.99:
+            return ("bad", "price must be 1c-99c")
+        if dollars <= 0:
+            return ("bad", "dollars must be over $0")
+        if tp not in ("keep", None) and tp <= price + 1e-9:
+            return ("bad", "take profit %.0fc is not over the price %.0fc" % (tp * 100, price * 100))
+        return ("set", k, price, round(dollars, 2), tp)
+    if up and up[0] == "TP":
+        # 12-02 14:06: the desk's per-order UPDATE button - "remove the take profit or lower it"
+        # CALL TP <order #> <price|OFF>: order # = the CALL's 1st/2nd/3rd order, as sent
+        try:
+            k = int(up[1])
+        except (IndexError, ValueError):
+            return ("bad", "say CALL TP <order 1-3> <price> or CALL TP <order> OFF")
+        if not 1 <= k <= MAX_LEGS or len(up) < 3:
+            return ("bad", "say CALL TP <order 1-3> <price> or CALL TP <order> OFF")
+        if up[2] in ("OFF", "NONE", "0"):
+            return ("tpset", k, None)
+        try:
+            v = float(up[2].rstrip("C").rstrip("¢"))
+        except ValueError:
+            return ("bad", "can't read the take profit %r" % up[2])
+        v = v if v < 1 else v / 100.0
+        if not 0.02 <= v <= 0.99:
+            return ("bad", "take profit must be 2c-99c")
+        return ("tpset", k, round(v, 2))
+    side = None
+    prices, dollars, tps = [], [], {}
+    for t in up:
+        if t in COINS:
+            continue                       # the coin (12-03): read by coin_in()
+        if t in SIDES and side is None:
+            side = SIDES[t]
+        elif t.startswith("TP"):
+            if not prices:
+                return ("bad", "put TP after the price it is for (CALL UP .45 $10 TP.80)")
+            try:
+                v = float(t[2:].rstrip("C").rstrip("¢"))
+            except ValueError:
+                return ("bad", "can't read the take profit %r" % t)
+            v = v if v < 1 else v / 100.0
+            if not (0.02 <= v <= 0.99) or v <= prices[-1] + 1e-9:
+                return ("bad", "take profit must be over the order's price and at most 99c")
+            tps[len(prices) - 1] = round(v, 2)
+        elif "$" in t:
+            try:
+                dollars.append(float(t.replace("$", "")))
+            except ValueError:
+                return ("bad", "can't read the $ amount %r" % t)
+        else:
+            s = t.rstrip("C").rstrip("¢")
+            try:
+                v = float(s)
+            except ValueError:
+                return ("bad", "can't read %r" % t)
+            prices.append(v if v < 1 else v / 100.0)
+    if side is None:
+        return ("bad", "say UP or DOWN")
+    if not prices or any(not (0.01 <= p <= 0.99) for p in prices):
+        return ("bad", "price must be 1c-99c (e.g. .40)")
+    if not dollars or any(d <= 0 for d in dollars):
+        return ("bad", "say how much, e.g. $10")
+    if len(prices) != len(dollars):
+        return ("bad", "give a $ amount after each price (a ladder: .45 $10 .40 $10 .35 $5)")
+    if len(prices) > MAX_LEGS:
+        return ("bad", "at most %d prices in one CALL" % MAX_LEGS)
+    if len(prices) == 1 and not tps:
+        return ("call", side, round(prices[0], 2), round(dollars[0], 2))
+    legs = [(round(p, 2), round(d, 2)) for p, d in zip(prices, dollars)]
+    if tps:
+        legs = [(p, d, tps.get(i)) for i, (p, d) in enumerate(legs)]
+    return ("call", side, legs[0][0], round(sum(x[1] for x in legs), 2), legs)
+
+
+class Stream:
+    """ONE long-lived ntfy subscription (12:46 fix: polling every 3 s broke ntfy.sh's
+    rate limit - HTTP 429 for the whole home IP, the bots' pushes included).
+    ntfy keeps the connection open and sends a keepalive about every 45 s; on any
+    error it waits 30 s, doubling to 5 minutes, before reconnecting."""
+
+    def __init__(self, topic, since, say=print):
+        import threading
+        self.topic, self.since, self.say = topic, int(since), say
+        self.q, self.lock = [], threading.Lock()
+        threading.Thread(target=self.loop, daemon=True, name="call-stream").start()
+
+    def loop(self):
+        wait = 30
+        while True:
+            try:
+                url = "https://ntfy.sh/%s/json?since=%d" % (self.topic, self.since)
+                req = urllib.request.Request(url, headers={"User-Agent": "overunder-call"})
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    wait = 30
+                    for raw in r:
+                        try:
+                            e = json.loads(raw.decode("utf-8", "replace"))
+                        except ValueError:
+                            continue
+                        if e.get("event") == "message":
+                            t = int(e.get("time") or 0)
+                            self.since = max(self.since, t)
+                            with self.lock:
+                                self.q.append((e.get("id"), t, e.get("message") or ""))
+            except Exception as ex:
+                self.say("  %s CALL: ntfy connection dropped (%s) - reconnecting in %d s"
+                         % (time.strftime("%H:%M:%S"), str(ex)[:60], wait))
+                time.sleep(wait)
+                wait = min(300, wait * 2)
+
+    def take(self, topic=None, since=None):
+        with self.lock:
+            out, self.q = self.q, []
+        return out
+
+
+def ntfy_poll(topic, since):
+    """New messages on the command topic: [(id, time, text)]."""
+    url = "https://ntfy.sh/%s/json?poll=1&since=%s" % (topic, since)
+    out = []
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "overunder-call"}), timeout=10) as r:
+        for line in r.read().decode("utf-8", "replace").splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("event") == "message":
+                out.append((e.get("id"), int(e.get("time") or 0), e.get("message") or ""))
+    return out
+
+
+class Caller(hybrid.Hybrid):
+    NAME = "call"
+    ENABLE_KEY = "CALL_ENABLED"
+
+    def save(self):
+        """The state, written whole then swapped in. 12-03 16:20 Windows refused the swap once
+        ("Access is denied") while the phone app's server was reading the file - so try again."""
+        tmp = self.statep + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.st, f)
+        for i in range(6):
+            try:
+                os.replace(tmp, self.statep)
+                return
+            except PermissionError:
+                if i == 5:
+                    raise
+                time.sleep(0.05 * (i + 1))
+
+    def __init__(self, pk, log=LOG, state=STATE, brti=mg.BRTI, config="config.json", call_config=CONFIG,
+                 clock=time.time, say=print, poll=None):
+        hybrid.Hybrid.__init__(self, pk, log=log, state=state, brti=brti, config=config,
+                               main_state=mg.STATE, clock=clock, say=say)
+        self.ccfgp = call_config
+        self.poll = poll
+        self.last_poll = 0.0
+        self.last_order = 0.0
+        self.last_tp = 0.0
+        self.st.setdefault("seen", [])
+        self.st.setdefault("hist", {"calls": 0, "won": 0, "pnl": 0.0})
+        self.st.setdefault("since", int(self.clock()))
+        self.st.setdefault("desk_seen", [])
+        here = os.path.dirname(os.path.abspath(self.statep))
+        self.deskp = os.path.join(here, DESK)
+        self.desk_statusp = os.path.join(here, DESK_STATUS)
+        self.appp = os.path.join(here, APP)
+        self.app_statusp = os.path.join(here, APP_STATUS)
+        self.pnlp = os.path.join(here, PNL)
+        self.last_pnl = 0.0
+        self._desk = None              # replies collected while a desktop command runs
+
+    # 12-05 14:38 the owner: "Yes please" - a CALL per coin. BTC's stays in st["call"] (what the hybrid and
+    # Martingale read, side_for); each other coin's is in st["xcalls"][coin]. A new CALL replaces only
+    # its own coin's CALL (and says so); CANCEL / CASH OUT / SET / TP act on the coin named (none = BTC).
+    def slot(self, coin):
+        coin = (coin or "BTC").upper()
+        return self.st.get("call") if coin == "BTC" else (self.st.get("xcalls") or {}).get(coin)
+
+    def set_slot(self, coin, c):
+        coin = (coin or "BTC").upper()
+        if coin == "BTC":
+            self.st["call"] = c
+        else:
+            self.st.setdefault("xcalls", {})[coin] = c
+
+    def slots(self):
+        """Every coin's CALL slot, BTC first."""
+        xs = self.st.get("xcalls") or {}
+        return [self.st.get("call")] + [xs[k] for k in sorted(xs)]
+
+    def on(self):
+        return self.raw_cfg().get("CALL_ENABLED", False) is True
+
+    def max_dollars(self):
+        try:
+            return float(self.raw_cfg().get("CALL_MAX_DOLLARS", 25.0))
+        except (TypeError, ValueError):
+            return 25.0
+
+    def ccfg(self):
+        try:
+            with open(self.ccfgp) as f:
+                return json.load(f) or {}
+        except Exception:
+            return {}
+
+    def reply(self, msg):
+        self.say("  %s %s" % (time.strftime("%H:%M:%S"), msg))
+        if self._desk is not None:
+            # 12-01 19:12 the owner: "I don't need a notification from ntfy any time I execute
+            # something at the call desk" - the desk window shows the answer, so no push.
+            self._desk.append(msg)
+            return
+        mg.push(msg)
+
+    # -- the desktop window (call_desk.py)
+    def desk_status(self, did, status, msgs, path=None):
+        path = path or self.desk_statusp
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump({"id": did, "status": status, "msgs": msgs,
+                           "at": int(self.clock())}, f)
+            os.replace(tmp, path)
+        except Exception as e:
+            self.say("  CALL desk: could not write %s: %s" % (os.path.basename(path), str(e)[:80]))
+
+    def desk(self, now, path=None, statusp=None):
+        """One command file (the desktop window's, or with path/statusp the phone app's)."""
+        path = path or self.deskp
+        _status = self.desk_status
+        def status(did, st, msgs):
+            _status(did, st, msgs, statusp)
+        try:
+            with open(path) as f:
+                d = json.load(f) or {}
+        except (OSError, ValueError):
+            return                      # no command, or half-written - next poll
+        did = str(d.get("id") or "")
+        if not did or did in self.st["desk_seen"]:
+            return
+        self.st["desk_seen"] = (self.st["desk_seen"] + [did])[-50:]
+        self.save()
+        try:
+            t = int(float(d.get("time") or 0))
+        except (TypeError, ValueError):
+            t = 0
+        text = str(d.get("text") or "")
+        if now - t > MAX_AGE:
+            status(did, "expired", ["not acted on - sent %d s ago (limit %d s); is the bot running?"
+                                               % (now - t, MAX_AGE)])
+            return
+        self._desk = []
+        try:
+            self.handle(text + " " + DESK_TOKEN, t, now, secret=DESK_TOKEN)
+        finally:
+            msgs, self._desk = self._desk, None
+        if not msgs:
+            status(did, "refused", ["not a CALL / FLIP command: %r" % text[:60]])
+            return
+        bad = any(("refused" in m) or m.startswith("FLIP: no fill")
+                  or ("nothing to" in m and "cancelled" not in m) for m in msgs)
+        # 12-02 12:29 the owner: a CASH OUT that sold nothing showed a green CONFIRMED (8:12 and
+        # 8:58 this morning: "NO SALE ... riding to settlement") - it must say so instead
+        st = "refused" if bad else "confirmed"
+        if not bad and any(m.startswith("CASH OUT") for m in msgs):
+            j = " ".join(msgs)
+            if "NO SALE" in j and not re.search(r"\bsold \d", j):
+                st = "not_sold"
+            elif "NO SALE" in j or "still riding" in j:
+                st = "partly_sold"
+        status(did, st, msgs)
+
+    # -- messages
+    def listen(self, now):
+        if now - self.last_poll < POLL_SECS:
+            return
+        self.last_poll = now
+        try:
+            self.desk(now)
+            self.desk(now, self.appp, self.app_statusp)     # the phone app (12-02 19:19)
+        except Exception as e:
+            self.tell("desk", int(now) // 300, "CALL desk: %s" % str(e)[:80])
+        cc = self.ccfg()
+        if not cc.get("topic"):
+            return
+        if self.poll is None:            # live: one streaming connection, started once
+            self.poll = Stream(cc["topic"], self.st.get("since") or int(now) - MAX_AGE, say=self.say).take
+        try:
+            msgs = self.poll(cc["topic"], self.st.get("since") or int(now) - MAX_AGE)
+        except Exception as e:
+            self.tell("poll", int(now) // 300, "CALL: ntfy poll failed: %s" % str(e)[:80])
+            return
+        for mid, t, text in msgs:
+            if mid in self.st["seen"]:
+                continue
+            self.st["seen"] = (self.st["seen"] + [mid])[-50:]
+            self.st["since"] = max(int(self.st.get("since") or 0), t)
+            self.save()
+            if now - t > MAX_AGE:
+                continue
+            self.handle(text, t, now)
+
+    def handle(self, text, t, now, secret=None):
+        p = parse(text, secret if secret is not None else self.ccfg().get("secret"))
+        if p is None:
+            return
+        if p[0] == "bad":
+            self.reply("CALL refused: %s" % p[1])
+            return
+        if p[0] == "insurance":
+            self.insurance(p[1])
+            return
+        if p[0] == "reversals":
+            self.reversals(p[1])
+            return
+        coin = coin_in(text)
+        cur = self.slot(coin)
+        if p[0] == "cashout":
+            self.cashout(now, coin)
+            return
+        if p[0] == "tpset":
+            self.tp_set(p[1], p[2], now, coin)
+            return
+        if p[0] == "set":
+            self.amend(p[1], p[2], p[3], p[4], now, coin)
+            return
+        if p[0] == "tpoff":
+            cs = [c for c in [cur] + list(self.st.get("riding") or [])
+                  if c and (c.get("coin") or "BTC") == coin
+                  and not c.get("settled") and any(l.get("tp") for l in self.legs(c))]
+            if not cs:
+                self.reply("CALL TP OFF refused: no take profit to remove")
+                return
+            for c in cs:
+                for l in c["legs"]:
+                    l["tp"] = None
+            self.save()
+            self.reply("CALL TP OFF: take profit removed - %s rides to settlement unless you CASH OUT" % ", ".join(
+                "%s %d" % (mg.side_word(c["side"]), int(c.get("n", 0))) for c in cs))
+            return
+        if p[0] == "cancel":
+            if cur and not cur.get("cancelled") and not cur.get("settled"):
+                cur["cancelled"] = True
+                self.pull(cur)
+                self.save()
+                self.reply("CALL %scancelled%s%s" % ("" if coin == "BTC" else coin + " ",
+                           " - the bots go back to their own sides" if coin == "BTC" else "",
+                           " (%d already filled, held)" % cur.get("n", 0) if cur.get("n") else ""))
+            else:
+                self.reply("CALL %scancel: nothing to cancel" % ("" if coin == "BTC" else coin + " "))
+            return
+        if not self.on():
+            self.reply("CALL refused: CALL_ENABLED is off")
+            return
+        if p[0] == "flip":
+            if coin_in(text) != "BTC":
+                self.reply("FLIP refused: FLIP works on BTC only")
+                return
+            self.flip(p[1], now)
+            return
+        side, price, dollars = p[1], p[2], p[3]
+        legs_in = p[4] if len(p) > 4 else [(price, dollars)]
+        if dollars > self.max_dollars() + 1e-9:
+            self.reply("CALL refused: $%.0f is over the $%.0f limit (CALL_MAX_DOLLARS)" % (dollars, self.max_dollars()))
+            return
+        close = (int(t) // PERIOD + 2) * PERIOD          # the NEXT window
+        cw = "" if coin == "BTC" else coin + " "
+        replaced = None
+        if cur and not cur.get("settled") and not cur.get("cancelled"):
+            if cur.get("done"):
+                if cur.get("n", 0) > 0:
+                    self.st.setdefault("riding", []).append(cur)   # filled, riding to settlement
+            elif cur.get("placed"):
+                self.reply("CALL refused: your last %sCALL's order is still working - send %sCANCEL first" % (cw, cw))
+                return
+            else:                                         # a CALL not yet started is replaced - and the reply says so
+                replaced = cur
+        legs = []
+        for leg in legs_in:
+            lp, ld = leg[0], leg[1]
+            k = size(lp, ld)
+            if k < 1:
+                self.reply("CALL refused: $%.2f buys no contracts at %.0fc" % (ld, lp * 100))
+                return
+            legs.append({"price": lp, "dollars": ld, "n_want": k, "n": 0, "cost": 0.0, "oid": "",
+                         "rest_filled": 0, "how": "", "tp": leg[2] if len(leg) > 2 else None, "tp_sold": 0})
+        n = sum(l["n_want"] for l in legs)
+        self.set_slot(coin, {"close": close, "side": side, "price": price, "dollars": dollars, "n_want": n,
+                             "msg_time": int(t), "n": 0, "cost": 0.0, "oid": "", "placed": False, "how": "",
+                             "legs": legs, "coin": coin})
+        self.save()
+        if replaced:
+            self.reply("%sCALL replaced: your earlier %s %s $%.0f for %s-%s CT was not placed yet - this one takes its place" % (
+                cw, cw + mg.side_word(replaced["side"]), ", ".join("%.0fc" % (l["price"] * 100) for l in self.legs(replaced)),
+                float(replaced.get("dollars") or 0), mg.hhmm(replaced["close"] - PERIOD), mg.hhmm(replaced["close"])))
+        tpw = lambda l: (" TP %.0fc" % (l["tp"] * 100)) if l.get("tp") else ""
+        if coin != "BTC":
+            self.reply(("CALL taken: %s %s %s = $%.0f (%d contracts) for the window %s-%s CT." + ("" if STANDALONE else
+                       " Only your order - the BTC bots don't follow a %s CALL.")) % (
+                           coin, mg.side_word(side), ", ".join("%.0fc $%g (%d)%s" % (
+                               l["price"] * 100, l["dollars"], l["n_want"], tpw(l)) for l in legs),
+                           dollars, n, mg.hhmm(close - PERIOD), mg.hhmm(close), *(() if STANDALONE else (coin,))))
+        elif len(legs) == 1:
+            self.reply(("CALL taken: %s up to %.0fc%s, $%.0f (%d contracts) for the window %s-%s CT." + ("" if STANDALONE else
+                       " The 15-min hybrid and Martingale bet %s that window.")) % (
+                           mg.side_word(side), price * 100, tpw(legs[0]), dollars, n, mg.hhmm(close - PERIOD),
+                           mg.hhmm(close), *(() if STANDALONE else (mg.side_word(side),))))
+        else:
+            self.reply(("CALL taken: %s ladder %s = $%.0f (%d contracts) for the window %s-%s CT." + ("" if STANDALONE else
+                       " The 15-min hybrid and Martingale bet %s that window.")) % (
+                           mg.side_word(side), ", ".join("%.0fc $%g (%d)%s" % (l["price"] * 100, l["dollars"], l["n_want"],
+                                                                               tpw(l)) for l in legs),
+                           dollars, n, mg.hhmm(close - PERIOD), mg.hhmm(close), *(() if STANDALONE else (mg.side_word(side),))))
+
+    # -- INSURANCE toggle (12-02 08:29): TP_ENABLED in config.json, rewritten in place the way
+    # manual.py's guard does it (only that one true/false changes; never a broken file; atomic)
+    def insurance(self, on):
+        import re
+        try:
+            with open(self.cfgp, newline="") as f:
+                s = f.read()
+            was = json.loads(s).get("TP_ENABLED")
+            if was is on:
+                self.reply("Insurance is already %s" % ("ON" if on else "OFF"))
+                return
+            s2, n = re.subn(r'("TP_ENABLED"\s*:\s*)(true|false)', r"\g<1>%s" % ("true" if on else "false"), s)
+            if n != 1:
+                self.reply("Insurance refused: TP_ENABLED is not a true/false line in config.json")
+                return
+            c = json.loads(s2)                       # never write a broken config
+            tmp = self.cfgp + ".call.tmp"
+            with open(tmp, "w", newline="") as f:
+                f.write(s2)
+            os.replace(tmp, self.cfgp)
+        except Exception as e:
+            self.reply("Insurance refused: could not change config.json (%s)" % str(e)[:60])
+            return
+        if on:
+            self.reply("Insurance ON: it arms when a position reaches %.0fc and sells on a %.0fc drop from the peak"
+                       % (float(c.get("TP_PRICE", 0.92)) * 100, float(c.get("TP_TRAIL", 0.07)) * 100))
+        else:
+            self.reply("Insurance OFF: it sells nothing until you turn it back on - every position rides to "
+                       "settlement")
+
+    # -- REVERSALS toggle (12-02 09:06): the live reversal switches, written the same in-place way
+    def set_bools(self, want):
+        """Rewrite only the true/false of each key in `want` in config.json; atomic; never broken.
+        Returns None, or why it refused (and then nothing was written)."""
+        import re
+        with open(self.cfgp, newline="") as f:
+            s = f.read()
+        for k, v in want.items():
+            s, n = re.subn(r'("%s"\s*:\s*)(true|false)' % re.escape(k), r"\g<1>%s" % ("true" if v else "false"), s)
+            if n != 1:
+                return "%s is not a true/false line in config.json" % k
+        json.loads(s)                                    # never write a broken config
+        tmp = self.cfgp + ".call.tmp"
+        with open(tmp, "w", newline="") as f:
+            f.write(s)
+        os.replace(tmp, self.cfgp)
+        return None
+
+    def reversals(self, on):
+        memp = os.path.join(os.path.dirname(os.path.abspath(self.cfgp)), REV_MEMORY)
+        try:
+            with open(self.cfgp) as f:
+                c = json.load(f)
+            live = [k for k in REV_KEYS if c.get(k) is True]
+            if on:
+                if live:
+                    self.reply("Reversals are already ON (%s)" % ", ".join(rev_names(live)))
+                    return
+                try:
+                    with open(memp) as f:
+                        keys = [k for k in json.load(f).get("on", []) if k in REV_KEYS]
+                except Exception:
+                    keys = []
+                keys = keys or list(REV_DEFAULT_ON)
+                why = self.set_bools(dict((k, True) for k in keys))
+                if why:
+                    self.reply("Reversals refused: %s" % why)
+                    return
+                self.reply("Reversals ON: %s" % ", ".join(rev_names(keys)))
+            else:
+                if not live:
+                    self.reply("Reversals are already OFF")
+                    return
+                why = self.set_bools(dict((k, False) for k in live))
+                if why:
+                    self.reply("Reversals refused: %s" % why)
+                    return
+                tmp = memp + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump({"on": live, "at": int(self.clock() if hasattr(self, "clock") else time.time())}, f)
+                os.replace(tmp, memp)
+                self.reply("Reversals OFF: %s will not buy (positions already held ride on; "
+                           "XRP keeps paper-trading)" % ", ".join(rev_names(live)))
+        except Exception as e:
+            self.reply("Reversals refused: could not change config.json (%s)" % str(e)[:60])
+
+    # -- CASH OUT (12-01 17:31): cancel, then sell what the CALL holds in a window still open
+    def cashout(self, now, coin="BTC"):
+        coin = (coin or "BTC").upper()
+        cur = self.slot(coin)
+        cancelled = False
+        if cur and not cur.get("cancelled") and not cur.get("settled"):
+            cur["cancelled"] = True
+            cancelled = True
+            self.pull(cur)
+            self.save()
+        held = [c for c in [cur] + list(self.st.get("riding") or [])
+                if c and (c.get("coin") or "BTC") == coin
+                and int(c.get("n", 0)) > 0 and not c.get("settled") and now < c["close"]]
+        cw = "" if coin == "BTC" else coin + " "
+        if not held:
+            if cancelled:
+                self.reply("CALL %scancelled - nothing had filled, so nothing to cash out.%s" % (
+                    cw, " The bots go back to their own sides" if coin == "BTC" else ""))
+            else:
+                self.reply("CALL %scash out: nothing to cancel or cash out" % cw)
+            return
+        lines = []
+        for c in held:
+            lines.append(self.sell_call(c, now))
+        self.st["riding"] = [c for c in (self.st.get("riding") or []) if not c.get("settled")]
+        self.save()
+        self.last_pnl = 0.0                        # book its P&L on the next pass, not in 15 s
+        self.reply("%sCASH OUT: " % cw + " | ".join(lines))
+
+    def sell_call(self, c, now):
+        """Sell everything this CALL holds at the bid (up to CASH_CROSS under it). Returns a
+        line for the reply. What sells is booked now (log row result "sold"); what does not
+        rides to settlement as before."""
+        ticker = tk(c)
+        xi = self.xi(c)
+        if self.match_held(c, now, "cashout") <= 0:
+            return "%s: already sold outside this bot - nothing left to sell" % mg.side_word(c["side"])
+        side, n0 = c["side"], int(c["n"])
+        if c["close"] - now < CASH_MIN_LEFT:
+            return "%s %d: under %ds left - riding to settlement" % (mg.side_word(side), n0, CASH_MIN_LEFT)
+        sold, got_cash, last_bid = 0, 0.0, None
+        for i in range(CASH_TRIES):
+            if i:
+                time.sleep(1.0)
+            yb, ya = kt.book_now(ticker)
+            if not (yb and ya and 0 < yb < ya < 1):
+                continue
+            bid = yb if side == "YES" else round(1.0 - ya, 4)      # what our side sells for
+            last_bid = bid
+            left = n0 - sold
+            if side == "YES":                                     # sell YES at the YES bid
+                g, px, resp = kt.taker(self.pk, ticker, "ask", left, xi, kt.cents(bid), CASH_CROSS)
+            else:                                                 # sell NO = buy YES at 1 - NO bid
+                g, px, resp = kt.taker(self.pk, ticker, "bid", left, xi, kt.cents(1.0 - bid), CASH_CROSS)
+            g = int(float(g or 0))
+            if g > 0:
+                sold += g
+                got_cash += g * bid - mg.kfee(g, bid)
+            if sold >= n0:
+                break
+        if sold <= 0:
+            return "%s %d: NO SALE (%s) - riding to settlement" % (
+                mg.side_word(side), n0, "no market" if last_bid is None else "no fill near %.0fc" % (last_bid * 100))
+        paid = c["cost"] * sold / n0
+        pnl = round(got_cash - paid, 2)
+        c["done"] = True
+        rs = mg.rows(self.logp)
+        rs.append({"at": datetime.now(timezone.utc).isoformat(), "msg_time": c.get("msg_time", ""),
+                   "ticker": ticker, "close": c["close"], "side": side, "price": "%.2f" % c["price"],
+                   "dollars": "%.2f" % c["dollars"], "n_want": c["n_want"], "n": sold, "cost": "%.2f" % paid,
+                   "how": (c.get("how") or "") + "+cashout", "result": "sold", "pnl": "%.2f" % pnl,
+                   "note": "cashed out at ~%.0fc" % (got_cash / sold * 100)})
+        mg.rewrite(self.logp, COLS, rs)
+        h = self.st["hist"]
+        h["calls"] = h.get("calls", 0) + 1
+        h["won"] = h.get("won", 0) + (1 if pnl > 0 else 0)
+        h["pnl"] = round(h.get("pnl", 0.0) + pnl, 2)
+        if sold >= n0:
+            c["settled"] = True
+            c["cashed"] = True
+            return "sold %d %s at ~%.0fc = $%.2f (paid $%.2f) -> $%+.2f" % (
+                sold, mg.side_word(side), got_cash / sold * 100, got_cash, paid, pnl)
+        c["n"] = n0 - sold                                        # the rest rides to settlement
+        c["cost"] = round(c["cost"] - paid, 4)
+        self.write_row(c, ticker)                                 # its own row, scored at settlement
+        return "sold %d of %d %s at ~%.0fc -> $%+.2f; %d still riding to settlement" % (
+            sold, n0, mg.side_word(side), got_cash / sold * 100, pnl, c["n"])
+
+    def xi(self, c):
+        """The shard a CALL's orders go to: BTC as always (2); another coin: its market's own."""
+        if (c.get("coin") or "BTC") == "BTC":
+            return 2
+        t = tk(c)
+        cache = self.__dict__.setdefault("_xi", {})
+        if t not in cache:
+            try:
+                m = (kt.public("/markets/%s" % t) or {}).get("market") or {}
+                if m.get("exchange_index") in (None, ""):
+                    return getattr(kt, "TRADE_SHARD", 2)     # not cached: asked again next time
+                cache[t] = int(m["exchange_index"])
+            except Exception:
+                return getattr(kt, "TRADE_SHARD", 2)
+        return cache[t]
+
+    # -- FLIP (11-22 20:08 the owner: "FLIP $5 ... will flip my current position in a
+    #    window to profit $5")
+    def my_position(self, ticker, bots_too=True):
+        """The ACCOUNT's fills in this market - the owner's and every bot's
+        (11-22 21:14 the owner: "Me, my bot, doesn't matter. It needs to flip when I
+        tell it to"): {yes_n, yes_cost, no_n, no_cost, fees}. bots_too=False keeps
+        only the owner's own (orders no bot placed)."""
+        bots, mine = set(), set()
+        for path, dest in ((kt.BOT_ORDERS_LOG, bots), (MANUAL_ORDERS, mine)):
+            try:
+                with open(path, encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        q = line.strip().split(",")
+                        if len(q) >= 2 and q[1]:
+                            dest.add(q[1])
+            except OSError:
+                pass
+        bots -= mine
+        g = {"yes_n": 0.0, "yes_cost": 0.0, "no_n": 0.0, "no_cost": 0.0, "fees": 0.0}
+        d = kt.call(self.pk, "GET", "/portfolio/fills", query="?ticker=%s&limit=200" % ticker)
+        for f in d.get("fills", []):
+            if (f.get("ticker") or f.get("market_ticker")) != ticker:
+                continue
+            if not bots_too and (f.get("order_id") or "") in bots:
+                continue
+            n = float(f.get("count_fp") or f.get("count") or 0)
+            if (f.get("side") or "").lower() == "no":
+                g["no_n"] += n
+                g["no_cost"] += n * float(f.get("no_price_dollars") or 0)
+            else:
+                g["yes_n"] += n
+                g["yes_cost"] += n * float(f.get("yes_price_dollars") or 0)
+            g["fees"] += float(f.get("fee_cost") or 0)
+        return g
+
+    def flip(self, profit, now):
+        close = (int(now) // PERIOD + 1) * PERIOD
+        if close - now < 10:
+            self.reply("FLIP refused: under 10 s left in this window")
+            return
+        ticker = mg.Martingale.ticker_for(None, close)
+        try:
+            g = self.my_position(ticker)
+        except Exception as e:
+            self.reply("FLIP refused: could not read your fills (%s)" % str(e)[:60])
+            return
+        if abs(g["yes_n"] - g["no_n"]) < 0.5:
+            self.reply("FLIP: the account has no position in the window closing %s CT - nothing to flip"
+                       % mg.hhmm(close))
+            return
+        cur = "YES" if g["yes_n"] > g["no_n"] else "NO"
+        tgt = "NO" if cur == "YES" else "YES"
+        paid = g["yes_cost"] + g["no_cost"] + g["fees"]
+        have = g["no_n"] if tgt == "NO" else g["yes_n"]
+        yb, ya = kt.book_now(ticker)
+        if not (yb and ya and 0 < yb < ya < 1):
+            self.reply("FLIP refused: no market to buy %s right now" % mg.side_word(tgt))
+            return
+        q = ya if tgt == "YES" else round(1.0 - yb, 4)
+        cross = 0.02
+        qq = min(0.99, q + cross)
+        m = mg.need(have, paid, profit, qq)
+        if not m:
+            self.reply("FLIP: the account already makes $%.2f+ in this window if %s wins - nothing bought"
+                       % (profit, mg.side_word(tgt)))
+            return
+        est = m * qq + mg.kfee(m, qq)
+        cap = self.flip_max()
+        if est > cap + 1e-9:
+            self.reply("FLIP refused: %d %s at %.0fc is about $%.2f, over the $%.2f limit (FLIP_MAX_DOLLARS)"
+                       % (m, mg.side_word(tgt), q * 100, est, cap))
+            return
+        oside = "bid" if tgt == "YES" else "ask"
+        # 21:27 fix: first pull the account's own resting orders in this market (bot
+        # ladders, longshots, flip30/CALL bids). They hold cash, and the exchange's
+        # self-trade rule cancels a taker order that would cross them - so the
+        # 21:26 FLIP got no fill at all.
+        try:
+            d = kt.call(self.pk, "GET", "/portfolio/orders", query="?ticker=%s&status=resting&limit=200" % ticker)
+            ids = [o.get("order_id") for o in (d or {}).get("orders", []) if o.get("order_id")]
+        except Exception:
+            ids = []
+        if ids:
+            kt.batch_cancel(self.pk, ids, 2)
+            self.say("  %s FLIP: cancelled %d resting order(s) in this market first" % (time.strftime("%H:%M:%S"), len(ids)))
+            time.sleep(0.5)
+        got, resp = 0, ""
+        for attempt in range(2):
+            if attempt:
+                time.sleep(1.0)
+                yb, ya = kt.book_now(ticker)
+                if yb and ya and 0 < yb < ya < 1:
+                    q = ya if tgt == "YES" else round(1.0 - yb, 4)
+            ref = kt.cents(q) if tgt == "YES" else kt.cents(1.0 - q)
+            g1, px, resp = kt.taker(self.pk, ticker, oside, m - got, 2, ref, int(round(cross * 100)))
+            got += int(g1)
+            if got >= m:
+                break
+        got = int(got)
+        oid = ""
+        try:
+            import re
+            mm = re.search(r'"order_id":\s*"([^"]+)"', resp or "")
+            oid = mm.group(1) if mm else ""
+            if not oid:
+                with open(kt.BOT_ORDERS_LOG, encoding="utf-8", errors="ignore") as f:
+                    last = f.read().strip().splitlines()[-1:]
+                oid = last[0].split(",")[1] if last else ""
+            if oid:
+                with open(MANUAL_ORDERS, "a", encoding="utf-8") as f:
+                    f.write("%d,%s,flip\n" % (int(time.time()), oid))     # the owner's order, not a bot's
+        except Exception:
+            pass
+        if got <= 0:
+            self.reply("FLIP: no fill buying %d %s at up to %.0fc (tried twice) - nothing changed. Exchange said: %s"
+                       % (m, mg.side_word(tgt), qq * 100, (resp or "")[:150]))
+            return
+        cost = got * q + mg.kfee(got, q)
+        tot = paid + cost
+        n_t = have + got
+        n_c = g["yes_n"] if cur == "YES" else g["no_n"]
+        rows = mg.rows(self.logp)
+        rows.append({"at": datetime.now(timezone.utc).isoformat(), "msg_time": int(now), "ticker": ticker,
+                     "close": close, "side": tgt, "price": "%.2f" % q, "dollars": "%.2f" % profit, "n_want": m,
+                     "n": got, "cost": "%.2f" % cost, "how": "flip", "result": "flip", "pnl": "",
+                     "note": "manual FLIP: P/L lands in manual_log.csv"})
+        mg.rewrite(self.logp, COLS, rows)
+        self.reply("FLIP done%s: bought %d %s at ~%.0fc ($%.2f). Window closing %s CT: if %s you net $%+.2f, if %s $%+.2f"
+                   % ("" if got == m else " (partial: %d of %d)" % (got, m), got, mg.side_word(tgt), q * 100, cost,
+                      mg.hhmm(close), mg.side_word(tgt), n_t - tot, mg.side_word(cur), n_c - tot))
+
+    def flip_max(self):
+        """FLIP_MAX_DOLLARS: a dollar cap, or "balance" (11-22 20:28 the owner: "Make
+        the flip max the account balance") = the cash in the account right now."""
+        v = self.raw_cfg().get("FLIP_MAX_DOLLARS", 60.0)
+        if str(v).strip().lower() == "balance":
+            try:
+                total, per = kt.balances(self.pk)
+                return float(total or 0.0)
+            except Exception:
+                return 0.0
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 60.0
+
+    # -- the order (one leg per price; a plain CALL is a ladder of one)
+    def legs(self, c):
+        """c's legs, made from c itself for a CALL saved before ladders existed."""
+        if "legs" not in c:
+            c["legs"] = [{"price": c["price"], "dollars": c["dollars"], "n_want": c["n_want"],
+                          "n": c.get("n", 0), "cost": c.get("cost", 0.0), "oid": c.get("oid", ""),
+                          "rest_filled": c.get("rest_filled", 0), "how": c.get("how", "")}]
+            c["oid"] = ""
+        return c["legs"]
+
+    # 12-05 19:37 the owner: "I've cashed out of my position on kalshi manually and now it's showing the
+    # pill ... like I'm still in a bet". The CALL kept counting contracts that were gone - and a take
+    # profit or CASH OUT on them would SELL WHAT ISN'T HELD, which Kalshi fills as a buy of the other side.
+    # So: before any sale, and every HELD_CHECK_SECS while a CALL holds contracts in its open window, the
+    # account's position in that market is read (GET only) and the CALL never counts more than is there.
+    def held_now(self, ticker, side):
+        """Contracts of `side` the account holds in `ticker` (Kalshi nets YES against NO), or None."""
+        try:
+            d = kt.call(self.pk, "GET", "/portfolio/positions", query="?ticker=%s&count_filter=position" % ticker)
+        except Exception:
+            return None
+        if not isinstance(d, dict):
+            return None
+        v = 0.0
+        for mp in d.get("market_positions") or []:
+            if (mp.get("ticker") or mp.get("market_ticker")) == ticker:
+                try:
+                    v = float(mp.get("position_fp") or mp.get("position") or 0)
+                except (TypeError, ValueError):
+                    return None
+        return int(max(0.0, v if side == "YES" else -v))
+
+    def match_held(self, c, now, why="check"):
+        """Shrink the CALL to what the account still holds. Returns what it holds now (its n)."""
+        n = int(c.get("n", 0))
+        if n <= 0:
+            return 0
+        h = self.held_now(tk(c), c["side"])
+        if h is None or h >= n:
+            return n                                     # can't tell, or all there: as before
+        gone = n - h
+        left = gone
+        for l in sorted(self.legs(c), key=lambda x: x["price"]):    # cheapest order first
+            k = min(int(l["n"]), left)
+            if k <= 0:
+                continue
+            l["cost"] = round(float(l["cost"]) * (int(l["n"]) - k) / int(l["n"]), 4)
+            l["n"] = int(l["n"]) - k
+            l["n_want"] = min(int(l.get("n_want", 0)), int(l["n"])) if c.get("done") else int(l.get("n_want", 0))
+            left -= k
+            if left <= 0:
+                break
+        self.sync(c)
+        c["gone"] = int(c.get("gone", 0)) + gone
+        if c["n"] <= 0:
+            c["done"] = c["cashed"] = True                # nothing left to sell, take profit or show
+            if any(l.get("oid") for l in self.legs(c)) and now < c["close"]:
+                self.pull(c)
+        self.save()
+        coin = c.get("coin") or "BTC"
+        self.reply("CALL %s%s: %d already sold outside this bot (by hand on Kalshi or another bot) - "
+                   "the CALL now holds %d and won't sell the %d again" % (
+                       "" if coin == "BTC" else coin + " ", mg.side_word(c["side"]), gone, c["n"], gone))
+        return c["n"]
+
+    def check_held(self, now):
+        if now - getattr(self, "last_held", 0.0) < HELD_CHECK_SECS:
+            return
+        self.last_held = now
+        for c in self.slots() + list(self.st.get("riding") or []):
+            if (c and not c.get("settled") and not c.get("cashed") and int(c.get("n", 0)) > 0
+                    and c["close"] - PERIOD <= now < c["close"]):
+                self.match_held(c, now)
+
+    def sync(self, c):
+        L = c["legs"]
+        c["n"] = sum(int(l["n"]) for l in L)
+        c["cost"] = round(sum(float(l["cost"]) for l in L), 4)
+        c["how"] = "+".join(sorted(set(h for l in L for h in (l.get("how") or "").split("+") if h)))
+
+    def pull(self, c):
+        """Cancel every resting leg and count what filled."""
+        for l in self.legs(c):
+            if l.get("oid"):
+                kt.batch_cancel(self.pk, [l["oid"]], self.xi(c))
+                self.read_fill(l)
+                l["oid"] = ""
+        self.sync(c)
+
+    def read_fill(self, c):
+        if not c.get("oid"):
+            return
+        o = kt.order_by_id(self.pk, c["oid"])
+        f = kt.order_filled(o)
+        if f is None:
+            return
+        new = int(round(f)) - c.get("rest_filled", 0)
+        if new > 0:
+            c["rest_filled"] = c.get("rest_filled", 0) + new
+            c["n"] += new
+            c["cost"] = round(c["cost"] + new * c["price"], 4)     # maker fill at the CALL price
+            self.say("  %s CALL resting bid filled %d more (now %d of %d)" % (time.strftime("%H:%M:%S"), new, c["n"], c["n_want"]))
+
+    def work(self, now):
+        for c in self.slots():
+            if c and not c.get("cancelled") and not c.get("done"):
+                self.work_one(c, now)
+
+    def work_one(self, c, now):
+        coin = c.get("coin") or "BTC"
+        close = c["close"]
+        if now < close - PERIOD:
+            return
+        ticker = tk(c)
+        L = self.legs(c)
+        if now >= close - CANCEL_BEFORE:
+            self.pull(c)
+            c["done"] = True
+            if c["n"] <= 0 and any(l.get("tp_sold") for l in L):
+                c["settled"] = True                       # all of it went at the take profit
+                self.save()
+                return
+            self.save()
+            self.write_row(c, ticker)
+            if c["n"] <= 0:
+                self.reply("CALL %s%s %.0fc: never filled - cancelled at the close, nothing spent"
+                           % ("" if coin == "BTC" else coin + " ", mg.side_word(c["side"]), c["price"] * 100))
+            else:
+                self.reply("CALL %s%s: holding %d at avg %.0fc ($%.2f) to settlement"
+                           % ("" if coin == "BTC" else coin + " ", mg.side_word(c["side"]), c["n"], c["cost"] / c["n"] * 100, c["cost"]))
+            return
+        lo = self.__dict__.setdefault("last_orders", {})          # each coin's own pace
+        if now - max(lo.get(coin, 0.0), self.last_order if coin == "BTC" else 0.0) < ORDER_POLL:
+            return
+        lo[coin] = now
+        if coin == "BTC":
+            self.last_order = now
+        for l in L:
+            if l.get("oid"):
+                self.read_fill(l)
+                if l["n"] >= l["n_want"]:
+                    l["oid"] = ""
+        self.sync(c)
+        if all(l["n"] >= l["n_want"] for l in L):
+            if c["n"] <= 0:                               # every order sold at its take profit
+                c["done"] = c["settled"] = True
+                self.save()
+                return
+            if not c.get("filled_told") and not any(l.get("tp_sold") for l in L):
+                c["filled_told"] = True
+                self.save()
+                self.reply("CALL filled: %s%s %d at avg %.0fc ($%.2f)" % ("" if coin == "BTC" else coin + " ", mg.side_word(c["side"]), c["n"],
+                                                                      c["cost"] / c["n"] * 100, c["cost"]))
+            else:
+                self.save()
+            return
+        yb, ya = kt.book_now(ticker)
+        if not (yb and ya and 0 < yb < ya < 1):
+            self.save()
+            return
+        ask = ya if c["side"] == "YES" else round(1.0 - yb, 4)
+        oside = "bid" if c["side"] == "YES" else "ask"
+        c["placed"] = True
+        for l in sorted(L, key=lambda x: -x["price"]):           # dearest leg first
+            rem = l["n_want"] - l["n"]
+            if rem <= 0 or l.get("oid"):
+                continue
+            if ask <= l["price"] + 1e-9:
+                ref = kt.cents(l["price"]) if c["side"] == "YES" else kt.cents(1.0 - l["price"])
+                got, px, resp = kt.taker(self.pk, ticker, oside, rem, self.xi(c), ref, 0)
+                got = int(got)
+                if got > 0:
+                    l["n"] += got
+                    l["cost"] = round(l["cost"] + got * ask + mg.kfee(got, ask), 4)
+                    l["how"] = (l["how"] + "+taker" if l["how"] else "taker")
+                    self.say("  %s CALL bought %s %d at the ask %.2f (leg %.0fc)" % (
+                        time.strftime("%H:%M:%S"), mg.side_word(c["side"]), got, ask, l["price"] * 100))
+                continue
+            q = l["price"] if c["side"] == "YES" else round(1.0 - l["price"], 2)
+            oid = kt.rest_one(self.pk, ticker, oside, q, rem, self.xi(c), what="CALL")
+            if oid:
+                l["oid"], l["rest_filled"] = oid, 0
+                l["how"] = (l["how"] + "+rest" if l["how"] else "rest")
+                self.say("  %s CALL resting: %s %d at %.0fc (ask %.0fc), window closing %s CT"
+                         % (time.strftime("%H:%M:%S"), mg.side_word(c["side"]), rem, l["price"] * 100, ask * 100,
+                            mg.hhmm(close)))
+        self.sync(c)
+        self.save()
+
+    # -- TAKE PROFIT per order (12-02 09:38)
+    def take_profit(self, now):
+        cs = [c for c in self.slots() + list(self.st.get("riding") or [])
+              if c and not c.get("settled") and c["close"] - PERIOD <= now < c["close"] - CASH_MIN_LEFT
+              and any(l.get("tp") and int(l.get("n", 0)) > 0 for l in self.legs(c))]
+        if not cs or now - self.last_tp < TP_POLL:
+            return
+        self.last_tp = now
+        for c in cs:
+            ticker = tk(c)
+            xi = self.xi(c)
+            yb, ya = kt.book_now(ticker)
+            if not (yb and ya and 0 < yb < ya < 1):
+                continue
+            bid = yb if c["side"] == "YES" else round(1.0 - ya, 4)
+            for l in c["legs"]:
+                if not l.get("tp") or int(l.get("n", 0)) <= 0 or bid < l["tp"] - 1e-9:
+                    continue
+                if l.get("oid"):                          # stop buying this order first
+                    kt.batch_cancel(self.pk, [l["oid"]], xi)
+                    self.read_fill(l)
+                    l["oid"] = ""
+                if self.match_held(c, now, "tp") <= 0 or int(l["n"]) <= 0:
+                    continue                              # sold outside the bot: nothing of this order to sell
+                l["n_want"] = int(l["n"])
+                n0 = int(l["n"])
+                if c["side"] == "YES":
+                    g, px, resp = kt.taker(self.pk, ticker, "ask", n0, xi, kt.cents(bid), 0)
+                else:
+                    g, px, resp = kt.taker(self.pk, ticker, "bid", n0, xi, kt.cents(1.0 - bid), 0)
+                g = min(n0, int(float(g or 0)))
+                if g <= 0:
+                    continue
+                got = g * bid - mg.kfee(g, bid)
+                paid = l["cost"] * g / n0
+                pnl = round(got - paid, 2)
+                l["n"], l["n_want"] = n0 - g, n0 - g
+                l["cost"] = round(l["cost"] - paid, 4)
+                l["tp_sold"] = int(l.get("tp_sold", 0)) + g
+                l["how"] = (l["how"] + "+tp" if l.get("how") else "tp")
+                self.sync(c)
+                rs = mg.rows(self.logp)
+                rs.append({"at": datetime.now(timezone.utc).isoformat(), "msg_time": c.get("msg_time", ""),
+                           "ticker": ticker, "close": c["close"], "side": c["side"], "price": "%.2f" % l["price"],
+                           "dollars": "%.2f" % l["dollars"], "n_want": g, "n": g, "cost": "%.2f" % paid,
+                           "how": l["how"], "result": "sold", "pnl": "%.2f" % pnl,
+                           "note": "take profit %.0fc, sold at ~%.0fc" % (l["tp"] * 100, got / g * 100)})
+                if c.get("done"):                         # its riding row was already written:
+                    keep = []                             # it now holds only what is left
+                    for r in rs:
+                        if (r.get("ticker") == ticker and not (r.get("result") or "").strip()
+                                and r.get("n") not in ("0", "")):
+                            if int(c["n"]) <= 0:
+                                continue
+                            r["n"], r["cost"] = c["n"], "%.2f" % c["cost"]
+                        keep.append(r)
+                    rs = keep
+                mg.rewrite(self.logp, COLS, rs)
+                h = self.st["hist"]
+                h["calls"] = h.get("calls", 0) + 1
+                h["won"] = h.get("won", 0) + (1 if pnl > 0 else 0)
+                h["pnl"] = round(h.get("pnl", 0.0) + pnl, 2)
+                self.say("  %s CALL take profit: sold %d %s at %.0fc (order %.0fc)" % (
+                    time.strftime("%H:%M:%S"), g, mg.side_word(c["side"]), bid * 100, l["price"] * 100))
+                self.reply("CALL TAKE PROFIT: sold %d %s at %.0fc (bought at %.0fc) = $%.2f (paid $%.2f) -> $%+.2f%s" % (
+                    g, mg.side_word(c["side"]), bid * 100, l["price"] * 100, got, paid, pnl,
+                    "" if l["n"] <= 0 else "; %d of that order still held, still selling at %.0fc" % (l["n"], l["tp"] * 100)))
+            self.last_pnl = 0.0                    # a sale: book the P&L on the next pass
+            if int(c.get("n", 0)) <= 0 and (c.get("done") or all(int(l["n_want"]) <= 0 for l in c["legs"])):
+                c["done"] = c["settled"] = True       # everything it bought is sold
+            self.save()
+
+    # -- UPDATE one order's take profit on the live CALL (12-02 14:06)
+    def live_call(self, now, coin="BTC"):
+        """The coin's CALL whose window is open now, else the one waiting for the next window."""
+        coin = (coin or "BTC").upper()
+        cs = [c for c in [self.slot(coin)] + list(self.st.get("riding") or [])
+              if c and (c.get("coin") or "BTC") == coin and not c.get("settled") and not c.get("cashed")]
+        for c in cs:
+            if c["close"] - PERIOD <= now < c["close"]:
+                return c
+        for c in cs:
+            if now < c["close"] - PERIOD:
+                return c
+        return None
+
+    def amend(self, k, price, dollars, tp, now, coin="BTC"):
+        """CALL SET: change order k of the live CALL (price, $, take profit) - or add order k when it
+        is the next one. Its resting bid is cancelled (what filled is kept) and put back at the new
+        price on the next pass; $ is the order's whole budget, what already filled included."""
+        c = self.live_call(now, coin)
+        if not c:
+            self.reply("CALL SET refused: no live %sCALL to change - send a new CALL" % ("" if coin == "BTC" else coin + " "))
+            return
+        if c is not self.slot(coin) or c.get("cancelled"):
+            self.reply("CALL SET refused: that CALL is %s - send a new CALL" % (
+                "cancelled" if c.get("cancelled") else "filled and riding to settlement"))
+            return
+        if now >= c["close"] - CANCEL_BEFORE - 2:
+            self.reply("CALL SET refused: the window is closing")
+            return
+        L = self.legs(c)
+        if k > len(L) + 1:
+            self.reply("CALL SET refused: that CALL has %d order%s - the next one is order %d" % (
+                len(L), "" if len(L) == 1 else "s", len(L) + 1))
+            return
+        if k == len(L) + 1:
+            L.append({"price": price, "dollars": 0.0, "n_want": 0, "n": 0, "cost": 0.0, "oid": "",
+                      "rest_filled": 0, "how": "", "tp": None, "tp_sold": 0})
+        l = L[k - 1]
+        try:
+            omax = float(self.raw_cfg().get("CALL_MAX_ORDER_DOLLARS") or 0)
+        except (TypeError, ValueError):
+            omax = 0
+        others = sum(float(x["dollars"]) for i, x in enumerate(L) if i != k - 1)
+        if (omax and dollars > omax + 1e-9) or others + dollars > self.max_dollars() + 1e-9:
+            if not l["dollars"]:
+                L.pop()
+            self.reply("CALL SET refused: $%.0f is over your limit (%s)" % (dollars, (
+                "$%.0f per order" % omax) if omax and dollars > omax + 1e-9 else "$%.0f per window, $%.0f in the other orders"
+                % (self.max_dollars(), others)))
+            return
+        if l.get("oid"):                                   # pull the resting bid; keep what filled
+            kt.batch_cancel(self.pk, [l["oid"]], self.xi(c))
+            self.read_fill(l)
+            l["oid"] = ""
+        was = (l["price"], l["dollars"], l.get("tp"))
+        spent = float(l["cost"])
+        l["price"], l["dollars"] = price, dollars
+        l["n_want"] = int(l["n"]) + (size(price, dollars - spent) if dollars > spent + 1e-9 else 0)
+        l["rest_filled"] = 0
+        if tp != "keep":
+            l["tp"] = tp
+        c["dollars"] = round(sum(float(x["dollars"]) for x in L), 2)
+        c["price"] = L[0]["price"]
+        self.sync(c)
+        c["n_want"] = sum(int(x["n_want"]) for x in L)
+        c["done"] = False
+        c.pop("filled_told", None)
+        self.save()
+        self.last_order = 0.0                              # put it back at once
+        self.__dict__.setdefault("last_orders", {})[(coin or "BTC").upper()] = 0.0
+        self.last_tp = 0.0
+        side = mg.side_word(c["side"])
+        tpw = "" if not l.get("tp") else " TP %.0fc" % (l["tp"] * 100)
+        if was[1]:
+            self.reply("CALL SET: order %d now %s %.0fc $%g%s (%d of %d filled) - was %.0fc $%g" % (
+                k, side, price * 100, dollars, tpw, l["n"], l["n_want"], was[0] * 100, was[1]))
+        else:
+            self.reply("CALL SET: order %d added - %s %.0fc $%g%s (%d contracts)" % (
+                k, side, price * 100, dollars, tpw, l["n_want"]))
+
+    def tp_set(self, k, tp, now, coin="BTC"):
+        c = self.live_call(now, coin)
+        if not c:
+            self.reply("CALL TP refused: no live CALL to update")
+            return
+        L = self.legs(c)
+        if k > len(L):
+            self.reply("CALL TP refused: that CALL has %d order%s, not %d" % (len(L), "" if len(L) == 1 else "s", k))
+            return
+        l = L[k - 1]
+        if l.get("tp_sold") and int(l.get("n", 0)) <= 0 and int(l.get("n_want", 0)) <= 0:
+            self.reply("CALL TP refused: order %d already sold at its take profit" % k)
+            return
+        if tp is not None and tp <= l["price"] + 1e-9:
+            self.reply("CALL TP refused: %.0fc is not over order %d's price (%.0fc)" % (tp * 100, k, l["price"] * 100))
+            return
+        was = l.get("tp")
+        l["tp"] = tp
+        self.save()
+        self.last_tp = 0.0                          # check it against the book on the next pass
+        side = mg.side_word(c["side"])
+        if tp is None:
+            self.reply("CALL TP updated: order %d (%s %.0fc) - take profit REMOVED%s; it rides to settlement "
+                       "unless you CASH OUT" % (k, side, l["price"] * 100, (" (was %.0fc)" % (was * 100)) if was else ""))
+        else:
+            self.reply("CALL TP updated: order %d (%s %.0fc) - sells at %.0fc%s" % (
+                k, side, l["price"] * 100, tp * 100, (" (was %.0fc)" % (was * 100)) if was else " (had none)"))
+
+    # -- REAL P&L per CALL window (12-02 12:01 the owner, after the log did not match what he
+    #    remembered: "3" = check the history on Kalshi AND track it exactly from here on).
+    #    For every BTC market a CALL bought in since the desk went live, once it has settled:
+    #    the ACCOUNT's fills there (read-only GET /portfolio/fills?ticker=) and the result.
+    #    P&L = what the winning side paid out - everything bought - fees. A CASH OUT or a
+    #    take-profit / Insurance sale is a buy of the other side (Kalshi nets it), so it is
+    #    counted at its real price with no bookkeeping of ours in between.
+    def _scalp_pos(self):
+        try:
+            with open(os.path.join(os.path.dirname(self.logp), SCALP_STATE)) as f:
+                return (json.load(f) or {}).get("pos")
+        except Exception:
+            return None
+
+    def pnl_book(self):
+        try:
+            with open(self.pnlp) as f:
+                return json.load(f) or {}
+        except Exception:
+            return {}
+
+    def pnl_tickers(self):
+        """{ticker: close} of every window a CALL bought in since PNL_SINCE (the log + state)."""
+        out = {}
+        self._sold = set()
+        for r in mg.rows(self.logp):
+            try:
+                close = int(float(r.get("close") or 0))
+                n = float(r.get("n") or 0)
+            except ValueError:
+                continue
+            if close - PERIOD >= PNL_SINCE and (n > 0 or (r.get("result") or "") == "sold") and r.get("ticker"):
+                out[r["ticker"]] = close
+                if (r.get("result") or "") == "sold":
+                    self._sold.add(r["ticker"])
+        # the phone app's SCALPS (12-02 19:19): every scalp window is booked from its fills too;
+        # a window scalped again after it was booked is booked again (self._activity)
+        self._activity = {}
+        for r in mg.rows(os.path.join(os.path.dirname(self.logp), SCALP_LOG)):
+            try:
+                close = int(float(r.get("close") or 0))
+                at = datetime.fromisoformat(r.get("at")).timestamp()
+                n, sold = int(float(r.get("n") or 0)), int(float(r.get("sold") or 0))
+            except (TypeError, ValueError):
+                continue
+            t = r.get("ticker")
+            if t and close - PERIOD >= PNL_SINCE and n > 0:
+                out[t] = close
+                self._activity[t] = max(self._activity.get(t, 0), at)
+                if sold >= n:
+                    self._sold.add(t)
+        for c in self.slots() + list(self.st.get("riding") or []):
+            if c and c["close"] - PERIOD >= PNL_SINCE and (int(c.get("n", 0)) > 0
+                                                           or any(l.get("tp_sold") for l in c.get("legs") or [])):
+                out[tk(c)] = c["close"]
+        return out
+
+    def market_fills(self, ticker):
+        """Every fill the account has in this market (all pages), or None if it can't be read."""
+        fills, cursor = [], ""
+        for _ in range(10):
+            q = "?ticker=%s&limit=200%s" % (ticker, ("&cursor=%s" % cursor) if cursor else "")
+            try:
+                d = kt.call(self.pk, "GET", "/portfolio/fills", query=q)
+            except Exception as e:
+                self.say("  %s CALL P&L: fills read failed for %s (%s)" % (time.strftime("%H:%M:%S"), ticker, str(e)[:60]))
+                return None
+            fills += [f for f in (d.get("fills") or []) if (f.get("ticker") or f.get("market_ticker")) == ticker]
+            cursor = d.get("cursor") or ""
+            if not cursor or not d.get("fills"):
+                break
+        return fills
+
+    def holds(self, close, ticker=None):
+        """True while a CALL for the window closing at `close` (in that market, when given) still
+        holds or is still buying, or a phone-app scalp is open in it."""
+        sp = self._scalp_pos()
+        if sp and int(sp.get("close") or 0) == close and (ticker is None or sp.get("ticker") in (None, ticker)):
+            return True
+        for c in self.slots() + list(self.st.get("riding") or []):
+            if c and c["close"] == close and (ticker is None or tk(c) == ticker) and not c.get("settled") and (
+                    int(c.get("n", 0)) > 0 or not (c.get("done") or c.get("cancelled"))):
+                return True
+        return False
+
+    def sync_pnl(self, now):
+        if now - self.last_pnl < PNL_POLL:
+            return
+        self.last_pnl = now
+        book = self.pnl_book()
+        wins = book.setdefault("windows", {})
+        tks = self.pnl_tickers()
+        withdrawn = 0
+        for t, at in self._activity.items():               # scalped again after it was booked
+            if t in wins and at > wins[t].get("at", 0):
+                del wins[t]
+                withdrawn += 1
+        # a window is ready when it has closed, or - 12-02 13:39 "update its P&L in real time when
+        # orders close out" - at once when the CALL sold out in it (a CASH OUT / take profit) and
+        # holds nothing more: then the account is flat there and the result can't change it
+        todo = sorted((c, t) for t, c in tks.items() if t not in wins and (
+            now >= c + PNL_AFTER or (t in self._sold and now < c and not self.holds(c, t))))
+        done = 0
+        for close, t in todo[:PNL_PER_PASS]:
+            res = kt.market_result(t) if now >= close else ""
+            if res not in ("yes", "no") and now >= close:
+                continue
+            fills = self.market_fills(t)
+            if fills is None:
+                continue
+            g = {"yes_n": 0.0, "yes_cost": 0.0, "no_n": 0.0, "no_cost": 0.0, "fees": 0.0}
+            for f in fills:
+                try:
+                    n = float(f.get("count_fp") or f.get("count") or 0)
+                    sd = "no" if (f.get("side") or f.get("outcome_side") or "").lower() == "no" else "yes"
+                    px = float(f.get("%s_price_dollars" % sd) or 0)
+                    fee = float(f.get("fee_cost") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if n <= 0:
+                    continue
+                g[sd + "_n"] += n
+                g[sd + "_cost"] += n * px
+                g["fees"] += fee
+            if res not in ("yes", "no"):                   # still open: book only if flat
+                if g["yes_n"] <= 0 or abs(g["yes_n"] - g["no_n"]) > 0.01:
+                    continue                               # the sale's fill not listed yet - next pass
+                res = "sold"
+            paid = (g["yes_n"] if res == "yes" else g["no_n"]) if res != "sold" else min(g["yes_n"], g["no_n"])
+            spent = g["yes_cost"] + g["no_cost"] + g["fees"]
+            pnl = round(paid - spent, 2)
+            wins[t] = {"close": close, "result": res, "yes_n": round(g["yes_n"], 2), "no_n": round(g["no_n"], 2),
+                       "spent": round(spent, 2), "paid": round(paid, 2), "fees": round(g["fees"], 2), "pnl": pnl,
+                       "fills": len(fills), "at": int(now)}
+            done += 1
+            self.say("  %s CALL P&L %s-%s CT: %d fills, paid out $%.2f, spent $%.2f -> $%+.2f" % (
+                time.strftime("%H:%M:%S"), mg.hhmm(close - PERIOD), mg.hhmm(close), len(fills), paid, spent, pnl))
+        if done or withdrawn:
+            ws = [w for w in wins.values() if w.get("fills")]
+            book["total"] = round(sum(w["pnl"] for w in ws), 2)
+            book["won"] = sum(1 for w in ws if w["pnl"] > 0)
+            book["windows_traded"] = len(ws)
+            book["since"] = PNL_SINCE
+            tmp = self.pnlp + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(book, f, indent=1)
+            os.replace(tmp, self.pnlp)
+
+    def write_row(self, c, ticker):
+        rs = mg.rows(self.logp)
+        rs.append({"at": datetime.now(timezone.utc).isoformat(), "msg_time": c["msg_time"], "ticker": ticker,
+                   "close": c["close"], "side": c["side"], "price": "%.2f" % c["price"],
+                   "dollars": "%.2f" % c["dollars"], "n_want": c["n_want"], "n": c["n"], "cost": "%.2f" % c["cost"],
+                   "how": c.get("how", ""), "note": "" if c["n"] else "unfilled",
+                   "result": "" if c["n"] else "none", "pnl": "" if c["n"] else "0.00"})
+        mg.rewrite(self.logp, COLS, rs)
+
+    def settle_calls(self, now):
+        if now - self.last_res < hybrid.RESULT_POLL:
+            return
+        todo = [c for c in self.slots() + list(self.st.get("riding") or [])
+                if c and c.get("n", 0) > 0 and not c.get("settled") and now >= c["close"] and c.get("done", True)]
+        if not todo:
+            return
+        self.last_res = now
+        for c in todo:
+            coin = c.get("coin") or "BTC"
+            res = self.result_of(c["close"]) if coin == "BTC" else kt.market_result(tk(c))
+            if res not in ("yes", "no"):
+                continue
+            pnl, won, _tp = takeprofit.settle_pnl(tk(c), c["side"], c["n"], c["cost"], res)
+            c["settled"] = True
+            h = self.st["hist"]
+            h["calls"] = h.get("calls", 0) + 1
+            h["won"] = h.get("won", 0) + (1 if won else 0)
+            h["pnl"] = round(h.get("pnl", 0.0) + pnl, 2)
+            ticker = tk(c)
+            rs = mg.rows(self.logp)
+            for r in rs:
+                if r.get("ticker") == ticker and not (r.get("result") or "").strip() and r.get("n") not in ("0", ""):
+                    r["result"], r["pnl"] = res, "%.2f" % pnl
+            mg.rewrite(self.logp, COLS, rs)
+            self.reply("CALL %s%s %s: %d at avg %.0fc -> $%+.2f   (your calls: %d of %d right, $%+.2f)"
+                       % ("" if coin == "BTC" else coin + " ", mg.side_word(c["side"]), "WON" if won else "lost", c["n"], c["cost"] / c["n"] * 100, pnl,
+                          h["won"], h["calls"], h["pnl"]))
+        self.st["riding"] = [c for c in (self.st.get("riding") or []) if not c.get("settled")]
+        self.save()
+
+    def step(self):
+        now = self.clock()
+        self.listen(now)
+        self.work(now)
+        self.check_held(now)
+        self.take_profit(now)
+        for c in self.slots():
+            if c and c.get("cancelled") and c.get("n", 0) > 0 and not c.get("done") and not c.get("settled"):
+                c["done"] = True
+                self.write_row(c, tk(c))
+                self.save()
+        self.settle_calls(now)
+        try:
+            self.sync_pnl(now)
+        except Exception as e:
+            self.say("  CALL P&L pass failed: %s" % str(e)[:100])
+
+
+def run(log=None, lock_path=LOCK):
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
+    def say(*a):
+        line = " ".join(str(x) for x in a)
+        if log:
+            try:
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:
+                pass
+        else:
+            print(line)
+    lock = mg.take_lock(lock_path)
+    while lock is None:
+        time.sleep(30)
+        lock = mg.take_lock(lock_path)
+    bot = Caller(kt.load_key(), say=say)
+    bot.st["since"] = int(time.time())          # never act on messages sent while it was down
+    bot.save()
+    say("===== call started %s =====" % datetime.now(timezone.utc).isoformat())
+    say("  REAL MONEY on your CALLs. Listening on the command topic in %s (%s). CALL UP/DOWN <price> $<amount> "
+        "<secret> -> next window; max $%.0f; CALL_ENABLED %s" % (CONFIG, "found" if bot.ccfg().get("topic") else "MISSING",
+                                                               bot.max_dollars(), "on" if bot.on() else "OFF"))
+    while True:
+        try:
+            bot.step()
+        except Exception as e:
+            say("  step failed: %s" % str(e)[:200])
+            time.sleep(2)
+        time.sleep(0.5)
+
+
+# ---------------------------------------------------------------- self-test
+def selftest():
+    import tempfile
+    import csv
+    ok = [True]
+
+    def check(name, cond):
+        print("  %-84s %s" % (name, "PASS" if cond else "FAIL"))
+        ok[0] &= bool(cond)
+
+    d = tempfile.mkdtemp()
+    names = ("public", "book_now", "taker", "fills_for", "market_result", "notify", "rest_one",
+             "order_by_id", "batch_cancel", "call")
+    saved = dict((n, getattr(kt, n)) for n in names)
+    T0 = 1795400100 // 900 * 900
+    W = {"t": T0 + 10.0, "yes_ask": 0.50, "orders": [], "rests": {}, "cancels": [], "push": [], "res": {},
+         "msgs": [], "rest_fill": 0}
+    tk = lambda close: mg.Martingale.ticker_for(None, close)
+    kt.public = lambda route: {"market": {"floor_strike": 80000.0}}
+    kt.book_now = lambda t: (round(W["yes_ask"] - 0.01, 2), W["yes_ask"])
+
+    def taker(pk, t, side, n, xi, ref, cross):
+        W["orders"].append(("taker", t, side, n, ref, cross))
+        return n, ref, "{}"
+    kt.taker = taker
+
+    def kcall(pk, method, route, body=None, query=""):       # the account's position (12-05 held check)
+        assert method == "GET", "the held check only reads"
+        W["held_reads"] = W.get("held_reads", 0) + 1
+        if W.get("pos") is None:
+            raise OSError("no position read in this test")
+        return {"market_positions": [{"ticker": t_, "position_fp": "%.2f" % v} for t_, v in W["pos"].items()]}
+    kt.call = kcall
+
+    def rest_one(pk, t, side, price, n, xi, what=""):
+        oid = "o%d" % (len(W["rests"]) + 1)
+        W["rests"][oid] = (t, side, price, n)
+        W["orders"].append(("rest", t, side, n, price))
+        return oid
+    kt.rest_one = rest_one
+    kt.order_by_id = lambda pk, oid: {"fill_count_fp": str(W.get("fills_by", {}).get(oid, W["rest_fill"]))}
+    kt.batch_cancel = lambda pk, ids, xi: W["cancels"].extend(ids)
+    kt.fills_for = lambda pk, t: None
+    kt.market_result = lambda t: W["res"].get(t, "")
+    kt.notify = lambda body, priority="default", title=None: W["push"].append(body)
+    cfgp = os.path.join(d, "config.json")
+    with open(cfgp, "w") as f:
+        json.dump({"CALL_ENABLED": True, "CALL_MAX_DOLLARS": 25}, f)
+    ccfgp = os.path.join(d, CONFIG)
+    with open(ccfgp, "w") as f:
+        json.dump({"topic": "t-test", "secret": "Pepper"}, f)
+    brti = os.path.join(d, "brti.csv")
+    with open(brti, "w", newline="") as f:
+        csv.writer(f).writerow(["ticker", "close_ts", "strike", "k_settle_avg", "k_n_at_close", "result"])
+
+    def settle(close, res):
+        W["res"][tk(close)] = res
+        with open(brti, "a", newline="") as f:
+            csv.writer(f).writerow([tk(close), close, 80000, 0, 60, res])
+
+    def poll(topic, since):
+        return [m for m in W["msgs"] if m[1] >= int(since)]
+    statep = os.path.join(d, STATE)
+    out = []
+    bot = Caller(None, log=os.path.join(d, LOG), state=statep, brti=brti, config=cfgp, call_config=ccfgp,
+                 clock=lambda: W["t"], say=out.append, poll=poll)
+
+    def send(text, at=None):
+        W["msgs"].append(("m%d" % len(W["msgs"]), int(at if at is not None else W["t"]), text))
+
+    def run_to(t):
+        while W["t"] < t:
+            bot.step()
+            W["t"] += 0.5
+
+    try:
+        check("parse: CALL UP .40 $10 pepper", parse("CALL UP .40 $10 pepper", "Pepper") == ("call", "YES", 0.40, 10.0))
+        check("parse: call down 35c 5$ PEPPER", parse("call down 35c 5$ PEPPER", "pepper") == ("call", "NO", 0.35, 5.0))
+        check("parse: no secret -> refused", parse("CALL UP .40 $10", "pepper")[0] == "bad")
+        check("parse: wrong secret -> refused", parse("CALL UP .40 $10 salt", "pepper")[0] == "bad")
+        check("parse: not a CALL -> ignored", parse("hello", "pepper") is None)
+        check("parse: CALL CANCEL pepper", parse("CALL CANCEL pepper", "pepper") == ("cancel",))
+        check("parse: no side -> refused", parse("CALL .40 $10 pepper", "pepper")[0] == "bad")
+
+        # 1) CALL UP .40 $10 sent mid-window -> the NEXT window; ask 50c -> rests 25 at 40c
+        send("CALL UP .40 $10 Pepper")
+        run_to(T0 + 30)
+        c1 = T0 + 2 * PERIOD
+        cs = bot.st.get("call") or {}
+        check("CALL taken for the NEXT window (closing %s)" % mg.hhmm(c1), cs.get("close") == c1 and cs.get("side") == "YES"
+              and any("CALL taken" in p for p in W["push"]))
+        check("... bots read the CALL side for that window only", side_for(c1, statep) == "YES"
+              and side_for(c1 - PERIOD, statep) is None)
+        check("... nothing placed before that window opens", not W["orders"])
+        run_to(c1 - PERIOD + 6)
+        check("window opens, ask 50c > 40c -> rests a post-only bid 24 at 40c ($10 incl. fee)",
+              [o for o in W["orders"] if o[0] == "rest"] == [("rest", tk(c1), "bid", size(0.40, 10), 0.40)])
+        W["rest_fill"] = 10
+        run_to(c1 - PERIOD + 20)
+        check("partial fill read from the order: 10 held", bot.st["call"]["n"] == 10)
+        run_to(c1 - 2)
+        check("unfilled rest cancelled before the close", W["cancels"] == ["o1"] and bot.st["call"].get("done"))
+        settle(c1, "yes")
+        run_to(c1 + 3)
+        r = mg.rows(os.path.join(d, LOG))
+        check("WON: 10 at 40c -> +$6.00, logged and pushed", r and r[-1]["result"] == "yes"
+              and abs(float(r[-1]["pnl"]) - 6.0) < 0.01 and any("WON" in p for p in W["push"]))
+
+        # 2) DOWN with the ask already under the price -> taker at once
+        W["yes_ask"] = 0.70                         # NO ask = 1 - 0.69 = 0.31
+        send("CALL DOWN .35 $5 pepper")
+        run_to(W["t"] + 4)
+        c2 = (int(W["t"] - 4) // PERIOD + 2) * PERIOD
+        run_to(c2 - PERIOD + 6)
+        tks = [o for o in W["orders"] if o[0] == "taker" and o[1] == tk(c2)]
+        check("DOWN, NO ask 31c <= 35c -> buys at once (taker, NO via 'ask', limit 65c YES)",
+              tks and tks[0][2] == "ask" and tks[0][4] == 65 and tks[0][3] == size(0.35, 5))
+        check("... the bots read DOWN for that window", side_for(c2, statep) == "NO")
+        settle(c2, "yes")
+        run_to(c2 + 3)
+        r = mg.rows(os.path.join(d, LOG))
+        check("LOST: -cost logged", r[-1]["result"] == "yes" and float(r[-1]["pnl"]) < 0)
+
+        # 3) safety
+        n0 = len(W["orders"])
+        send("CALL UP .40 $10 salt")
+        send("CALL UP .40 $100 pepper")
+        run_to(W["t"] + 8)
+        check("wrong secret and over-limit CALLs are refused and pushed back",
+              sum(1 for p in W["push"] if "refused" in p) >= 2 and len(W["orders"]) == n0)
+        send("CALL UP .40 $10 pepper", at=W["t"] - 600)
+        run_to(W["t"] + 8)
+        check("a message 10 minutes old is ignored", (bot.st.get("call") or {}).get("close") == c2)
+        k = len(W["push"])
+        bot.st["since"] = 0
+        run_to(W["t"] + 8)
+        check("seen messages are never acted on twice", len(W["push"]) == k)
+
+        # replacing a CALL that has not started yet
+        send("CALL DOWN .45 $8 pepper")
+        run_to(W["t"] + 4)
+        send("CALL UP .38 $6 pepper")
+        run_to(W["t"] + 4)
+        cc = bot.st["call"]
+        check("a second CALL before the window opens replaces the first", cc["side"] == "YES" and cc["price"] == 0.38)
+        send("CALL cancel pepper")
+        run_to(W["t"] + 4)
+
+        # 4) cancel before the window: bots go back to their own sides
+        send("CALL UP .40 $10 pepper")
+        run_to(W["t"] + 4)
+        c4 = bot.st["call"]["close"]
+        check("new CALL for the next window", side_for(c4, statep) == "YES")
+        send("CALL cancel pepper")
+        run_to(W["t"] + 4)
+        check("CALL CANCEL -> the bots' override is gone", side_for(c4, statep) is None
+              and any("cancelled" in p for p in W["push"]))
+        run_to(c4 - PERIOD + 10)
+        check("... and no order is placed", not [o for o in W["orders"] if o[1] == tk(c4)])
+
+        # FLIP (11-22 20:08): flip YOUR position in the current window to net +$X if the other side wins
+        check("parse: FLIP $5 pepper", parse("FLIP $5 pepper", "pepper") == ("flip", 5.0))
+        check("parse: FLIP without the secret -> refused", parse("FLIP $5", "pepper")[0] == "bad")
+        global MANUAL_ORDERS
+        mo_was = MANUAL_ORDERS
+        MANUAL_ORDERS = os.path.join(d, "manual_orders.log")
+        bo_was = kt.BOT_ORDERS_LOG
+        kt.BOT_ORDERS_LOG = os.path.join(d, "bot_orders.log")
+        with open(kt.BOT_ORDERS_LOG, "w") as f:
+            f.write("1,botorder,taker\n")
+        cf = (int(W["t"]) // PERIOD + 1) * PERIOD
+        tkf = tk(cf)
+        FL = {"fills": []}
+        call_was = kt.call
+        def fake_call(pk, method, route, body=None, query=""):
+            if route == "/portfolio/orders":
+                return {"orders": [{"order_id": "rest1"}, {"order_id": "rest2"}]}
+            return FL
+        kt.call = fake_call
+        try:
+            FL["fills"] = [{"ticker": tkf, "order_id": "botorder", "side": "no", "count_fp": "1",
+                            "no_price_dollars": "0.47", "fee_cost": "0.02"}]
+            g = bot.my_position(tkf)
+            check("a bot's position alone counts as the account's (1 DOWN)", g["no_n"] == 1
+                  and bot.my_position(tkf, bots_too=False)["no_n"] == 0)
+            FL["fills"] = []
+            k0 = len(W["orders"])
+            send("FLIP $5 pepper")
+            run_to(W["t"] + 4)
+            check("FLIP with no position in the account -> nothing to flip", any("nothing to flip" in p for p in W["push"])
+                  and len(W["orders"]) == k0)
+            # yours: 20 UP at 55c ($11 + $0.35 fee) plus a bot's 30 UP ($16.50 + $0.50): ALL of it is flipped
+            FL["fills"] = [{"ticker": tkf, "order_id": "mine1", "side": "yes", "count_fp": "20",
+                            "yes_price_dollars": "0.55", "fee_cost": "0.35"},
+                           {"ticker": tkf, "order_id": "botorder", "side": "yes", "count_fp": "30",
+                            "yes_price_dollars": "0.55", "fee_cost": "0.50"}]
+            W["yes_ask"] = 0.61                     # DOWN ask = 1 - 0.60 = 40c, pays up to 42c
+            send("FLIP $5 pepper")
+            run_to(W["t"] + 4)
+            o = [x for x in W["orders"][k0:] if x[0] == "taker"]
+            want = mg.need(0, 28.35, 5.0, 0.42)
+            check("FLIP: buys DOWN (taker 'ask'), %d contracts so DOWN nets +$5 after the account's $28.35" % want,
+                  len(o) == 1 and o[0][2] == "ask" and o[0][3] == want and o[0][5] == 2)
+            check("... the account's resting orders in that market are cancelled first",
+                  "rest1" in W["cancels"] and "rest2" in W["cancels"])
+            pm = [p for p in W["push"] if p.startswith("FLIP done")]
+            check("... the push says what each side now pays", pm and "if DOWN you net $+" in pm[-1] and "if UP $-" in pm[-1])
+            got = o[0][3] if o else 0
+            cost = got * 0.40 + mg.kfee(got, 0.40)
+            check("... at the 40c fill DOWN nets >= +$5 for the whole account (+$%.2f)" % (got - 28.35 - cost),
+                  got - 28.35 - cost >= 5.0 - 1e-9)
+            with open(cfgp, "w") as f:
+                json.dump({"CALL_ENABLED": True, "FLIP_MAX_DOLLARS": 5}, f)
+            k1 = len(W["orders"])
+            send("FLIP $5 pepper")
+            run_to(W["t"] + 4)
+            check("FLIP over FLIP_MAX_DOLLARS -> refused", len(W["orders"]) == k1
+                  and any("FLIP_MAX_DOLLARS" in p for p in W["push"]))
+            bal_was = kt.balances
+            kt.balances = lambda pk: (8.0, {})
+            with open(cfgp, "w") as f:
+                json.dump({"CALL_ENABLED": True, "FLIP_MAX_DOLLARS": "balance"}, f)
+            check("FLIP_MAX_DOLLARS \"balance\" -> the cap is the cash in the account ($8)", bot.flip_max() == 8.0)
+            send("FLIP $5 pepper")
+            run_to(W["t"] + 4)
+            check("... a $12+ flip with $8 in the account is refused", len(W["orders"]) == k1)
+            kt.balances = lambda pk: (200.0, {})
+            send("FLIP $5 pepper")
+            run_to(W["t"] + 4)
+            check("... with $200 in the account it goes through", len(W["orders"]) == k1 + 1)
+            kt.balances = bal_was
+        finally:
+            kt.call = call_was
+            kt.BOT_ORDERS_LOG = bo_was
+            MANUAL_ORDERS = mo_was
+
+        # DESKTOP window (12-01): commands through call_desk.json, answers in call_desk_status.json
+        with open(cfgp, "w") as f:
+            json.dump({"CALL_ENABLED": True, "CALL_MAX_DOLLARS": 25}, f)
+        deskp = os.path.join(d, DESK)
+        dstp = os.path.join(d, DESK_STATUS)
+
+        def desk(text, did, at=None):
+            with open(deskp, "w") as f:
+                json.dump({"id": did, "time": int(at if at is not None else W["t"]), "text": text}, f)
+
+        def dstat():
+            try:
+                with open(dstp) as f:
+                    return json.load(f)
+            except Exception:
+                return {}
+        check("desk files sit next to call_state.json", os.path.dirname(bot.deskp) == d)
+        # the PHONE APP (12-02 19:19): its own command / status files, same handling
+        appp, apst = os.path.join(d, APP), os.path.join(d, APP_STATUS)
+        with open(appp, "w") as f:
+            json.dump({"id": "a1", "time": int(W["t"]), "text": "INSURANCE ON"}, f)
+        run_to(W["t"] + 2)
+        try:
+            ast_ = json.load(open(apst))
+        except Exception:
+            ast_ = {}
+        check("phone app command -> handled, answered in call_app_status.json (not the desk's file)",
+              ast_.get("id") == "a1" and ast_.get("status") in ("confirmed", "refused") and ast_.get("msgs")
+              and dstat().get("id") != "a1")
+        with open(appp, "w") as f:
+            json.dump({"id": "a2", "time": int(W["t"]) - 500, "text": "CALL CANCEL"}, f)
+        run_to(W["t"] + 2)
+        check("... an old phone command is not acted on", json.load(open(apst)).get("status") == "expired")
+        if (bot.st.get("call") or {}).get("placed") is False:
+            send("CALL cancel pepper")
+            run_to(W["t"] + 2)
+        W["yes_ask"] = 0.50
+        desk("CALL UP 0.42 $12", "d1")
+        run_to(W["t"] + 2)
+        cd = bot.st.get("call") or {}
+        st1 = dstat()
+        check("desk CALL (no secret word) is taken for the next window: UP 42c $12",
+              cd.get("side") == "YES" and cd.get("price") == 0.42 and cd.get("dollars") == 12.0
+              and cd.get("close") == (int(W["t"] - 2) // PERIOD + 2) * PERIOD)
+        check("... status file says confirmed for that id, with the bot's own reply",
+              st1.get("id") == "d1" and st1.get("status") == "confirmed"
+              and any("CALL taken" in m for m in st1.get("msgs", [])))
+        k = len(W["push"])
+        run_to(W["t"] + 3)
+        check("... the same command is never acted on twice", len(W["push"]) == k)
+        check("... and its answer went to the desk only, no phone push (12-01 19:12)",
+              not any("12 (" in p and "42c" in p and "CALL taken" in p for p in W["push"]))
+        desk("CALL CANCEL", "d2")
+        run_to(W["t"] + 2)
+        check("desk CANCEL drops the CALL and confirms", (bot.st.get("call") or {}).get("cancelled")
+              and dstat().get("status") == "confirmed" and dstat().get("id") == "d2")
+        desk("CALL CANCEL", "d3")
+        run_to(W["t"] + 2)
+        check("desk CANCEL with nothing to cancel -> refused", dstat().get("status") == "refused")
+        desk("CALL UP 0.40 $100", "d4")
+        run_to(W["t"] + 2)
+        check("desk CALL over CALL_MAX_DOLLARS -> refused, nothing taken",
+              dstat().get("status") == "refused" and any("CALL_MAX_DOLLARS" in m for m in dstat().get("msgs", []))
+              and (bot.st.get("call") or {}).get("cancelled"))
+        desk("CALL UP 0.40 $10", "d5", at=W["t"] - 600)
+        run_to(W["t"] + 2)
+        check("desk command 10 minutes old -> expired, not acted on", dstat().get("status") == "expired"
+              and (bot.st.get("call") or {}).get("cancelled"))
+        desk("CALL DOWN 0.40 $10", "d6")
+        run_to(W["t"] + 2)
+        check("desk CALL after a cancel is taken again (DOWN 40c $10)",
+              dstat().get("status") == "confirmed" and (bot.st.get("call") or {}).get("side") == "NO")
+        desk("CALL CANCEL", "d6b")
+        run_to(W["t"] + 2)
+        desk("hello", "d7")
+        run_to(W["t"] + 2)
+        check("desk text that is not a command -> refused, no crash", dstat().get("status") == "refused")
+        with open(deskp, "w") as f:
+            f.write('{"id": "d8", "ti')
+        run_to(W["t"] + 2)
+        check("half-written desk file is skipped, no crash", dstat().get("id") == "d7")
+        kd = len(W["orders"])
+        desk("CALL UP 0.40 $10", "d9")
+        bot2 = Caller(None, log=os.path.join(d, LOG), state=statep, brti=brti, config=cfgp, call_config=ccfgp,
+                      clock=lambda: W["t"], say=out.append, poll=poll)
+        bot2.st["desk_seen"] = list(bot.st["desk_seen"]) + ["d9"]
+        bot2.listen(W["t"] + 5)
+        check("a command already seen (kept in call_state.json) is ignored after a restart",
+              dstat().get("id") == "d7" and len(W["orders"]) == kd)
+
+        # LADDER (12-01 17:33): up to 3 price/$ pairs, each its own order
+        check("parse: ladder .45 $10 .40 $10 .35 $5",
+              parse("CALL UP .45 $10 .40 $10 .35 $5 pepper", "pepper")
+              == ("call", "YES", 0.45, 25.0, [(0.45, 10.0), (0.40, 10.0), (0.35, 5.0)]))
+        check("parse: a price without its $ -> refused", parse("CALL UP .45 $10 .40 pepper", "pepper")[0] == "bad")
+        check("parse: 4 prices -> refused", parse("CALL UP .45 $1 .40 $1 .35 $1 .30 $1 pepper", "pepper")[0] == "bad")
+        if (bot.st.get("call") or {}) and not bot.st["call"].get("cancelled"):
+            desk("CALL CANCEL", "L0")
+            run_to(W["t"] + 2)
+        desk("CALL UP 0.45 $10 0.40 $10 0.35 $10", "L1")
+        run_to(W["t"] + 2)
+        check("ladder over the cap in TOTAL ($30 > $25) -> refused", dstat().get("status") == "refused"
+              and any("CALL_MAX_DOLLARS" in m for m in dstat().get("msgs", [])))
+        W["yes_ask"], W["rest_fill"], W["fills_by"] = 0.50, 0, {}
+        desk("CALL UP 0.45 $10 0.40 $10 0.35 $5", "L2")
+        run_to(W["t"] + 2)
+        cl = bot.st["call"]
+        check("ladder taken: 3 legs, $25 total, CONFIRMED", dstat().get("status") == "confirmed"
+              and len(cl["legs"]) == 3 and cl["dollars"] == 25.0
+              and cl["n_want"] == size(0.45, 10) + size(0.40, 10) + size(0.35, 5))
+        k0 = len(W["orders"])
+        run_to(cl["close"] - PERIOD + 6)
+        rests = [o for o in W["orders"][k0:] if o[0] == "rest"]
+        check("window opens, ask 50c: three resting bids at 45c / 40c / 35c, each its own size",
+              sorted((o[4], o[3]) for o in rests) == sorted([(0.45, size(0.45, 10)), (0.40, size(0.40, 10)),
+                                                             (0.35, size(0.35, 5))]))
+        oids = sorted(W["rests"])[-3:]
+        W["fills_by"] = {oids[0]: 7, oids[1]: 3}
+        run_to(W["t"] + 6)
+        check("fills read per leg and added up (7 + 3 = 10 held)", bot.st["call"]["n"] == 10)
+        nc = len(W["cancels"])
+        desk("CALL CANCEL", "L3")
+        run_to(W["t"] + 2)
+        check("CANCEL pulls every resting leg", sorted(W["cancels"][nc:]) == sorted(oids)
+              and bot.st["call"]["n"] == 10 and dstat().get("status") == "confirmed")
+        # ask already under the top leg: that leg buys at once, the others rest
+        W["yes_ask"], W["fills_by"] = 0.42, {}
+        desk("CALL UP 0.45 $5 0.38 $5", "L4")
+        run_to(W["t"] + 2)
+        c5 = bot.st["call"]
+        k1 = len(W["orders"])
+        run_to(c5["close"] - PERIOD + 6)
+        new = W["orders"][k1:]
+        check("ask 42c: the 45c leg buys at once (taker, limit 45c), the 38c leg rests",
+              [o for o in new if o[0] == "taker"][:1] == [("taker", tk(c5["close"]), "bid", size(0.45, 5), 45, 0)]
+              and [(o[4], o[3]) for o in new if o[0] == "rest"] == [(0.38, size(0.38, 5))])
+        desk("CALL CANCEL", "L5")
+        run_to(W["t"] + 2)
+        # an old CALL saved before ladders existed still works (made into one leg)
+        old = {"close": c5["close"] + PERIOD, "side": "YES", "price": 0.40, "dollars": 10.0, "n_want": 24,
+               "msg_time": int(W["t"]), "n": 0, "cost": 0.0, "oid": "", "placed": False, "how": ""}
+        bot.st["call"] = old
+        W["yes_ask"] = 0.55
+        k2 = len(W["orders"])
+        run_to(old["close"] - PERIOD + 6)
+        check("a CALL saved before ladders: becomes one leg and rests as before",
+              [(o[4], o[3]) for o in W["orders"][k2:] if o[0] == "rest"] == [(0.40, 24)])
+        desk("CALL CANCEL", "L6")
+        run_to(W["t"] + 2)
+        W["fills_by"] = {}
+
+        # CASH OUT (12-01 17:31): the desk's CANCEL sells what the CALL holds
+        check("parse: CALL CASHOUT pepper", parse("CALL CASHOUT pepper", "pepper") == ("cashout",))
+        sells = []
+        tk_was = kt.taker
+        def taker2(pk, t, side, n, xi, ref, cross):
+            W["orders"].append(("taker", t, side, n, ref, cross))
+            if W.get("sell_fill") is not None and ((side == "ask" and W["cside"] == "YES")
+                                                   or (side == "bid" and W["cside"] == "NO")):
+                sells.append((side, n, ref, cross))
+                g = min(n, W["sell_fill"])
+                W["sell_fill"] -= g                # the book only takes this many in all
+                return g, ref, "{}"
+            return n, ref, "{}"
+        kt.taker = taker2
+        try:
+            # UP 50c $10, ask 48c at the open -> taker buys 19 at once; mid-window the bid is 61c
+            W["yes_ask"], W["cside"], W["sell_fill"] = 0.48, "YES", None
+            desk("CALL UP 0.50 $10", "c1")
+            run_to(W["t"] + 2)
+            cc1 = bot.st["call"]
+            run_to(cc1["close"] - PERIOD + 30)
+            nb = bot.st["call"]["n"]
+            check("cash-out setup: UP bought at once at 48c (%d contracts)" % nb, nb == size(0.50, 10) and nb > 0)
+            W["yes_ask"], W["sell_fill"] = 0.62, 10 ** 6           # YES bid 61c
+            h0 = dict(bot.st["hist"])
+            desk("CALL CASHOUT", "c2")
+            run_to(W["t"] + 2)
+            ds = dstat()
+            check("desk CASH OUT with a position: sells all %d UP at the 61c bid (2c leeway) and says CONFIRMED" % nb,
+                  sells and sells[-1] == ("ask", nb, 61, CASH_CROSS) and ds.get("status") == "confirmed"
+                  and any("CASH OUT: sold %d UP" % nb in m for m in ds.get("msgs", [])))
+            r = mg.rows(os.path.join(d, LOG))[-1]
+            want = round(nb * 0.61 - mg.kfee(nb, 0.61) - cc1["cost"], 2)
+            check("... booked at once: log row 'sold', P&L $%+.2f, CALL marked settled" % want,
+                  r["result"] == "sold" and abs(float(r["pnl"]) - want) < 0.011 and bot.st["call"].get("settled")
+                  and abs(bot.st["hist"]["pnl"] - (h0["pnl"] + want)) < 0.011)
+            settle(cc1["close"], "no")
+            k = len(mg.rows(os.path.join(d, LOG)))
+            run_to(cc1["close"] + 30)
+            check("... and the window's result never books it a second time",
+                  len(mg.rows(os.path.join(d, LOG))) == k and abs(bot.st["hist"]["pnl"] - (h0["pnl"] + want)) < 0.011)
+            # DOWN, half the sale fills: the rest rides to settlement
+            W["yes_ask"], W["cside"], W["sell_fill"] = 0.50, "NO", None   # NO ask = 51c
+            desk("CALL DOWN 0.55 $10", "c3")
+            run_to(W["t"] + 2)
+            cc3 = bot.st["call"]
+            run_to(cc3["close"] - PERIOD + 30)
+            n3 = bot.st["call"]["n"]
+            W["yes_ask"], W["sell_fill"] = 0.35, n3 // 2              # NO bid = 1 - 0.35 = 65c
+            desk("CALL CASHOUT", "c4")
+            run_to(W["t"] + 4)
+            check("DOWN cash out sells NO as a YES 'bid' at 35c (+2c leeway)", sells and sells[-1][0] == "bid"
+                  and sells[-1][2] == 35 and sells[-1][3] == CASH_CROSS)
+            c4 = bot.st["call"]
+            check("... a partial sale: %d sold, %d ride to settlement" % (n3 // 2, n3 - n3 // 2),
+                  c4["n"] == n3 - n3 // 2 and not c4.get("settled") and "still riding" in " ".join(dstat().get("msgs", [])))
+            check("... the desk is told PARTLY SOLD, not CONFIRMED", dstat().get("status") == "partly_sold")
+            settle(cc3["close"], "no")
+            run_to(cc3["close"] + 30)
+            rows4 = [x for x in mg.rows(os.path.join(d, LOG)) if x["ticker"] == tk(cc3["close"])]
+            check("... the riding part settles on its own row; the sold part keeps its 'sold' row",
+                  sorted(x["result"] for x in rows4) == ["no", "sold"])
+            # 12-02 12:29: a CASH OUT that sells NOTHING must not show CONFIRMED
+            W["yes_ask"], W["cside"], W["sell_fill"] = 0.48, "YES", None
+            desk("CALL UP 0.50 $10", "ns1")
+            run_to(W["t"] + 2)
+            cns = bot.st["call"]
+            run_to(cns["close"] - PERIOD + 30)
+            nns = bot.st["call"]["n"]
+            W["yes_ask"], W["sell_fill"] = 0.03, 0                     # UP bid 2c, nobody buys
+            desk("CALL CASHOUT", "ns2")
+            run_to(W["t"] + 5)
+            check("CASH OUT that sells nothing -> desk status NOT SOLD (was CONFIRMED), all %d still held" % nns,
+                  dstat().get("status") == "not_sold" and bot.st["call"]["n"] == nns
+                  and "NO SALE" in " ".join(dstat().get("msgs", [])))
+            settle(cns["close"], "no")
+            run_to(cns["close"] + 30)
+            # a CALL that never filled: cash out = plain cancel, confirmed
+            W["yes_ask"], W["cside"] = 0.60, "YES"
+            desk("CALL UP 0.40 $10", "c5")
+            run_to(W["t"] + 2)
+            ns = len(sells)
+            desk("CALL CASHOUT", "c6")
+            run_to(W["t"] + 2)
+            check("CASH OUT before anything filled = cancel, CONFIRMED, nothing sold",
+                  bot.st["call"].get("cancelled") and dstat().get("status") == "confirmed" and len(sells) == ns)
+            desk("CALL CASHOUT", "c7")
+            run_to(W["t"] + 2)
+            check("CASH OUT with nothing at all -> REFUSED", dstat().get("status") == "refused")
+
+            # TAKE PROFIT per order (12-02 09:38)
+            check("parse: ladder with a TP on each order",
+                  parse("CALL UP .45 $10 TP.80 .40 $10 TP75 pepper", "pepper")
+                  == ("call", "YES", 0.45, 20.0, [(0.45, 10.0, 0.80), (0.40, 10.0, 0.75)]))
+            check("parse: one order with a TP", parse("CALL UP .50 $10 TP80 pepper", "pepper")
+                  == ("call", "YES", 0.50, 10.0, [(0.50, 10.0, 0.80)]))
+            check("parse: TP only on the 2nd order", parse("CALL DOWN .45 $5 .40 $5 tp.70 pepper", "pepper")
+                  == ("call", "NO", 0.45, 10.0, [(0.45, 5.0, None), (0.40, 5.0, 0.70)]))
+            check("parse: TP at or under the price -> refused", parse("CALL UP .45 $10 TP.45 pepper", "pepper")[0] == "bad")
+            check("parse: TP before any price -> refused", parse("CALL UP TP.80 .45 $10 pepper", "pepper")[0] == "bad")
+            check("parse: TP over 99c -> refused", parse("CALL UP .45 $10 TP1.20 pepper", "pepper")[0] == "bad")
+            # UP ladder: 50c $10 TP80 (bought at once at a 48c ask) + 40c $10 TP70 (rests, 5 fill)
+            W["yes_ask"], W["cside"], W["sell_fill"] = 0.48, "YES", None
+            W["fills_by"] = {}
+            desk("CALL UP 0.50 $10 TP0.80 0.40 $10 TP0.70", "t1")
+            run_to(W["t"] + 2)
+            ct = bot.st["call"]
+            check("desk CALL with TPs taken, the reply names both", dstat().get("status") == "confirmed"
+                  and "TP 80c" in " ".join(dstat().get("msgs", [])) and "TP 70c" in " ".join(dstat().get("msgs", [])))
+            run_to(ct["close"] - PERIOD + 10)
+            L = bot.st["call"]["legs"]
+            n1, oid2, cost1 = L[0]["n"], L[1]["oid"], L[0]["cost"]
+            check("TP setup: order 1 bought %d at once, order 2 resting" % n1, n1 == size(0.50, 10) and oid2)
+            W["fills_by"][oid2] = 5
+            run_to(W["t"] + 5)
+            check("... order 2 has 5 filled", bot.st["call"]["legs"][1]["n"] == 5)
+            ns, h0 = len(sells), dict(bot.st["hist"])
+            W["yes_ask"], W["sell_fill"] = 0.70, 10 ** 6            # YES bid 69c: under both TPs
+            run_to(W["t"] + 3)
+            check("bid 69c: under both TPs -> nothing sold", len(sells) == ns)
+            W["yes_ask"] = 0.72                                      # bid 71c: order 2's TP (70c) only
+            run_to(W["t"] + 3)
+            L = bot.st["call"]["legs"]
+            check("bid 71c: order 2 hits its 70c TP -> its resting buy pulled, its 5 sold at 71c, never under",
+                  oid2 in W["cancels"] and sells[ns:] == [("ask", 5, 71, 0)] and L[1]["n"] == 0
+                  and L[1]["n_want"] == 0 and not L[1]["oid"])
+            check("... order 1 (TP 80c) still held", L[0]["n"] == n1)
+            r = mg.rows(os.path.join(d, LOG))[-1]
+            want2 = round(5 * 0.71 - mg.kfee(5, 0.71) - 5 * 0.40, 2)
+            check("... booked: 'sold' row, P&L $%+.2f, TAKE PROFIT pushed" % want2,
+                  r["result"] == "sold" and abs(float(r["pnl"]) - want2) < 0.011
+                  and any("TAKE PROFIT" in p for p in W["push"]))
+            W["yes_ask"] = 0.86                                      # bid 85c: order 1's TP
+            run_to(W["t"] + 3)
+            want1 = round(n1 * 0.85 - mg.kfee(n1, 0.85) - cost1, 2)
+            r = mg.rows(os.path.join(d, LOG))[-1]
+            cnow = bot.st["call"]
+            check("bid 85c: order 1 sold all %d at 85c, P&L $%+.2f; nothing held -> CALL settled" % (n1, want1),
+                  sells[-1] == ("ask", n1, 85, 0) and abs(float(r["pnl"]) - want1) < 0.011
+                  and cnow["n"] == 0 and cnow.get("settled"))
+            check("... history counts both sales", abs(bot.st["hist"]["pnl"] - (h0["pnl"] + want1 + want2)) < 0.011
+                  and bot.st["hist"]["calls"] == h0["calls"] + 2)
+            k, npush = len(mg.rows(os.path.join(d, LOG))), len(W["push"])
+            settle(ct["close"], "no")
+            run_to(ct["close"] + 30)
+            check("... the close adds no 'never filled' row or message, the result books nothing again",
+                  len(mg.rows(os.path.join(d, LOG))) == k and not any("never filled" in p for p in W["push"][npush:])
+                  and abs(bot.st["hist"]["pnl"] - (h0["pnl"] + want1 + want2)) < 0.011)
+            # DOWN 55c $10 TP70: the sale only half fills -> the rest keeps trying, then sells
+            W["yes_ask"], W["cside"], W["sell_fill"] = 0.50, "NO", None   # NO ask 51c
+            desk("CALL DOWN 0.55 $10 TP0.70", "t2")
+            run_to(W["t"] + 2)
+            cd = bot.st["call"]
+            run_to(cd["close"] - PERIOD + 10)
+            nd = bot.st["call"]["n"]
+            ns = len(sells)
+            W["yes_ask"], W["sell_fill"] = 0.28, nd // 2             # NO bid = 1 - 0.28 = 72c
+            run_to(W["t"] + 1.5)
+            check("DOWN TP 70c, NO bid 72c: sells NO as a YES 'bid' at 28c; half fills, %d still held" % (nd - nd // 2),
+                  sells[ns][0] == "bid" and sells[ns][2] == 28 and bot.st["call"]["n"] == nd - nd // 2
+                  and not bot.st["call"].get("settled"))
+            rd = mg.rows(os.path.join(d, LOG))[-1]
+            costd = cd["legs"][0]["cost"] + 0.0                      # what is left after the sale
+            wantd = round((nd // 2) * 0.72 - mg.kfee(nd // 2, 0.72) - costd * (nd // 2) / (nd - nd // 2), 2)
+            check("... the partial sale books only the half it sold: P&L $%+.2f" % wantd,
+                  abs(float(rd["pnl"]) - wantd) < 0.011 and int(rd["n"]) == nd // 2)
+            W["sell_fill"] = 10 ** 6
+            run_to(W["t"] + 3)
+            check("... next check sells the rest; CALL done", bot.st["call"]["n"] == 0
+                  and sells[-1][1] == nd - nd // 2)
+            run_to(cd["close"] + 30)
+            # CANCEL keeps what filled - its TP still works, and the riding row shrinks with each sale
+            W["yes_ask"], W["cside"], W["sell_fill"] = 0.48, "YES", None
+            desk("CALL UP 0.50 $10 TP0.75", "t5")
+            run_to(W["t"] + 2)
+            c5 = bot.st["call"]
+            run_to(c5["close"] - PERIOD + 10)
+            n5 = bot.st["call"]["n"]
+            desk("CALL CANCEL", "t6")
+            run_to(W["t"] + 2)
+            rows5 = lambda: [x for x in mg.rows(os.path.join(d, LOG)) if x["ticker"] == tk(c5["close"])
+                             and not (x.get("result") or "").strip()]
+            check("CANCEL with %d held: one riding row" % n5, [int(x["n"]) for x in rows5()] == [n5])
+            W["yes_ask"], W["sell_fill"] = 0.77, 4                   # bid 76c >= 75c, only 4 sell
+            run_to(W["t"] + 1.5)
+            check("... TP still sells after CANCEL (4); the riding row now holds %d" % (n5 - 4),
+                  bot.st["call"]["n"] == n5 - 4 and [int(x["n"]) for x in rows5()] == [n5 - 4])
+            W["sell_fill"] = 10 ** 6
+            run_to(W["t"] + 3)
+            check("... rest sold: no riding row left, CALL settled", bot.st["call"]["n"] == 0 and not rows5()
+                  and bot.st["call"].get("settled"))
+            run_to(c5["close"] + 30)
+            # the TP is hit but nothing sells: the order stops buying anyway
+            W["yes_ask"], W["cside"], W["sell_fill"] = 0.60, "YES", None
+            W["fills_by"] = {}
+            desk("CALL UP 0.45 $10 TP0.70 0.40 $5", "t7")
+            run_to(W["t"] + 2)
+            c7 = bot.st["call"]
+            run_to(c7["close"] - PERIOD + 10)
+            o71, o72 = bot.st["call"]["legs"][0]["oid"], bot.st["call"]["legs"][1]["oid"]
+            W["fills_by"][o71] = 6
+            run_to(W["t"] + 5)
+            k7 = len([o for o in W["orders"] if o[0] == "rest"])
+            W["yes_ask"], W["sell_fill"] = 0.72, 0                   # bid 71c >= 70c, the book takes nothing
+            run_to(W["t"] + 3)
+            W["yes_ask"] = 0.60                                      # back down: order 1 must NOT re-rest
+            run_to(W["t"] + 10)
+            L7 = bot.st["call"]["legs"]
+            check("TP hit with no sale: order 1 stops buying (pulled, not placed again), still holds 6",
+                  o71 in W["cancels"] and L7[0]["n"] == 6 and L7[0]["n_want"] == 6 and not L7[0]["oid"]
+                  and len([o for o in W["orders"] if o[0] == "rest"]) == k7)
+            W["yes_ask"], W["sell_fill"] = 0.72, 10 ** 6
+            run_to(W["t"] + 3)
+            check("... sells when the book takes it; order 2 (no TP) keeps resting", L7[0]["n"] == 0 or
+                  bot.st["call"]["legs"][0]["n"] == 0 and bot.st["call"]["legs"][1]["oid"] == o72)
+            npush = len(W["push"])
+            run_to(c7["close"] + 30)
+            check("... at the close: order 2 never filled, everything else sold -> no 'never filled', no extra row",
+                  not any("never filled" in p for p in W["push"][npush:]) and bot.st["call"].get("settled")
+                  and not [x for x in mg.rows(os.path.join(d, LOG)) if x["ticker"] == tk(c7["close"])
+                           and x.get("note") == "unfilled"])
+            # 12-02 14:01: CALL TP OFF removes the take profit from the current CALL
+            check("parse: CALL TP OFF pepper / CALL TPOFF", parse("CALL TP OFF pepper", "pepper") == ("tpoff",)
+                  and parse("CALL TPOFF pepper", "pepper") == ("tpoff",))
+            W["yes_ask"], W["cside"], W["sell_fill"] = 0.48, "YES", 10 ** 6
+            desk("CALL UP 0.50 $10 TP0.70", "to1")
+            run_to(W["t"] + 2)
+            cto = bot.st["call"]
+            run_to(cto["close"] - PERIOD + 10)
+            nto, ns = bot.st["call"]["n"], len(sells)
+            desk("CALL TP OFF", "to2")
+            run_to(W["t"] + 2)
+            check("desk CALL TP OFF: confirmed, the TP is gone", dstat().get("status") == "confirmed"
+                  and all(not l.get("tp") for l in bot.st["call"]["legs"]))
+            W["yes_ask"] = 0.80
+            run_to(W["t"] + 5)
+            check("... bid 79c (over the old 70c TP): nothing sold, all %d still held" % nto,
+                  len(sells) == ns and bot.st["call"]["n"] == nto)
+            desk("CALL TP OFF", "to3")
+            run_to(W["t"] + 2)
+            check("... TP OFF again: nothing to remove -> refused", dstat().get("status") == "refused")
+            desk("CALL CANCEL", "to4")
+            run_to(W["t"] + 2)
+            settle(cto["close"], "yes")
+            run_to(cto["close"] + 30)
+            # 12-02 14:06: UPDATE one order's TP - CALL TP <order> <price|OFF>
+            check("parse: CALL TP 2 0.65 / TP 1 65 / TP 3 OFF", parse("CALL TP 2 0.65 pepper", "pepper") == ("tpset", 2, 0.65)
+                  and parse("CALL TP 1 65 pepper", "pepper") == ("tpset", 1, 0.65)
+                  and parse("CALL TP 3 OFF pepper", "pepper") == ("tpset", 3, None))
+            check("parse: TP 4 / TP x / TP 1 150 -> refused", parse("CALL TP 4 0.6 pepper", "pepper")[0] == "bad"
+                  and parse("CALL TP x 0.6 pepper", "pepper")[0] == "bad" and parse("CALL TP 1 150 pepper", "pepper")[0] == "bad")
+            W["yes_ask"], W["cside"], W["sell_fill"] = 0.48, "YES", 10 ** 6
+            desk("CALL UP 0.50 $10 TP0.80 0.40 $5 TP0.70", "u1")
+            run_to(W["t"] + 2)
+            cu = bot.st["call"]
+            desk("CALL TP 2 0.75", "u0")                          # before its window opens: the waiting CALL
+            run_to(W["t"] + 2)
+            check("UPDATE before the window opens: order 2 now 75c (was 70c)", dstat().get("status") == "confirmed"
+                  and bot.st["call"]["legs"][1]["tp"] == 0.75 and "was 70c" in " ".join(dstat().get("msgs", [])))
+            run_to(cu["close"] - PERIOD + 10)
+            ns = len(sells)
+            desk("CALL TP 1 OFF", "u2")
+            run_to(W["t"] + 2)
+            check("UPDATE order 1 OFF: its TP removed, order 2 keeps 75c", bot.st["call"]["legs"][0]["tp"] is None
+                  and bot.st["call"]["legs"][1]["tp"] == 0.75 and dstat().get("status") == "confirmed")
+            W["yes_ask"] = 0.70                                        # bid 69c
+            run_to(W["t"] + 3)
+            check("bid 69c: nothing sold (order 1 has no TP, order 2 wants 75c)", len(sells) == ns)
+            desk("CALL TP 1 0.65", "u3")                               # LOWER it under the bid
+            run_to(W["t"] + 3)
+            check("UPDATE order 1 to 65c with the bid at 69c -> sells order 1 at once at 69c; order 2 still held",
+                  sells[ns:] and sells[ns][1] == bot.st["call"]["legs"][0].get("tp_sold") and sells[ns][2] == 69
+                  and bot.st["call"]["legs"][0]["n"] == 0 and bot.st["call"]["legs"][1]["tp"] == 0.75)
+            desk("CALL TP 1 0.60", "u4")
+            run_to(W["t"] + 2)
+            check("UPDATE an order that already sold -> refused", dstat().get("status") == "refused")
+            desk("CALL TP 2 0.40", "u5")
+            run_to(W["t"] + 2)
+            check("UPDATE to a TP at/under the order's price (40c) -> refused, TP unchanged",
+                  dstat().get("status") == "refused" and bot.st["call"]["legs"][1]["tp"] == 0.75)
+            desk("CALL TP 3 0.90", "u6")
+            run_to(W["t"] + 2)
+            check("UPDATE order 3 of a 2-order CALL -> refused, says it has 2 orders", dstat().get("status") == "refused"
+                  and "has 2 orders" in " ".join(dstat().get("msgs", [])))
+            nxt = dict(bot.st["call"], close=bot.st["call"]["close"] + PERIOD, legs=[dict(x) for x in bot.st["call"]["legs"]])
+            bot.st["riding"] = [bot.st["call"]]                    # this window's CALL rides ...
+            bot.st["call"] = nxt                                   # ... and the next window's is waiting
+            desk("CALL TP 2 0.85", "u6b")
+            run_to(W["t"] + 2)
+            check("UPDATE goes to the CALL in the OPEN window, not the one waiting for the next",
+                  bot.st["riding"][0]["legs"][1]["tp"] == 0.85 and nxt["legs"][1]["tp"] == 0.75)
+            bot.st["call"] = bot.st["riding"].pop()
+            desk("CALL CANCEL", "u7")
+            run_to(W["t"] + 2)
+            settle(cu["close"], "yes")
+            run_to(cu["close"] + 30)
+            desk("CALL TP 1 0.80", "u8")
+            run_to(W["t"] + 2)
+            check("UPDATE with no live CALL -> refused", dstat().get("status") == "refused")
+            # a CALL with no TP is never sold by this
+            W["yes_ask"], W["cside"], W["sell_fill"] = 0.48, "YES", 10 ** 6
+            desk("CALL UP 0.50 $10", "t3")
+            run_to(W["t"] + 2)
+            c3 = bot.st["call"]
+            run_to(c3["close"] - PERIOD + 10)
+            ns = len(sells)
+            W["yes_ask"] = 0.97
+            run_to(W["t"] + 5)
+            check("a CALL without TP: bid 96c sells nothing", len(sells) == ns and bot.st["call"]["n"] > 0)
+            desk("CALL CANCEL", "t4")
+            run_to(W["t"] + 2)
+        finally:
+            kt.taker = tk_was
+
+        # INSURANCE toggle (12-02 08:29)
+        check("parse: INSURANCE OFF pepper", parse("INSURANCE OFF pepper", "pepper") == ("insurance", False))
+        check("parse: INSURANCE without the secret -> refused", parse("INSURANCE OFF", "pepper")[0] == "bad")
+        check("parse: INSURANCE MAYBE pepper -> refused", parse("INSURANCE MAYBE pepper", "pepper")[0] == "bad")
+        body = '{\r\n  "CALL_ENABLED": true,\r\n  "CALL_MAX_DOLLARS": 25,\r\n  "TP_ENABLED": true,\r\n  "TP_PRICE": 0.92,\r\n  "TP_TRAIL": 0.07\r\n}'
+        with open(cfgp, "w", newline="") as f:
+            f.write(body)
+        desk("INSURANCE OFF", "i1")
+        run_to(W["t"] + 2)
+        with open(cfgp, newline="") as f:
+            after = f.read()
+        check("desk INSURANCE OFF: TP_ENABLED false, confirmed, nothing else in the file changed",
+              json.loads(after)["TP_ENABLED"] is False and dstat().get("status") == "confirmed"
+              and after == body.replace('"TP_ENABLED": true', '"TP_ENABLED": false')
+              and any("Insurance OFF" in m for m in dstat().get("msgs", [])))
+        desk("INSURANCE OFF", "i2")
+        run_to(W["t"] + 2)
+        check("... OFF again: says already OFF, file untouched", "already OFF" in " ".join(dstat().get("msgs", []))
+              and open(cfgp, newline="").read() == after)
+        desk("INSURANCE ON", "i3")
+        run_to(W["t"] + 2)
+        check("desk INSURANCE ON: back to true, reply names 92c / 7c", json.loads(open(cfgp).read())["TP_ENABLED"] is True
+              and any("92c" in m and "7c" in m for m in dstat().get("msgs", [])))
+        with open(cfgp, "w") as f:
+            json.dump({"CALL_ENABLED": True, "CALL_MAX_DOLLARS": 25}, f)
+        desk("INSURANCE OFF", "i4")
+        run_to(W["t"] + 2)
+        check("no TP_ENABLED line -> refused, config left alone", dstat().get("status") == "refused"
+              and "TP_ENABLED" not in open(cfgp).read())
+        with open(cfgp, "w") as f:
+            json.dump({"CALL_ENABLED": False, "TP_ENABLED": True}, f)
+        desk("INSURANCE OFF", "i5")
+        run_to(W["t"] + 2)
+        check("works even with CALL_ENABLED off (it is a safety switch)",
+              json.load(open(cfgp))["TP_ENABLED"] is False and dstat().get("status") == "confirmed")
+
+        # REVERSALS toggle (12-02 09:06)
+        check("parse: REVERSALS OFF pepper", parse("REVERSALS OFF pepper", "pepper") == ("reversals", False))
+        check("parse: REV ON without the secret -> refused", parse("REV ON", "pepper")[0] == "bad")
+        memp = os.path.join(os.path.dirname(os.path.abspath(cfgp)), REV_MEMORY)
+        if os.path.exists(memp):
+            os.remove(memp)
+        body = ('{\r\n  "CALL_ENABLED": true,\r\n  "DOWN_ENABLED": true,\r\n  "REVERSAL_ENABLED": false,\r\n'
+                '  "REVSW_ENABLED": true,\r\n  "REVSW_LIVE_BTC": false,\r\n  "REVSW_LIVE_ETH": false,\r\n'
+                '  "REVSW_LIVE_XRP": true,\r\n  "TP_ENABLED": true\r\n}')
+        with open(cfgp, "w", newline="") as f:
+            f.write(body)
+        desk("REVERSALS OFF", "r1")
+        run_to(W["t"] + 2)
+        c1 = json.load(open(cfgp))
+        check("desk REVERSALS OFF: Down + XRP off, everything else as it was, confirmed",
+              c1["DOWN_ENABLED"] is False and c1["REVSW_LIVE_XRP"] is False and c1["REVSW_ENABLED"] is True
+              and c1["TP_ENABLED"] is True and c1["REVERSAL_ENABLED"] is False
+              and dstat().get("status") == "confirmed"
+              and open(cfgp, newline="").read() == body.replace('"DOWN_ENABLED": true', '"DOWN_ENABLED": false')
+              .replace('"REVSW_LIVE_XRP": true', '"REVSW_LIVE_XRP": false'))
+        check("... remembers exactly Down + XRP", sorted(json.load(open(memp))["on"]) == ["DOWN_ENABLED", "REVSW_LIVE_XRP"])
+        desk("REVERSALS OFF", "r2")
+        run_to(W["t"] + 2)
+        check("... OFF again: already OFF, memory kept", "already OFF" in " ".join(dstat().get("msgs", []))
+              and sorted(json.load(open(memp))["on"]) == ["DOWN_ENABLED", "REVSW_LIVE_XRP"])
+        desk("REVERSALS ON", "r3")
+        run_to(W["t"] + 2)
+        c2 = json.load(open(cfgp))
+        check("desk REVERSALS ON: exactly Down + XRP back on (6 PM Up stays off)",
+              c2["DOWN_ENABLED"] is True and c2["REVSW_LIVE_XRP"] is True and c2["REVERSAL_ENABLED"] is False
+              and c2["REVSW_LIVE_BTC"] is False and open(cfgp, newline="").read() == body
+              and any("XRP 8 PM" in m for m in dstat().get("msgs", [])))
+        desk("REVERSALS ON", "r4")
+        run_to(W["t"] + 2)
+        check("... ON again: already ON", "already ON" in " ".join(dstat().get("msgs", [])))
+        os.remove(memp)
+        with open(cfgp, "w") as f:
+            json.dump({"CALL_ENABLED": True, "DOWN_ENABLED": False, "REVERSAL_ENABLED": False, "REVSW_LIVE_BTC": False,
+                       "REVSW_LIVE_ETH": False, "REVSW_LIVE_XRP": False}, f)
+        desk("REVERSALS ON", "r5")
+        run_to(W["t"] + 2)
+        c3 = json.load(open(cfgp))
+        check("nothing remembered -> ON = 6 PM Up + Down + XRP 8 PM, BTC/ETH stay paper",
+              c3["REVERSAL_ENABLED"] and c3["DOWN_ENABLED"] and c3["REVSW_LIVE_XRP"]
+              and not c3["REVSW_LIVE_BTC"] and not c3["REVSW_LIVE_ETH"])
+        with open(cfgp, "w") as f:
+            json.dump({"CALL_ENABLED": True, "REVERSAL_ENABLED": False}, f)
+        os.remove(memp) if os.path.exists(memp) else None
+        desk("REVERSALS ON", "r6")
+        run_to(W["t"] + 2)
+        check("a switch missing from config -> refused, config untouched",
+              dstat().get("status") == "refused" and json.load(open(cfgp)) == {"CALL_ENABLED": True, "REVERSAL_ENABLED": False})
+
+        # REAL P&L from Kalshi's fills (12-02 12:01)
+        global PNL_SINCE
+        since_was, call_was = PNL_SINCE, kt.call
+        FILLS = {}
+        def fake_call(pk, method, route, body=None, query=""):
+            assert method == "GET", "the P&L pass must only read"
+            if route == "/portfolio/fills":
+                tk_ = query.split("ticker=")[1].split("&")[0]
+                return {"fills": FILLS.get(tk_, []), "cursor": ""}
+            return {}
+        def fill(tk_, side, n, px, fee):
+            FILLS.setdefault(tk_, []).append({"ticker": tk_, "side": side, "count_fp": "%.2f" % n,
+                                             "yes_price_dollars": "%.4f" % (px if side == "yes" else 1 - px),
+                                             "no_price_dollars": "%.4f" % (px if side == "no" else 1 - px),
+                                             "fee_cost": "%.4f" % fee})
+        try:
+            kt.call = fake_call
+            pnlp = os.path.join(d, PNL)
+            if os.path.exists(pnlp):
+                os.remove(pnlp)
+            base = (int(W["t"]) // PERIOD + 10) * PERIOD
+            PNL_SINCE = base - PERIOD                        # only the windows made below
+            ta, tb, tc, td = tk(base), tk(base + PERIOD), tk(base + 2 * PERIOD), tk(base + 3 * PERIOD)
+            rs = mg.rows(os.path.join(d, LOG))
+            for t_, cl, n_, res_ in [(ta, base, 19, "sold"), (tb, base + PERIOD, 30, ""),
+                                     (tc, base + 2 * PERIOD, 0, "none"), (td, base + 3 * PERIOD, 10, "")]:
+                rs.append({"ticker": t_, "close": cl, "side": "YES", "price": "0.50", "dollars": "10", "n_want": 19,
+                           "n": n_, "cost": "9.50", "how": "rest", "result": res_, "pnl": "", "note": "", "at": "",
+                           "msg_time": ""})
+            mg.rewrite(os.path.join(d, LOG), COLS, rs)
+            # A: UP 19 at 50c, cashed out 19 at 64c (a buy of 19 NO at 36c) -> settles NO
+            fill(ta, "yes", 19, 0.50, 0.17); fill(ta, "no", 19, 0.36, 0.16)
+            # B: the log says 30 UP filled, but Kalshi has only 9 at 50c; settles NO -> lost $4.50 + fee
+            fill(tb, "yes", 9, 0.50, 0.16)
+            # D: UP 10 at 50c, settles YES but not until later
+            fill(td, "yes", 10, 0.50, 0.18)
+            fill(tc, "yes", 5, 0.40, 0.10)                   # C never filled for the CALL: must not be read
+            W["res"][ta], W["res"][tb], W["res"][tc] = "no", "no", "no"
+            W["t"] = base + 4 * PERIOD + PNL_AFTER + 5
+            bot.last_pnl = 0
+            bot.sync_pnl(W["t"])
+            bk = json.load(open(pnlp))
+            wa, wb = bk["windows"].get(ta, {}), bk["windows"].get(tb, {})
+            check("P&L A: cash-out = a NO buy -> pairs pay $19: 19 - 9.50 - 6.84 - 0.33 fees = $+2.33",
+                  wa.get("pnl") == round(19 - 9.50 - 6.84 - 0.33, 2) and wa.get("result") == "no")
+            check("P&L B: from Kalshi's 9 real fills, not the log's 30: $-4.66", wb.get("pnl") == round(-4.50 - 0.16, 2))
+            check("P&L C: a window the CALL never bought in is not booked", tc not in bk["windows"])
+            check("P&L D: not settled yet -> not booked yet", td not in bk["windows"])
+            check("... totals: $-2.33, 1 won of 2", bk.get("total") == round(2.33 - 4.66, 2) and bk.get("won") == 1
+                  and bk.get("windows_traded") == 2)
+            W["res"][td] = "yes"
+            W["t"] += PNL_POLL + 1
+            bot.sync_pnl(W["t"])
+            bk = json.load(open(pnlp))
+            check("P&L D after it settles YES: 10 - 5.00 - 0.18 = $+4.82; A and B not read again",
+                  bk["windows"][td]["pnl"] == 4.82 and bk["windows"][ta]["pnl"] == wa["pnl"]
+                  and bk.get("windows_traded") == 3 and bk.get("won") == 2)
+            n_reads = [0]
+            def counting(pk, method, route, body=None, query=""):
+                n_reads[0] += 1
+                return fake_call(pk, method, route, body, query)
+            kt.call = counting
+            W["t"] += PNL_POLL + 1
+            bot.sync_pnl(W["t"])
+            check("... a booked window is never read again", n_reads[0] == 0)
+            for i in range(5):
+                t_ = tk(base + (5 + i) * PERIOD)
+                rs = mg.rows(os.path.join(d, LOG))
+                rs.append({"ticker": t_, "close": base + (5 + i) * PERIOD, "side": "NO", "price": "0.5", "dollars": "5",
+                           "n_want": 9, "n": 9, "cost": "4.5", "how": "rest", "result": "", "pnl": "", "note": "",
+                           "at": "", "msg_time": ""})
+                mg.rewrite(os.path.join(d, LOG), COLS, rs)
+                W["res"][t_] = "no"
+                fill(t_, "no", 9, 0.5, 0.16)
+            W["t"] = base + 10 * PERIOD + PNL_AFTER + 5
+            bot.sync_pnl(W["t"])
+            check("at most %d markets read per pass (rate limit)" % PNL_PER_PASS,
+                  len(json.load(open(pnlp))["windows"]) == 3 + PNL_PER_PASS)
+            PNL_SINCE = base + 2 * PERIOD
+            check("windows before PNL_SINCE are never picked up", ta not in bot.pnl_tickers() and td in bot.pnl_tickers())
+            # 12-02 13:39: a window that SOLD OUT is booked at once, before its close
+            kt.call = fake_call
+            bo = (int(W["t"]) // PERIOD + 30) * PERIOD
+            PNL_SINCE = bo - PERIOD
+            te, tf = tk(bo), tk(bo + PERIOD)
+            rs = mg.rows(os.path.join(d, LOG))
+            rs.append({"ticker": te, "close": bo, "side": "YES", "price": "0.50", "dollars": "10", "n_want": 19,
+                       "n": 19, "cost": "9.50", "how": "rest+cashout", "result": "sold", "pnl": "2.00", "note": "",
+                       "at": "", "msg_time": ""})
+            rs.append({"ticker": tf, "close": bo + PERIOD, "side": "YES", "price": "0.50", "dollars": "10",
+                       "n_want": 19, "n": 10, "cost": "5.00", "how": "rest+tp", "result": "sold", "pnl": "1.00",
+                       "note": "", "at": "", "msg_time": ""})
+            mg.rewrite(os.path.join(d, LOG), COLS, rs)
+            fill(te, "yes", 19, 0.50, 0.17)                        # bought; the sale is not listed yet
+            bot.st["call"] = {"close": bo + PERIOD, "side": "YES", "price": 0.5, "dollars": 10, "n_want": 19,
+                              "n": 9, "cost": 4.5, "done": False, "legs": [{"price": 0.5, "tp": 0.6, "n": 9, "n_want": 9,
+                              "cost": 4.5, "oid": "", "tp_sold": 10}]}
+            W["t"] = bo - 300                                      # E's window is open, 5 min left
+            bot.last_pnl = 0
+            bot.sync_pnl(W["t"])
+            bk = json.load(open(pnlp))
+            check("sold out, but Kalshi does not list the sale yet -> not booked, tried again next pass",
+                  te not in bk["windows"])
+            fill(te, "no", 19, 0.36, 0.16)                        # the CASH OUT fill shows up
+            W["t"] += PNL_POLL + 1
+            bot.sync_pnl(W["t"])
+            bk = json.load(open(pnlp))
+            check("... then booked AT ONCE, before the close: 19 - 9.50 - 6.84 - 0.33 = $+2.33, 'sold'",
+                  bk["windows"].get(te, {}).get("pnl") == 2.33 and bk["windows"][te]["result"] == "sold"
+                  and W["t"] < bo)
+            fill(tf, "yes", 10, 0.50, 0.17); fill(tf, "no", 10, 0.40, 0.10)   # flat so far ...
+            bot.st["call"]["n"], bot.st["call"]["legs"][0]["oid"] = 0, "o-rest"  # ... but still buying
+            W["t"] += PNL_POLL + 1
+            bot.sync_pnl(W["t"])
+            check("a window whose CALL is still buying is NOT booked early (even when flat for now)", tf not in json.load(open(pnlp))["windows"])
+            bot.st["call"] = None
+            # 12-02 19:19: phone-app SCALPS are booked from their fills; scalped again -> booked again
+            import csv as _csv
+            bs = (int(W["t"]) // PERIOD + 40) * PERIOD
+            PNL_SINCE = bs - PERIOD
+            ts_ = tk(bs)
+            slog = os.path.join(d, SCALP_LOG)
+            def scalp_row(at, n, sold):
+                new = not os.path.exists(slog)
+                with open(slog, "a", newline="") as f:
+                    w = _csv.DictWriter(f, fieldnames=["at", "ticker", "close", "n", "sold"])
+                    if new:
+                        w.writeheader()
+                    w.writerow({"at": datetime.fromtimestamp(at, timezone.utc).isoformat(), "ticker": ts_,
+                                "close": bs, "n": n, "sold": sold})
+            fill(ts_, "yes", 9, 0.50, 0.17); fill(ts_, "no", 9, 0.45, 0.17)   # bought 50c, sold 55c
+            scalp_row(bs - 500, 9, 9)
+            with open(os.path.join(d, SCALP_STATE), "w") as f:
+                json.dump({"pos": None}, f)
+            W["t"] = bs - 400
+            bot.last_pnl = 0
+            bot.sync_pnl(W["t"])
+            w1 = json.load(open(pnlp))["windows"].get(ts_, {})
+            check("a sold-out SCALP window is booked at once: 9 - 4.50 - 4.05 - 0.34 = $+0.11",
+                  w1.get("pnl") == round(9 - 4.50 - 4.05 - 0.34, 2) and w1.get("result") == "sold")
+            with open(os.path.join(d, SCALP_STATE), "w") as f:
+                json.dump({"pos": {"close": bs, "n": 5}}, f)
+            fill(ts_, "yes", 5, 0.40, 0.12)                                  # a 2nd scalp, still open
+            scalp_row(W["t"] + 10, 5, 0)
+            W["t"] += PNL_POLL + 20
+            bot.sync_pnl(W["t"])
+            check("scalped again while the 2nd is open -> the booking is withdrawn, not re-booked yet",
+                  ts_ not in json.load(open(pnlp))["windows"])
+            with open(os.path.join(d, SCALP_STATE), "w") as f:
+                json.dump({"pos": None}, f)
+            fill(ts_, "no", 5, 0.55, 0.12)                                   # 2nd sold at 45c
+            scalp_row(W["t"] + 5, 5, 5)
+            W["t"] += PNL_POLL + 10
+            bot.sync_pnl(W["t"])
+            w2 = json.load(open(pnlp))["windows"].get(ts_, {})
+            check("... once it is sold: booked again with BOTH scalps' fills",
+                  w2.get("pnl") == round(14 - 4.50 - 4.05 - 2.00 - 2.75 - 0.34 - 0.24, 2))
+            def failing(pk, method, route, body=None, query=""):
+                raise RuntimeError("HTTP 500")
+            kt.call = failing
+            bot.last_pnl = 0
+            os.remove(pnlp)
+            PNL_SINCE = base - PERIOD
+            bot.sync_pnl(W["t"] + 1000)
+            check("fills read fails -> nothing booked, no crash", not os.path.exists(pnlp)
+                  or not json.load(open(pnlp)).get("windows"))
+        finally:
+            PNL_SINCE, kt.call = since_was, call_was
+
+        # 12-03 16:20 a refused swap (another program reading the state) is tried again
+        rep_was = os.replace
+        tries = []
+
+        def flaky(a, b):
+            tries.append(1)
+            if len(tries) <= 2:
+                raise PermissionError(5, "Access is denied")
+            return rep_was(a, b)
+        os.replace = flaky
+        try:
+            bot.st["probe"] = 7
+            bot.save()
+        finally:
+            os.replace = rep_was
+        check("state save: 'Access is denied' twice, then written (3 tries)",
+              len(tries) == 3 and json.load(open(bot.statep)).get("probe") == 7)
+        bot.st.pop("probe", None)
+        bot.save()
+
+        # 12-03 16:17 CALL SET: change a working order's price / $ (the row's Upd button)
+        check("parse: CALL SET 1 .60 $5 / with TP 70 / TP OFF / bad ones",
+              parse("CALL SET 1 .60 $5 pepper", "pepper") == ("set", 1, 0.6, 5.0, "keep")
+              and parse("CALL SET 2 55 $4 TP70 pepper", "pepper") == ("set", 2, 0.55, 4.0, 0.7)
+              and parse("CALL SET 1 .60 $5 TP OFF pepper", "pepper") == ("set", 1, 0.6, 5.0, None)
+              and parse("CALL SET 1 .60 pepper", "pepper")[0] == "bad"
+              and parse("CALL SET 4 .60 $5 pepper", "pepper")[0] == "bad"
+              and parse("CALL SET 1 .60 $5 TP50 pepper", "pepper")[0] == "bad")
+        st3 = os.path.join(d, "call_state_set.json")
+        bot3 = Caller(None, log=os.path.join(d, "call_log_set.csv"), state=st3, brti=brti, config=cfgp,
+                      call_config=ccfgp, clock=lambda: W["t"], say=out.append, poll=poll)
+        bot3.st["since"] = int(W["t"])
+        W["t"] = (int(W["t"]) // PERIOD + 1) * PERIOD + 30
+        W["yes_ask"], W["rest_fill"] = 0.63, 0
+        send("CALL UP .50 $5 pepper")
+        for _ in range(8):
+            bot3.step(); W["t"] += 0.5
+        cs_ = bot3.st["call"]["close"]
+        while W["t"] < cs_ - PERIOD + 8:
+            bot3.step(); W["t"] += 0.5
+        o_old = bot3.st["call"]["legs"][0]["oid"]
+        check("set-up: UP 50c $5 resting (ask 63c), nothing filled", o_old and bot3.st["call"]["n"] == 0)
+        W.setdefault("fills_by", {})[o_old] = 3               # 3 filled at 50c before the change
+        npush = len(W["push"])
+        nrest = len(W["rests"])
+        send("CALL SET 1 .60 $5 pepper")
+        for _ in range(12):
+            bot3.step(); W["t"] += 0.5
+        l_ = bot3.st["call"]["legs"][0]
+        new_rests = [v for kk, v in list(W["rests"].items())[nrest:]]
+        check("CALL SET 1 .60 $5 -> the 50c bid is cancelled, the 3 filled kept, a new bid rests at 60c "
+              "for what the $5 still buys (%s)" % new_rests,
+              o_old in W["cancels"] and l_["n"] == 3 and l_["price"] == 0.6
+              and l_["n_want"] == 3 + size(0.60, 5 - 1.5) and new_rests == [(tk(cs_), "bid", 0.6, size(0.60, 5 - 1.5))]
+              and any("CALL SET: order 1 now UP 60c $5" in p for p in W["push"][npush:]))
+        send("CALL SET 2 .55 $4 TP70 pepper")
+        for _ in range(12):
+            bot3.step(); W["t"] += 0.5
+        L3 = bot3.st["call"]["legs"]
+        check("CALL SET 2 adds a 2nd order (55c $4, TP 70c) and rests it",
+              len(L3) == 2 and L3[1]["price"] == 0.55 and L3[1]["tp"] == 0.7 and L3[1]["oid"]
+              and bot3.st["call"]["dollars"] == 9)
+        npush = len(W["push"])
+        send("CALL SET 1 .60 $30 pepper")
+        for _ in range(6):
+            bot3.step(); W["t"] += 0.5
+        check("over the window limit -> refused, order unchanged",
+              any("CALL SET refused" in p and "limit" in p for p in W["push"][npush:])
+              and bot3.st["call"]["legs"][0]["dollars"] == 5)
+        npush = len(W["push"])
+        send("CALL SET 4 .60 $5 pepper")
+        send("CALL SET 3 .60 $5 TP50 pepper")
+        for _ in range(6):
+            bot3.step(); W["t"] += 0.5
+        check("order 4 / a TP under the price -> refused", sum("refused" in p for p in W["push"][npush:]) >= 2)
+        bot3.pull(bot3.st["call"]); bot3.st["call"]["cancelled"] = True; bot3.save()
+        npush = len(W["push"])
+        send("CALL SET 1 .65 $5 pepper")
+        for _ in range(6):
+            bot3.step(); W["t"] += 0.5
+        check("a cancelled CALL can't be changed", any("CALL SET refused" in p for p in W["push"][npush:]))
+
+        # 12-03 13:20 CALLs on every coin: DOGE, ETH, SOL, XRP (BTC as before)
+        check("parse: CALL DOGE UP .45 $10 -> an UP CALL; coin_in reads DOGE (none = BTC)",
+              parse("CALL DOGE UP .45 $10 pepper", "pepper") == ("call", "YES", 0.45, 10.0)
+              and coin_in("CALL DOGE UP .45 $10") == "DOGE" and coin_in("CALL UP .45 $10") == "BTC"
+              and coin_in("call xrp down .3 $5") == "XRP")
+        cz = (int(W["t"]) // PERIOD + 3) * PERIOD
+        check("tickers: KXDOGE15M / KXETH15M / KXSOL15M / KXXRP15M with BTC's own date code; BTC unchanged",
+              all(ticker_of(cz, k) == tk(cz).replace("KXBTC15M", "KX%s15M" % k) for k in ("DOGE", "ETH", "SOL", "XRP"))
+              and ticker_of(cz, "BTC") == tk(cz) and ticker_of(cz) == tk(cz))
+        pub_was, taker_was, rest_was, bc_was = kt.public, kt.taker, kt.rest_one, kt.batch_cancel
+        XI = []
+        kt.public = lambda route: {"market": {"floor_strike": 0.0912, "exchange_index": 1 if "DOGE" in route else 2}}
+
+        def taker_x(pk, t, side, n, xi, ref, cross):
+            XI.append(("taker", t, xi))
+            return taker(pk, t, side, n, xi, ref, cross)
+
+        def rest_x(pk, t, side, price, n, xi, what=""):
+            XI.append(("rest", t, xi))
+            return rest_one(pk, t, side, price, n, xi, what)
+        kt.taker, kt.rest_one = taker_x, rest_x
+        kt.batch_cancel = lambda pk, ids, xi: (XI.append(("cancel", ids, xi)), W["cancels"].extend(ids))
+        try:
+            st2 = os.path.join(d, "call_state_coin.json")
+            log2 = os.path.join(d, "call_log_coin.csv")
+            bot2 = Caller(None, log=log2, state=st2, brti=brti, config=cfgp, call_config=ccfgp,
+                          clock=lambda: W["t"], say=out.append, poll=poll)
+            bot2.st["since"] = int(W["t"])
+            W["t"] = (int(W["t"]) // PERIOD + 1) * PERIOD + 30
+            W["yes_ask"], W["rest_fill"] = 0.60, 0
+            npush = len(W["push"])
+            send("CALL DOGE UP .40 $10 TP.70 pepper")
+            for _ in range(8):
+                bot2.step(); W["t"] += 0.5
+            cd_ = (int(W["t"] - 4) // PERIOD + 2) * PERIOD
+            c_ = bot2.slot("DOGE") or {}
+            dt = ticker_of(cd_, "DOGE")
+            check("DOGE CALL taken for the next window, marked DOGE, told it's only your order",
+                  c_.get("coin") == "DOGE" and c_.get("close") == cd_
+                  and any("DOGE" in p and "don't follow" in p for p in W["push"][npush:]))
+            check("... the BTC bots do NOT follow a DOGE CALL (side_for None)", side_for(cd_, st2) is None)
+            while W["t"] < cd_ - PERIOD + 6:
+                bot2.step(); W["t"] += 0.5
+            check("window opens: the resting bid goes on KXDOGE15M, on DOGE's own shard (1)",
+                  ("rest", dt, 1) in XI and not any(x[1] == tk(cd_) for x in XI if x[0] == "rest"))
+            W["rest_fill"] = 10
+            while W["t"] < cd_ - PERIOD + 20:
+                bot2.step(); W["t"] += 0.5
+            W["yes_ask"] = 0.72                     # bid 71c >= TP 70c
+            while W["t"] < cd_ - PERIOD + 26:
+                bot2.step(); W["t"] += 0.5
+            sold = [x for x in XI if x[0] == "taker" and x[1] == dt]
+            check("its take profit sells on KXDOGE15M, shard 1 (and the rest is cancelled there)",
+                  sold and sold[-1][2] == 1 and any(x[0] == "cancel" and x[2] == 1 for x in XI))
+            # a second DOGE CALL that holds to settlement: the result comes from Kalshi's DOGE market
+            W["t"] = cd_ + 60
+            W["yes_ask"], W["rest_fill"] = 0.40, 0
+            send("CALL DOGE DOWN .62 $6 pepper")
+            for _ in range(8):
+                bot2.step(); W["t"] += 0.5
+            ce_ = (int(W["t"] - 4) // PERIOD + 2) * PERIOD
+            while W["t"] < ce_ - 2:
+                bot2.step(); W["t"] += 0.5
+            et_ = ticker_of(ce_, "DOGE")
+            n_e = int((bot2.slot("DOGE") or {}).get("n", 0))
+            W["res"][et_] = "no"                    # DOGE settled DOWN; brti (BTC) knows nothing of it
+            while W["t"] < ce_ + 30:
+                bot2.step(); W["t"] += 0.5
+            r = [x for x in mg.rows(log2) if x.get("ticker") == et_ and x.get("result")]
+            check("DOGE settles from Kalshi's DOGE market (not BTC's): WON, logged on KXDOGE15M",
+                  n_e > 0 and r and r[-1]["result"] == "no" and float(r[-1]["pnl"]) > 0
+                  and any("CALL DOGE DOWN WON" in p for p in W["push"]))
+            ps_was = globals()["PNL_SINCE"]
+            globals()["PNL_SINCE"] = 0
+            try:
+                check("... and it's booked for the real P&L under its own market", et_ in bot2.pnl_tickers())
+            finally:
+                globals()["PNL_SINCE"] = ps_was
+            npush = len(W["push"])
+            send("FLIP $5 DOGE pepper")
+            for _ in range(6):
+                bot2.step(); W["t"] += 0.5
+            check("FLIP on another coin -> refused (BTC only)", any("BTC only" in p for p in W["push"][npush:]))
+            # 12-05 14:38 the owner: a BTC CALL and an ETH CALL for the same window - both work
+            st3 = os.path.join(d, "call_state_two.json")
+            bot3 = Caller(None, log=os.path.join(d, "call_log_two.csv"), state=st3, brti=brti, config=cfgp,
+                          call_config=ccfgp, clock=lambda: W["t"], say=out.append, poll=poll)
+            bot3.st["since"] = int(W["t"])
+            W["t"] = (int(W["t"]) // PERIOD + 1) * PERIOD + 30
+            W["yes_ask"], W["rest_fill"] = 0.60, 0
+            npush = len(W["push"])
+            send("CALL DOWN .48 $10 pepper")
+            for _ in range(4):
+                bot3.step(); W["t"] += 0.5
+            send("CALL ETH DOWN .48 $10 TP.55 pepper")
+            for _ in range(4):
+                bot3.step(); W["t"] += 0.5
+            c2 = (int(W["t"] - 4) // PERIOD + 2) * PERIOD
+            b3, e3 = bot3.slot("BTC") or {}, bot3.slot("ETH") or {}
+            check("BTC CALL then ETH CALL, same window: both kept (BTC DOWN, ETH DOWN TP 55c), neither replaced",
+                  b3.get("close") == c2 and b3.get("side") == "NO" and (b3.get("coin") or "BTC") == "BTC"
+                  and e3.get("close") == c2 and e3.get("coin") == "ETH" and e3["legs"][0]["tp"] == 0.55
+                  and not any("replaced" in p for p in W["push"][npush:]))
+            check("... the BTC bots still follow the BTC CALL (side_for DOWN)", side_for(c2, st3) == "NO")
+            send("CALL ETH UP .30 $5 pepper")
+            for _ in range(4):
+                bot3.step(); W["t"] += 0.5
+            e3 = bot3.slot("ETH") or {}
+            check("a second ETH CALL replaces only the ETH one - and the reply says so",
+                  e3.get("side") == "YES" and e3.get("dollars") == 5 and (bot3.slot("BTC") or {}).get("side") == "NO"
+                  and any("ETH CALL replaced" in p and "DOWN" in p for p in W["push"][npush:]))
+            nxi = len(XI)
+            while W["t"] < c2 - PERIOD + 6:
+                bot3.step(); W["t"] += 0.5
+            rested = [x[1] for x in XI[nxi:] if x[0] in ("rest", "taker")]
+            check("window opens: both CALLs buy - on KXBTC15M and on KXETH15M %s" % rested,
+                  tk(c2) in rested and ticker_of(c2, "ETH") in rested)
+            npush = len(W["push"])
+            send("CALL ETH CANCEL pepper")
+            for _ in range(4):
+                bot3.step(); W["t"] += 0.5
+            check("CALL ETH CANCEL cancels only the ETH CALL; BTC keeps working",
+                  (bot3.slot("ETH") or {}).get("cancelled") and not (bot3.slot("BTC") or {}).get("cancelled")
+                  and any("CALL ETH cancelled" in p for p in W["push"][npush:]) and side_for(c2, st3) == "NO")
+            check("parse: the coin word anywhere is not a command (CALL ETH CASHOUT / SET / TP)",
+                  parse("CALL ETH CASHOUT pepper", "pepper") == ("cashout",)
+                  and parse("CALL ETH SET 1 .40 $5 pepper", "pepper")[:2] == ("set", 1)
+                  and parse("CALL ETH TP 1 OFF pepper", "pepper") == ("tpset", 1, None))
+            npush = len(W["push"])
+            send("CALL ETH CASHOUT pepper")
+            for _ in range(4):
+                bot3.step(); W["t"] += 0.5
+            check("CALL ETH CASHOUT with nothing held: says so for ETH; BTC untouched",
+                  any("ETH cash out: nothing" in p for p in W["push"][npush:]) and not (bot3.slot("BTC") or {}).get("cancelled"))
+            # 12-05 19:37 the owner sold a CALL's contracts by hand on Kalshi - the CALL must stop counting them,
+            # and must never "sell" them again (that would buy the other side)
+            st4 = os.path.join(d, "call_state_held.json")
+            bot4 = Caller(None, log=os.path.join(d, "call_log_held.csv"), state=st4, brti=brti, config=cfgp,
+                          call_config=ccfgp, clock=lambda: W["t"], say=out.append, poll=poll)
+            bot4.st["since"] = int(W["t"])
+            W["pos"] = None
+            W["t"] = (int(W["t"]) // PERIOD + 1) * PERIOD + 30
+            W["yes_ask"], W["rest_fill"] = 0.52, 0
+            send("CALL DOWN .49 $5 TP.55 .47 $5 TP.57 pepper")
+            for _ in range(4):
+                bot4.step(); W["t"] += 0.5
+            c4 = bot4.slot("BTC")
+            W["t"] = c4["close"] - PERIOD + 5
+            for _ in range(6):
+                bot4.step(); W["t"] += 0.5
+            for l in c4["legs"]:                  # both orders filled (the fake fills at the ask / the rest)
+                l["n"], l["n_want"], l["cost"], l["oid"] = 50, 50, 24.5, ""
+            bot4.sync(c4); c4["done"] = True; bot4.save()
+            tk4 = tk(c4["close"])
+            check("set-up: the CALL holds 100 DOWN with take profits 55c / 57c", c4["n"] == 100)
+            W["pos"] = {tk4: -100.0}
+            npush, nord = len(W["push"]), len(W["orders"])
+            for _ in range(30):
+                bot4.step(); W["t"] += 0.5
+            check("all 100 still in the account: nothing changes", bot4.slot("BTC")["n"] == 100 and W.get("held_reads", 0) >= 1
+                  and not any("outside this bot" in p for p in W["push"][npush:]))
+            W["pos"] = {}                          # sold by hand on Kalshi
+            for _ in range(24):
+                bot4.step(); W["t"] += 0.5
+            c4 = bot4.slot("BTC")
+            check("sold by hand: within 10 s the CALL holds 0, says so, and is finished (no pill, no take profit)",
+                  c4["n"] == 0 and c4.get("cashed") and c4.get("gone") == 100
+                  and any("100 already sold outside this bot" in p for p in W["push"][npush:]))
+            W["yes_ask"] = 0.40                      # DOWN bid 59c: over both take profits
+            nord = len(W["orders"])
+            for _ in range(10):
+                bot4.step(); W["t"] += 0.5
+            check("DOWN bid over the take profits: NO order at all (it would have bought 100 UP)",
+                  len(W["orders"]) == nord)
+            # part sold by hand, and the take-profit only sells what is left
+            c4.update(cashed=False, done=True, gone=0)
+            for l in c4["legs"]:
+                l["n"], l["n_want"], l["cost"] = 50, 50, 24.5
+            bot4.sync(c4); bot4.save()
+            W["yes_ask"], W["pos"] = 0.52, {tk4: -70.0}
+            for _ in range(24):
+                bot4.step(); W["t"] += 0.5
+            check("30 of 100 sold by hand: the CALL holds 70 (%d)" % bot4.slot("BTC")["n"], bot4.slot("BTC")["n"] == 70)
+            W["yes_ask"] = 0.40
+            nord = len(W["orders"])
+            for _ in range(6):
+                bot4.step(); W["t"] += 0.5
+            sold = sum(o[3] for o in W["orders"][nord:] if o[0] == "taker")
+            check("... the take profits sell 70, never 100 (%d)" % sold, sold == 70)
+            # CASH OUT with everything gone: no order
+            c4.update(cashed=False, done=True, settled=False, cancelled=False)
+            for l in c4["legs"]:
+                l["n"], l["n_want"], l["cost"], l["tp"] = 10, 10, 4.9, None
+            bot4.sync(c4); bot4.save()
+            W["pos"] = {}
+            nord, npush = len(W["orders"]), len(W["push"])
+            bot4.cashout(W["t"], "BTC")
+            check("CASH OUT on contracts sold by hand: no order, says why", len(W["orders"]) == nord
+                  and any("sold outside this bot" in p for p in W["push"][npush:]))
+            W["pos"] = None
+        finally:
+            kt.public, kt.taker, kt.rest_one, kt.batch_cancel = pub_was, taker_was, rest_was, bc_was
+
+        with open(cfgp, "w") as f:
+            json.dump({"CALL_ENABLED": False}, f)
+        send("CALL UP .40 $10 pepper")
+        run_to(W["t"] + 4)
+        check("CALL_ENABLED false -> refused", any("CALL_ENABLED is off" in p for p in W["push"]))
+    finally:
+        for n, f in saved.items():
+            setattr(kt, n, f)
+    print("  call self-test: %s" % ("ALL PASSED" if ok[0] else "FAILED"))
+    return ok[0]
+
+
+if __name__ == "__main__":
+    if "--test" in sys.argv:
+        sys.exit(0 if selftest() else 1)
+    run()
