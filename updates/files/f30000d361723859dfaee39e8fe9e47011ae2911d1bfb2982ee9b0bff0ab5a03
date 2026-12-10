@@ -1,0 +1,159 @@
+"""Daily profit goal shared by every live bot (Ryan 2026-11-18 15:18: "once we
+make over a certain amount above a baseline we stop trading until the next
+day" - 7% of the 6 AM CT balance, all live bots; since 11-26 the day runs from midnight CT).
+
+kalshi_trade.py is the only writer: it knows the real balance and spots
+deposits and withdrawals. Once per window it calls update(); the day's gain is
+
+    balance now - balance at the day's start - deposits since (net)
+
+and when that reaches DAY_GOAL_PCT of the day's start balance the file says
+hit. rev_switch.py, laggard.py and the bot's own Up Reversal read hit_today()
+before any new buy. Open positions are left alone and settle normally.
+
+A missing or unreadable file means "not hit": this is a profit cap, not a
+safety stop, so a broken file must never stop the 40% loss stop from being
+the thing that protects the account.
+"""
+import json
+import os
+import time
+from datetime import datetime, timedelta, timezone
+
+PATH = "goal.json"
+RESET_CT_HOUR = 0        # 11-26 12:47 the owner: the goal day runs midnight to midnight CT (was 6 AM)
+
+
+def _ct(ts):
+    # Central time without tz data: CST is UTC-6, CDT UTC-5 (2nd Sun Mar to 1st Sun Nov)
+    u = datetime.fromtimestamp(ts, timezone.utc)
+    y = u.year
+    def nth_sun(m, n):
+        d = datetime(y, m, 1, tzinfo=timezone.utc)
+        d += timedelta(days=(6 - d.weekday()) % 7)
+        return d + timedelta(weeks=n - 1)
+    start = nth_sun(3, 2) + timedelta(hours=8)     # 2 AM CST = 08:00 UTC
+    end = nth_sun(11, 1) + timedelta(hours=7)      # 2 AM CDT = 07:00 UTC
+    off = -5 if start <= u < end else -6
+    return u + timedelta(hours=off)
+
+
+def day_key(ts=None):
+    """The goal day: starts at midnight CT (RESET_CT_HOUR), named by that date."""
+    t = _ct(time.time() if ts is None else ts) - timedelta(hours=RESET_CT_HOUR)
+    return t.strftime("%Y-%m-%d")
+
+
+def read(path=None):
+    try:
+        with open(path or PATH) as f:
+            g = json.load(f)
+        return g if isinstance(g, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write(g, path=None):
+    p = path or PATH
+    tmp = p + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(g, f)
+    os.replace(tmp, p)
+
+
+def paused(ts=None, path=None):
+    """True while config.json's GOAL_OFF_UNTIL (a Unix time) is in the future: the goal stop
+    is lifted until then and comes back by itself (11-26 16:28 the owner: "turn the bot on
+    for the next 2 hours. I want to watch the ratchet insurance work")."""
+    now = time.time() if ts is None else ts
+    cfg = os.path.join(os.path.dirname(os.path.abspath(path or PATH)), "config.json")
+    try:
+        with open(cfg) as f:
+            until = float(json.load(f).get("GOAL_OFF_UNTIL") or 0)
+    except Exception:
+        return False
+    return now < until
+
+
+def hit_today(ts=None, path=None):
+    """The goal record if today's goal has been reached (and not paused), else None."""
+    g = read(path)
+    if g and g.get("hit") and g.get("day") == day_key(ts) and not paused(ts, path):
+        return g
+    return None
+
+
+def add_dep(amount, ts=None, path=None):
+    """A deposit (positive) or withdrawal (negative) the bot detected: it is
+    not earnings, so it comes off the day's gain."""
+    g = read(path)
+    if not g or g.get("day") != day_key(ts):
+        return
+    g["dep"] = round(float(g.get("dep", 0.0)) + float(amount), 2)
+    write(g, path)
+
+
+def update(total, pct, ts=None, path=None):
+    """Called by kalshi_trade.py once per window with the live balance.
+    Returns (record, just_hit). A new goal day starts from `total`."""
+    now = time.time() if ts is None else ts
+    k = day_key(now)
+    g = read(path)
+    if not g or g.get("day") != k:
+        g = {"day": k, "open": round(float(total), 2), "dep": 0.0, "gain": 0.0,
+             "pct": pct, "hit": False, "hit_at": None, "started": now}
+    gain = round(float(total) - float(g["open"]) - float(g.get("dep", 0.0)), 2)
+    g["gain"], g["pct"], g["bal"], g["at"] = gain, pct, round(float(total), 2), now
+    just = False
+    if pct > 0 and not g.get("hit") and g["open"] > 0 and gain >= pct * g["open"]:
+        g["hit"], g["hit_at"], just = True, now, True
+    write(g, path)
+    return g, just
+
+
+def selftest():
+    import tempfile
+    ok = [0, 0]
+    def check(name, cond):
+        ok[0 if cond else 1] += 1
+        print("  %s  %s" % ("PASS" if cond else "FAIL", name))
+    d = tempfile.mkdtemp(); p = os.path.join(d, "goal.json")
+    t0 = datetime(2026, 11, 19, 6, 0, tzinfo=timezone.utc).timestamp()    # midnight CST
+    check("midnight CT starts the day named by that date", day_key(t0) == "2026-11-19")
+    check("23:59 CT the night before belongs to yesterday", day_key(t0 - 60) == "2026-11-18")
+    check("23:00 CT is the same goal day", day_key(t0 + 23 * 3600) == "2026-11-19")
+    check("no file: not hit", hit_today(t0, p) is None)
+    g, j = update(125.0, 0.07, t0, p)
+    check("new day opens at the balance", g["open"] == 125.0 and not j)
+    g, j = update(133.0, 0.07, t0 + 900, p)
+    check("+$8.00 on $125 (6.4%) is short of 7%", not j and hit_today(t0 + 900, p) is None)
+    add_dep(100.0, t0 + 1000, p)
+    g, j = update(234.0, 0.07, t0 + 1800, p)
+    check("a $100 deposit is not earnings: +$9 gain, not +$109", g["gain"] == 9.0 and j)
+    check("hit: every bot sees it the rest of the day", hit_today(t0 + 10 * 3600, p) is not None)
+    check("next midnight CT: no longer hit", hit_today(t0 + 24 * 3600, p) is None)
+    with open(os.path.join(d, "config.json"), "w") as f:
+        json.dump({"GOAL_OFF_UNTIL": t0 + 7200}, f)
+    check("GOAL_OFF_UNTIL in the future: the goal stop is lifted", hit_today(t0 + 3600, p) is None)
+    check("... and back by itself after it", hit_today(t0 + 7300, p) is not None)
+    os.remove(os.path.join(d, "config.json"))
+    g, j = update(234.0, 0.07, t0 + 24 * 3600, p)
+    check("next day starts over from that balance", g["open"] == 234.0 and not g["hit"] and g["dep"] == 0.0)
+    g, j = update(300.0, 0.0, t0 + 24 * 3600 + 900, p)
+    check("DAY_GOAL_PCT 0 turns the goal off", not j and not g["hit"])
+    open(p, "w").write("{broken")
+    check("unreadable file: not hit (never blocks by accident)", hit_today(t0, p) is None)
+    g, j = update(100.0, 0.07, t0, p)
+    check("unreadable file is rebuilt", g["open"] == 100.0)
+    tj = datetime(2026, 7, 1, 5, 0, tzinfo=timezone.utc).timestamp()       # midnight CDT
+    check("summer time: midnight CDT starts the day", day_key(tj) == "2026-07-01" and day_key(tj - 60) == "2026-06-30")
+    print("%d of %d PASSED" % (ok[0], sum(ok)))
+    return ok[1] == 0
+
+
+if __name__ == "__main__":
+    import sys
+    if "--test" in sys.argv:
+        sys.exit(0 if selftest() else 1)
+    g = read()
+    print(json.dumps(g, indent=1) if g else "no goal file yet")
