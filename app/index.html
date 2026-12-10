@@ -129,6 +129,11 @@
   #wnDots i { width:7px; height:7px; border-radius:50%; background:rgba(255,255,255,.22); } #wnDots i.on { background:#8ea2ff; }
   #wnNext { position:absolute; right:14px; bottom:12px; min-width:52px; height:44px; border-radius:22px; font-size:22px; }
   #wnNext.close { font-size:16px; font-weight:800; padding:0 20px; }
+  #paperBar { display:none; text-align:center; font-weight:800; font-size:13px; letter-spacing:.06em; color:#1a1200;
+    background:linear-gradient(135deg,#ffcf5c,#ff9f1c); border-radius:10px; padding:5px 8px; box-shadow:0 4px 16px rgba(255,159,28,.35); }
+  #paperBar.show { display:block; }
+  #paperBox { display:none; flex-direction:column; gap:6px; } #paperBox .row { gap:6px; } #paperBox .grow { width:100%; }
+  .ptrades { font-size:13px; line-height:1.55; } .ptrades .pos { color:#34c759; } .ptrades .neg { color:#ff453a; }
   #invOut { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:13px; }
   .invList { font-size:13px; line-height:1.5; }
   .hint { font-size:11px; color:var(--dim); }
@@ -391,6 +396,7 @@ having a close button" -->
 </div></div>
 
 <div id="main">
+  <div id="paperBar" onclick="tab('Set')"></div>
   <div id="topgap" class="dim"><span id="conn">connecting…</span><span id="bal" onclick="balInfo()"></span>
     <button id="upd" onclick="location.reload()">⟳ New screen – tap to load</button></div>
   <div class="card">
@@ -460,6 +466,7 @@ having a close button" -->
 
     <!-- SETTINGS -->
     <div class="page" id="pgSet">
+      <div class="card" id="paperBox"></div>
       <div class="card" id="acctBox"></div>
       <div class="card" id="updBox"></div>
       <div class="card" id="balBox" style="display:none"></div>
@@ -670,7 +677,7 @@ function tab(t) {
   TABS.forEach(x => $("tb" + x).classList.toggle("on", x === t));
   moveHL();
   if (S) render(S);
-  if (t === "Set") { fillAccount(); fillUpdates(); }
+  if (t === "Set") { fillPaper(); fillAccount(); fillUpdates(); }
 }
 let HLAT = null, HLANIM = null;
 function moveHL(instant) {                                   // the glass droplet moves to the chosen button
@@ -910,6 +917,48 @@ function livePnl(s) {
   if (!parts.length) return null;
   return {pnl: Math.round(parts.reduce((a, x) => a + x.pnl, 0) * 100) / 100,
           value: parts.reduce((a, x) => a + x.value, 0), parts: parts};
+}
+// 12-09 12:53 the owner: "Paper trading option in settings that also allows you to put in whatever budget you want"
+let PAPER = null;
+function paperTop(p) {
+  const on = !!(p && p.on), was = PAPER && PAPER.on;
+  PAPER = p || (PAPER && !on ? Object.assign({}, PAPER, {on: false}) : PAPER);
+  $("paperBar").classList.toggle("show", on);
+  if (on) { $("paperBar").textContent = `PAPER TRADING · ${usd(p.cash + p.in_trades)} · ${money(p.pnl)} since start`;
+    $("bal").innerHTML = `<i>Paper</i> ${usd(p.cash)}`; }
+  if (TAB === "Set" && on !== !!was) fillPaper();
+}
+async function fillPaper() {
+  const box = $("paperBox");
+  let p; try { p = await api("/api/paper"); } catch (e) { return; }
+  if (!p || p.error) { box.style.display = "none"; return; }
+  PAPER = p;
+  const tr = (p.last || []).filter(h => h.what !== "start").slice(0, 8).map(h => {
+    const t = hm(h.at), x = h.pnl != null ? ` <b class="${h.pnl >= 0 ? "pos" : "neg"}">${money(h.pnl)}</b>` : "";
+    const what = esc(h.what) + (h.side ? " " + (h.side === "YES" ? "UP" : "DOWN") : "") + (h.n ? " " + h.n : "")
+      + (h.px ? " @ " + Math.round(h.px * 100) + "¢" : "");
+    return `${t} ${what}${x}`; }).join("<br>");
+  box.innerHTML = `<h2 style="margin-bottom:2px">Paper trading</h2>
+    <div class="dim">Practice with play money on Kalshi's live prices and fees. Nothing goes to Kalshi while it's on.</div>
+    <div class="srow" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+      <span>Paper trading</span>
+      <button class="${p.on ? "orange" : "off"}" style="min-width:76px" onclick="paperSet({on: ${!p.on}})">${p.on ? "ON" : "OFF"}</button></div>
+    <div class="row"><span style="align-self:center;white-space:nowrap">Budget $</span>
+      <input id="pBudget" inputmode="decimal" value="${p.budget}" style="text-align:right">
+      <button onclick="paperSet({budget: $('pBudget').value, reset: ${p.on}})">${p.on ? "Reset" : "Set"}</button></div>
+    ${p.on || p.trades ? `<div>Balance <b>${usd(p.cash)}</b>${p.in_trades ? ` + ${usd(p.in_trades)} in trades` : ""} ·
+      <b class="${p.pnl >= 0 ? "pos" : "neg"}">${money(p.pnl)}</b> since the start</div>
+      <div class="dim">${p.trades} trade${p.trades === 1 ? "" : "s"} closed · ${p.won} won</div>` : ""}
+    ${tr ? `<div class="ptrades">${tr}</div>` : ""}`;
+  box.style.display = "flex";
+}
+let PRARM = 0;
+async function paperSet(b) {
+  if (b.reset && Date.now() - PRARM > 4000) { PRARM = Date.now(); banner("refused", "TAP RESET AGAIN", ["Starts paper trading over with this budget"]); return; }
+  PRARM = 0;
+  let j; try { j = await api("/api/paper", b); } catch (e) { return; }
+  banner(j.status === "confirmed" ? "confirmed" : "refused", j.msg || "");
+  if (j.paper) paperTop(j.paper); fillPaper();
 }
 let WN = null, WNI = 0;
 async function whatsNew(force) {
@@ -1482,7 +1531,7 @@ function render(s) {
   S = s;
   maybeReload(s);
   $("conn").textContent = "live · " + new Date().toLocaleTimeString();
-  showBal(s.balance);
+  showBal(s.balance); paperTop(s.paper);
   $("win").textContent = `${hm(s.close - 900)}–${hm(s.close)}`;
   CLK = s.now - Date.now() / 1000; tick();
   noteGap(); G.btc.set(s.btc || null);
