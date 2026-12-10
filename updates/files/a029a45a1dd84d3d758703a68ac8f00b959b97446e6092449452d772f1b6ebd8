@@ -1,0 +1,754 @@
+"""ws_log.py - Kalshi WebSocket recorder for KXBTC15M.  READ-ONLY.
+
+What it records (into the ws_data folder, one set of files per UTC day):
+  ws_book_YYYY-MM-DD.csv    one row every time the top of the book changes
+                            (bid, ask, sizes, depth within 5c, BRTI, strike)
+  ws_trades_YYYY-MM-DD.csv  public trades summed per second, market, price
+                            and taker side (contracts and number of trades)
+  ws_brti_YYYY-MM-DD.csv    BRTI from Kalshi's own CF Benchmarks feed, up to
+                            5 ticks a second (the index the market settles on)
+  ws_avg_YYYY-MM-DD.jsonl   the once-a-second BRTI feed, raw; in the final
+                            minute it carries Kalshi's settlement-averaging field
+
+Why: tick_log.csv samples REST every ~1.6 s. This sees every change as it
+happens, and records BRTI from the same source Kalshi settles on.
+
+SAFETY: this file places no orders and cannot. The only HTTP request is a
+public GET of the open-market list; the WebSocket is used for subscribe
+commands only. It reads KEY_ID out of kalshi_trade.py (text only - the bot is
+never imported or run) and kalshi_key.pem, because Kalshi requires a signed
+connection even for public data.
+
+Needs:  pip install websockets
+Run:    started by the watchdog (a sidecar, like brti_log.py) - nothing to do.
+        python ws_log.py --watch  (what the minimized taskbar window shows)
+        python ws_log.py          (by hand only if the watchdog is not running)
+        python ws_log.py --test   (offline self-check, no network)
+"""
+import asyncio
+import base64
+import csv
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+
+WS_URL = "wss://api.elections.kalshi.com/trade-api/ws/v2"
+WS_PATH = "/trade-api/ws/v2"
+REST = "https://api.elections.kalshi.com/trade-api/v2"
+SERIES = "KXBTC15M"
+# ---- more than one coin, added 2026-11-14 ----
+# By default this records KXBTC15M exactly as before (ws_*.csv files, BRTI).
+# alt_log.py calls configure() to record ETH, SOL and XRP the same way into
+# their own alt_*.csv files, in their own process, so a problem with the
+# other coins can never interrupt the BTC recording.
+SERIES_LIST = [SERIES]
+TAG = "ws"                    # file prefix: ws_book_<day>.csv
+INDEX_OF = {"KXBTC15M": "BRTI"}   # the CF Benchmarks index each series settles on
+NAME = "ws_log"               # console file stem for --watch
+KEY_FILE = "kalshi_key.pem"
+BOT_FILE = "kalshi_trade.py"
+OUT_DIR = "ws_data"
+MARKET_POLL_SECS = 5        # how often the open-market list is re-read
+STATUS_SECS = 5             # console status line
+DEPTH_BAND = 0.05           # depth summed within this of the best price
+SIZE_ROW_MS = 250           # size-only book changes: at most one row per this
+
+BOOK_COLS = ["at", "recv_ms", "exch_ms", "ticker", "secs", "yes_bid", "bid_sz",
+             "yes_ask", "ask_sz", "bid_5c", "ask_5c", "brti", "brti_ms",
+             "strike", "dist"]
+BRTI_COLS = ["at", "recv_ms", "source_ms", "index", "value"]
+TRADE_COLS = ["second", "epoch", "ticker", "yes_price", "taker_side", "contracts", "trades"]
+
+
+def configure(series, tag, index_of, name):
+    """Point the recorder at other series (alt_log.py). Call before main()."""
+    global SERIES_LIST, TAG, INDEX_OF, NAME
+    SERIES_LIST, TAG, INDEX_OF, NAME = list(series), tag, dict(index_of), name
+
+
+def series_of(ticker):
+    return (ticker or "").split("-")[0]
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def iso(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds")
+
+
+def num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- order book
+class Book:
+    """One market's book. Prices are kept in YES terms on both sides:
+    yes[p] = contracts bid for YES at p; no[p] = contracts offering YES at p
+    (a NO bid at q is a YES offer at 1-q). The connection asks for
+    use_yes_price=true; if the feed turns out to be in no-leg pricing anyway
+    (the book reads crossed), it is converted and the switch is printed."""
+
+    def __init__(self):
+        self.yes = {}
+        self.no = {}          # raw levels as received
+        self.no_leg = None    # None = undecided, True = no-side in no-leg pricing
+        self.ready = False
+
+    def snapshot(self, msg):
+        self.yes, self.no = {}, {}
+        for p, q in msg.get("yes_dollars_fp") or []:
+            if num(q):
+                self.yes[round(num(p), 4)] = num(q)
+        for p, q in msg.get("no_dollars_fp") or []:
+            if num(q):
+                self.no[round(num(p), 4)] = num(q)
+        self.ready = True
+        self._decide()
+
+    def delta(self, msg):
+        side = self.yes if msg.get("side") == "yes" else self.no
+        p, d = round(num(msg.get("price_dollars")), 4), num(msg.get("delta_fp")) or 0
+        q = side.get(p, 0) + d
+        if q > 1e-9:
+            side[p] = q
+        else:
+            side.pop(p, None)
+        if self.no_leg is None:
+            self._decide()
+
+    def _decide(self):
+        # YES-terms offers must sit above YES bids. If the raw no-side prices
+        # only make sense as no-leg prices, the feed is in no-leg pricing.
+        if not self.yes or not self.no:
+            return
+        # Both readings can be uncrossed on a wide book, so take the one with
+        # the tighter spread: real KXBTC15M spreads are a cent or two.
+        bb = max(self.yes)
+        s_yes = min(self.no) - bb
+        s_noleg = (1 - max(self.no)) - bb
+        ok_yes, ok_noleg = s_yes > 1e-9, s_noleg > 1e-9
+        if ok_yes and (not ok_noleg or s_yes <= s_noleg):
+            self.no_leg = False
+        elif ok_noleg:
+            if self.no_leg is not True:
+                print("  note: feed is in no-leg pricing; converting")
+            self.no_leg = True
+
+    def offers(self):
+        """YES offers as {price: qty}."""
+        if self.no_leg:
+            return {round(1 - p, 4): q for p, q in self.no.items()}
+        return dict(self.no)
+
+    def top(self):
+        if not self.ready:
+            return None
+        off = self.offers()
+        bid = max(self.yes) if self.yes else None
+        ask = min(off) if off else None
+        bsz = self.yes.get(bid) if bid is not None else None
+        asz = off.get(ask) if ask is not None else None
+        b5 = sum(q for p, q in self.yes.items() if bid is not None and p >= bid - DEPTH_BAND - 1e-9)
+        a5 = sum(q for p, q in off.items() if ask is not None and p <= ask + DEPTH_BAND + 1e-9)
+        return bid, bsz, ask, asz, b5, a5
+
+
+# ---------------------------------------------------------------- files
+class Files:
+    def __init__(self, folder=OUT_DIR):
+        self.folder = folder
+        os.makedirs(folder, exist_ok=True)
+        self.day = None
+        self.h = {}
+
+    def _roll(self, ms):
+        day = iso(ms)[:10]
+        if day == self.day:
+            return
+        for f, _ in self.h.values():
+            f.close()
+        self.h, self.day = {}, day
+
+    def _open(self, kind, ext, cols=None):
+        if kind not in self.h:
+            path = os.path.join(self.folder, "%s_%s_%s.%s" % (TAG, kind, self.day, ext))
+            new = not os.path.exists(path) or os.path.getsize(path) == 0
+            f = open(path, "a", newline="", encoding="utf-8")
+            w = csv.writer(f, lineterminator="\r\n") if cols else None
+            if cols and new:
+                w.writerow(cols)
+            self.h[kind] = (f, w)
+        return self.h[kind]
+
+    def row(self, kind, cols, values, ms):
+        self._roll(ms)
+        f, w = self._open(kind, "csv", cols)
+        w.writerow(values)
+
+    def line(self, kind, obj, ms):
+        self._roll(ms)
+        f, _ = self._open(kind, "jsonl")
+        f.write(json.dumps(obj, separators=(",", ":")) + "\r\n")
+
+    def flush(self):
+        for f, _ in self.h.values():
+            f.flush()
+
+    def close(self):
+        for f, _ in self.h.values():
+            f.close()
+        self.h = {}
+
+
+# ---------------------------------------------------------------- recorder
+class Recorder:
+    def __init__(self, files):
+        self.files = files
+        self.books = {}        # ticker -> Book
+        self.markets = {}      # ticker -> {"strike":, "close_ms":}
+        self.last_top = {}     # ticker -> top tuple last written
+        self.last_row_ms = {}  # ticker -> when its last book row was written
+        self.tr = {}           # (second, ticker, price, taker) -> [contracts, trades]
+        self.tr_sec = None
+        self.seq = {}          # sid -> last seq
+        self.brti = (None, None)   # value, source ms - the first index (BRTI for BTC)
+        self.idx = {}              # index_id -> (value, source ms)
+        self.n = 0
+        self.gap = False
+        self.pub_ms = 0        # 12-05 live top-of-book file for the phone app (publish())
+        self.pub_dirty = False
+
+    # 12-05 19:24 the owner: "reduce latency on contract prices in the app". The app server read Kalshi's
+    # book over REST (a fresh copy about every 0.5 s, then a 1 s push to the phone). This recorder already
+    # holds every book live from the WebSocket, so it now also writes the current top of each open market
+    # to <TAG>_top.json in its folder, at most every 100 ms and at least once a second (the heartbeat the
+    # app server checks before trusting it). The app server falls back to REST whenever the file is old.
+    PUB_EVERY_MS = 100
+    PUB_BEAT_MS = 1000
+
+    def publish(self, recv, force=False):
+        if not force and (recv - self.pub_ms < self.PUB_EVERY_MS
+                          or (not self.pub_dirty and recv - self.pub_ms < self.PUB_BEAT_MS)):
+            return
+        books = {}
+        if not self.gap:
+            for t, b in self.books.items():
+                m = self.markets.get(t) or {}
+                if m.get("close_ms") and m["close_ms"] <= recv:
+                    continue
+                top = b.top()
+                if top is None:
+                    continue
+                books[t] = [top[0], top[2], top[1], top[3]]     # yes bid, yes ask, their sizes
+        path = os.path.join(self.files.folder, "%s_top.json" % TAG)
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"at_ms": recv, "books": books}, f, separators=(",", ":"))
+            os.replace(tmp, path)
+        except OSError:
+            return          # a reader had it open (Windows) - the next message tries again
+        self.pub_ms, self.pub_dirty = recv, False
+
+    def secs_in(self, ticker, ms):
+        m = self.markets.get(ticker)
+        if not m or not m.get("close_ms"):
+            return ""
+        return round(900 - (m["close_ms"] - ms) / 1000, 1)
+
+    def write_top(self, ticker, recv, exch):
+        b = self.books.get(ticker)
+        t = b.top() if b else None
+        prev = self.last_top.get(ticker)
+        if t is None or t == prev:
+            return
+        # A price change is always written. Size-only changes (constant now
+        # that Kalshi trades fractions of a contract) are written at most
+        # once per SIZE_ROW_MS per market - the first run wrote 250 MB in
+        # 40 minutes without this.
+        if prev is not None and t[0] == prev[0] and t[2] == prev[2]:
+            if recv - self.last_row_ms.get(ticker, 0) < SIZE_ROW_MS:
+                return
+        self.last_row_ms[ticker] = recv
+        self.last_top[ticker] = t
+        bid, bsz, ask, asz, b5, a5 = t
+        m = self.markets.get(ticker, {})
+        k = m.get("strike")
+        v, vms = self.idx.get(INDEX_OF.get(series_of(ticker)), (None, None))
+        dist = round(v - k, 2) if (v is not None and k) else ""
+        self.files.row("book", BOOK_COLS, [
+            iso(recv), recv, exch or "", ticker, self.secs_in(ticker, recv),
+            bid if bid is not None else "", bsz if bsz is not None else "",
+            ask if ask is not None else "", asz if asz is not None else "",
+            b5, a5, v if v is not None else "", vms or "", k or "", dist], recv)
+
+    def add_trade(self, msg, recv):
+        """Trades summed per second, market, price and taker side. Raw, the
+        feed is ~60 trades a second (fractional contracts), 50 MB in 40 min."""
+        ms = msg.get("ts_ms") or (msg.get("ts") or 0) * 1000 or recv
+        sec = int(ms) // 1000
+        if self.tr_sec is not None and sec > self.tr_sec:
+            self.flush_trades(recv)
+        self.tr_sec = sec if self.tr_sec is None else max(self.tr_sec, sec)
+        k = (sec, msg.get("market_ticker", ""), msg.get("yes_price_dollars", ""),
+             msg.get("taker_side", ""))
+        c = num(msg.get("count_fp") or msg.get("count")) or 0
+        a = self.tr.setdefault(k, [0.0, 0])
+        a[0] += c
+        a[1] += 1
+
+    def flush_trades(self, recv, everything=False):
+        keep = {}
+        for k, (c, n) in sorted(self.tr.items()):
+            if not everything and k[0] >= self.tr_sec:
+                keep[k] = [c, n]
+                continue
+            self.files.row("trades", TRADE_COLS,
+                           [iso(k[0] * 1000)[:19], k[0], k[1], k[2], k[3], round(c, 2), n], recv)
+        self.tr = keep
+
+    def check_seq(self, d):
+        sid, seq = d.get("sid"), d.get("seq")
+        if sid is None or seq is None:
+            return True
+        last = self.seq.get(sid)
+        self.seq[sid] = seq
+        if last is not None and seq != last + 1:
+            print("  sequence gap on sid %s (%s -> %s); resyncing" % (sid, last, seq))
+            self.gap = True
+            return False
+        return True
+
+    def handle(self, d, recv):
+        self.n += 1
+        typ = d.get("type")
+        msg = d.get("msg") or {}
+        if typ == "orderbook_snapshot":
+            self.check_seq(d)
+            t = msg.get("market_ticker")
+            self.books.setdefault(t, Book()).snapshot(msg)
+            self.write_top(t, recv, None)
+        elif typ == "orderbook_delta":
+            if not self.check_seq(d):
+                self.publish(recv, force=True)       # withdraw the books from the app at once
+                return
+            t = msg.get("market_ticker")
+            b = self.books.get(t)
+            if b is None or not b.ready:
+                return
+            b.delta(msg)
+            self.write_top(t, recv, msg.get("ts_ms"))
+        elif typ == "trade":
+            self.add_trade(msg, recv)
+        elif typ == "cfbenchmarks_value_5hz":
+            v, s = num(msg.get("value_usd")), msg.get("source_ts_ms")
+            if v is not None:
+                ix = msg.get("index_id") or INDEX_OF.get(SERIES_LIST[0])
+                self.idx[ix] = (v, s)
+                if ix == INDEX_OF.get(SERIES_LIST[0]):
+                    self.brti = (v, s)
+                self.files.row("brti", BRTI_COLS,
+                               [iso(recv), recv, s or "", ix, v], recv)
+        elif typ == "cfbenchmarks_value":
+            self.files.line("avg", {"recv_ms": recv, "msg": msg}, recv)
+            ix = msg.get("index_id") or INDEX_OF.get(SERIES_LIST[0])
+            if self.idx.get(ix, (None,))[0] is None:
+                v = num(msg.get("value_usd") or msg.get("value"))
+                if v is not None:
+                    self.idx[ix] = (v, msg.get("source_ts_ms"))
+                    if ix == INDEX_OF.get(SERIES_LIST[0]):
+                        self.brti = self.idx[ix]
+        elif typ == "error":
+            print("  server error: %s" % json.dumps(msg)[:200])
+        elif typ in ("subscribed", "ok", "unsubscribed"):
+            pass
+        else:
+            pass   # unknown types are ignored, not fatal
+        if typ in ("orderbook_snapshot", "orderbook_delta"):
+            self.pub_dirty = True
+        self.publish(recv, force=self.gap)
+
+
+# ---------------------------------------------------------------- network
+def read_key_id():
+    txt = open(BOT_FILE, encoding="utf-8", errors="replace").read()
+    m = re.search(r'^KEY_ID\s*=\s*"([^"]+)"', txt, re.M)
+    if not m:
+        raise SystemExit("Could not find KEY_ID in %s." % BOT_FILE)
+    return m.group(1)
+
+
+def ws_headers(key_id, pk):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+    ts = str(now_ms())
+    sig = pk.sign(("%sGET%s" % (ts, WS_PATH)).encode(),
+                  padding.PSS(mgf=padding.MGF1(hashes.SHA256()),
+                              salt_length=padding.PSS.DIGEST_LENGTH),
+                  hashes.SHA256())
+    return {"KALSHI-ACCESS-KEY": key_id, "KALSHI-ACCESS-TIMESTAMP": ts,
+            "KALSHI-ACCESS-SIGNATURE": base64.b64encode(sig).decode()}
+
+
+def open_markets():
+    """Public GET only. Returns {ticker: {strike, close_ms}} for markets with a
+    strike that have not closed yet, across every series in SERIES_LIST."""
+    out, now = {}, now_ms()
+    for ser in SERIES_LIST:
+        try:
+            out.update(_open_markets(ser, now))
+        except Exception as e:
+            print("  market list failed for %s: %s" % (ser, str(e)[:100]))
+    return out
+
+
+def _open_markets(ser, now):
+    req = urllib.request.Request(
+        REST + "/markets?series_ticker=%s&status=open&limit=10" % ser,
+        headers={"User-Agent": "ws_log/1"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        d = json.loads(r.read().decode())
+    out = {}
+    for m in d.get("markets", []):
+        k = num(m.get("floor_strike"))
+        ct = m.get("close_time")
+        if not k or not ct:
+            continue
+        cms = int(datetime.fromisoformat(ct.replace("Z", "+00:00")).timestamp() * 1000)
+        if cms > now:
+            out[m["ticker"]] = {"strike": k, "close_ms": cms}
+    return out
+
+
+async def session(rec, key_id, pk):
+    import websockets
+    kw = {"ping_interval": 20, "ping_timeout": 20, "max_size": 2 ** 23}
+    hdr = ws_headers(key_id, pk)
+    try:
+        conn = websockets.connect(WS_URL, additional_headers=hdr, **kw)
+    except TypeError:                                  # websockets < 13
+        conn = websockets.connect(WS_URL, extra_headers=hdr, **kw)
+    async with conn as ws:
+        print("connected %s" % iso(now_ms()))
+        rec.seq, rec.gap = {}, False
+        mid = [0]
+
+        async def send(cmd, params):
+            mid[0] += 1
+            await ws.send(json.dumps({"id": mid[0], "cmd": cmd, "params": params}))
+
+        # one subscription per index, so an index id the server does not know
+        # cannot take the others down with it
+        for ix in sorted(set(INDEX_OF[s] for s in SERIES_LIST if INDEX_OF.get(s))):
+            await send("subscribe", {"channels": ["cfbenchmarks_value_5hz"], "index_ids": [ix]})
+            await send("subscribe", {"channels": ["cfbenchmarks_value"], "index_ids": [ix]})
+        subscribed = set()
+        last_poll = last_status = 0
+        loop = asyncio.get_running_loop()
+        while True:
+            t = time.time()
+            if t - last_poll >= MARKET_POLL_SECS:
+                last_poll = t
+                try:
+                    mk = await loop.run_in_executor(None, open_markets)
+                    rec.markets.update(mk)
+                    new = set(mk) - subscribed
+                    if new:
+                        # A fresh subscription per new market: it starts with a
+                        # snapshot, and its own sid keeps seq tracking simple.
+                        await send("subscribe", {"channels": ["orderbook_delta"],
+                                                 "market_tickers": sorted(new),
+                                                 "use_yes_price": True})
+                        await send("subscribe", {"channels": ["trade"],
+                                                 "market_tickers": sorted(new)})
+                        subscribed |= new
+                        print("  subscribed %s" % ", ".join(sorted(new)))
+                except Exception as e:
+                    print("  market list failed: %s" % str(e)[:120])
+            if t - last_status >= STATUS_SECS:
+                last_status = t
+                rec.flush_trades(now_ms())
+                rec.files.flush()
+                live = [k for k, m in rec.markets.items() if m["close_ms"] > now_ms()]
+                live.sort(key=lambda k: rec.markets[k]["close_ms"])
+                s = ""
+                if live:
+                    k = live[0]
+                    top = rec.last_top.get(k)
+                    if top:
+                        s = "%s %5ss bid %s ask %s" % (k[-14:], rec.secs_in(k, now_ms()), top[0], top[2])
+                v = rec.brti[0]
+                print("%s  %s  %s %s  msgs %d" % (iso(now_ms())[11:19], s,
+                                                  INDEX_OF.get(SERIES_LIST[0], "index"),
+                                                  "%.4f" % v if v else "-", rec.n))
+                for k in list(rec.markets):           # forget long-closed markets
+                    if rec.markets[k]["close_ms"] < now_ms() - 120000:
+                        rec.markets.pop(k, None); rec.books.pop(k, None)
+                        rec.last_top.pop(k, None); subscribed.discard(k)
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            recv = now_ms()
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            rec.handle(d, recv)
+            if rec.gap:
+                return        # reconnect: fresh snapshots, clean sequence
+
+
+def main():
+    if "--test" in sys.argv:
+        return selftest()
+    if "--watch" in sys.argv:
+        try:
+            return watch(NAME)
+        except KeyboardInterrupt:
+            return 0
+    try:
+        import websockets  # noqa: F401
+    except ImportError:
+        add_user_site()
+        try:
+            import websockets  # noqa: F401
+        except ImportError:
+            raise SystemExit("Missing package. Run:  pip install websockets")
+    from cryptography.hazmat.primitives import serialization
+    if not os.path.exists(KEY_FILE):
+        raise SystemExit("Cannot find %s in this folder." % KEY_FILE)
+    pk = serialization.load_pem_private_key(open(KEY_FILE, "rb").read(), password=None)
+    key_id = read_key_id()
+    rec = Recorder(Files())
+    wait = 1
+    print("%s: recording %s book, trades and %s into %s\\  (Ctrl+C to stop)"
+          % (NAME, ", ".join(SERIES_LIST),
+             ", ".join(sorted(set(INDEX_OF.values()))), OUT_DIR))
+    while True:
+        start = time.time()
+        try:
+            asyncio.run(session(rec, key_id, pk))
+        except KeyboardInterrupt:
+            break
+        except Exception as e:
+            print("  connection lost: %s" % str(e)[:150])
+        rec.flush_trades(now_ms(), everything=True)
+        rec.files.flush()
+        if time.time() - start > 60:
+            wait = 1
+        print("  reconnecting in %ds" % wait)
+        try:
+            time.sleep(wait)
+        except KeyboardInterrupt:
+            break
+        wait = min(wait * 2, 60)
+    rec.files.close()
+    print("stopped")
+
+
+# ---------------------------------------------------------------- viewer / paths
+def add_user_site():
+    """The watchdog runs this as SYSTEM. If `pip install` put the package in
+    the signed-in user's own site-packages, SYSTEM's Python does not look
+    there - so add any user's matching folder before giving up."""
+    import glob
+    tag = "Python%d%d" % sys.version_info[:2]
+    for d in glob.glob(os.path.join(os.environ.get("SystemDrive", "C:") + os.sep,
+                                    "Users", "*", "AppData", "Roaming", "Python",
+                                    tag, "site-packages")):
+        if d not in sys.path:
+            sys.path.append(d)
+
+
+def watch(stem):
+    """--watch: follow <stem>_console.log, which the watchdog writes. This is
+    what the minimized taskbar window runs. It only reads that file."""
+    path = "%s_console.log" % stem
+    print("following %s  (close this window any time - recording carries on)"
+          % path)
+    pos = None
+    while True:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            time.sleep(2)
+            continue
+        if pos is None or size < pos:          # first look, or log rotated
+            with open(path, "rb") as f:
+                data = f.read()
+            tail = data.decode("utf-8", "replace").splitlines()[-25:]
+            if tail:
+                print("\n".join(tail))
+            pos = len(data)
+        elif size > pos:
+            with open(path, "rb") as f:
+                f.seek(pos)
+                data = f.read()
+            pos += len(data)
+            sys.stdout.write(data.decode("utf-8", "replace"))
+            sys.stdout.flush()
+        time.sleep(0.5)
+
+
+# ---------------------------------------------------------------- self-check
+def selftest():
+    import tempfile
+    ok = []
+
+    def check(name, cond):
+        ok.append(cond)
+        print("%s  %s" % ("PASS" if cond else "FAIL", name))
+
+    tmp = tempfile.mkdtemp()
+    rec = Recorder(Files(tmp))
+    T = "KXBTC15M-TEST"
+    t0 = 1793505600000
+    rec.markets[T] = {"strike": 100000.0, "close_ms": t0 + 900000}
+    rec.handle({"type": "cfbenchmarks_value_5hz", "sid": 9, "seq": 1,
+                "msg": {"index_id": "BRTI", "value_usd": "99950.5", "source_ts_ms": t0 + 540000}},
+               t0 + 540000)
+    # yes-leg pricing: YES bids 0.06/0.05, YES offers 0.08/0.09
+    rec.handle({"type": "orderbook_snapshot", "sid": 1, "seq": 1, "msg": {
+        "market_ticker": T, "yes_dollars_fp": [["0.0500", "300.00"], ["0.0600", "100.00"]],
+        "no_dollars_fp": [["0.0800", "50.00"], ["0.0900", "70.00"]]}}, t0 + 540100)
+    top = rec.last_top[T]
+    check("snapshot top: bid 0.06 x100, ask 0.08 x50", top[:4] == (0.06, 100.0, 0.08, 50.0))
+    check("depth within 5c", top[4] == 400.0 and top[5] == 120.0)
+    rec.handle({"type": "orderbook_delta", "sid": 1, "seq": 2, "msg": {
+        "market_ticker": T, "price_dollars": "0.0800", "delta_fp": "-50.00", "side": "no",
+        "ts_ms": t0 + 540200}}, t0 + 540210)
+    check("offer removed -> ask 0.09", rec.last_top[T][2] == 0.09)
+    rec.handle({"type": "orderbook_delta", "sid": 1, "seq": 3, "msg": {
+        "market_ticker": T, "price_dollars": "0.0700", "delta_fp": "25.00", "side": "yes"}},
+        t0 + 540300)
+    check("new best bid 0.07", rec.last_top[T][:2] == (0.07, 25.0))
+    n_rows = rec.n
+    rec.handle({"type": "orderbook_delta", "sid": 1, "seq": 5, "msg": {
+        "market_ticker": T, "price_dollars": "0.0700", "delta_fp": "-25.00", "side": "yes"}},
+        t0 + 540400)
+    check("sequence gap flagged and delta not applied", rec.gap and rec.last_top[T][0] == 0.07)
+    # no-leg feed: NO bids at 0.92 / 0.91 mean YES offers at 0.08 / 0.09
+    rec2 = Recorder(Files(tmp + "/b"))
+    rec2.markets[T] = rec.markets[T]
+    rec2.handle({"type": "orderbook_snapshot", "sid": 1, "seq": 1, "msg": {
+        "market_ticker": T, "yes_dollars_fp": [["0.0600", "100.00"]],
+        "no_dollars_fp": [["0.9200", "50.00"], ["0.9100", "70.00"]]}}, t0 + 540100)
+    check("no-leg feed detected and converted (ask 0.08)", rec2.last_top[T][2] == 0.08)
+    for i, c in enumerate(("0.10", "0.01", "2.00")):
+        rec.handle({"type": "trade", "sid": 4, "msg": {"market_ticker": T, "yes_price_dollars": "0.0700",
+                    "count_fp": c, "taker_side": "yes", "ts_ms": t0 + 540500 + i}}, t0 + 540500)
+    rec.handle({"type": "trade", "sid": 4, "msg": {"market_ticker": T, "yes_price_dollars": "0.0700",
+                "count_fp": "1.00", "taker_side": "yes", "ts_ms": t0 + 542000}}, t0 + 542000)
+    rec.flush_trades(t0 + 542000, everything=True)
+    rec.files.flush(); rec2.files.flush()
+    day = iso(t0 + 540000)[:10]
+    rows = list(csv.reader(open(os.path.join(tmp, "ws_book_%s.csv" % day))))
+    check("book csv header + 3 rows", rows[0] == BOOK_COLS and len(rows) == 4)
+    check("secs and dist columns", rows[1][4] == "540.1" and rows[1][14] == "-49.5")
+    tr = list(csv.reader(open(os.path.join(tmp, "ws_trades_%s.csv" % day))))
+    check("trades summed per second (2.11 in 3 trades, then 1.0)",
+          len(tr) == 3 and tr[1][5:] == ["2.11", "3"] and tr[2][5:] == ["1.0", "1"])
+    # size-only changes throttled; price changes always written
+    rec3 = Recorder(Files(tmp + "/c"))
+    rec3.markets[T] = rec.markets[T]
+    rec3.handle({"type": "orderbook_snapshot", "sid": 1, "seq": 1, "msg": {
+        "market_ticker": T, "yes_dollars_fp": [["0.0600", "100.00"]],
+        "no_dollars_fp": [["0.0800", "50.00"]]}}, t0 + 540000)
+    for i in range(10):     # ten size-only changes inside 100 ms
+        rec3.handle({"type": "orderbook_delta", "sid": 1, "seq": 2 + i, "msg": {
+            "market_ticker": T, "price_dollars": "0.0600", "delta_fp": "1.00", "side": "yes"}},
+            t0 + 540010 + i * 10)
+    rec3.handle({"type": "orderbook_delta", "sid": 1, "seq": 12, "msg": {
+        "market_ticker": T, "price_dollars": "0.0700", "delta_fp": "5.00", "side": "yes"}},
+        t0 + 540120)
+    rec3.files.flush()
+    r3 = list(csv.reader(open(os.path.join(tmp, "c", "ws_book_%s.csv" % day))))
+    check("size-only changes throttled, price change kept", len(r3) == 3 and r3[2][5] == "0.07")
+    rec3.files.close()
+    check("brti written", len(open(os.path.join(tmp, "ws_brti_%s.csv" % day)).read().splitlines()) == 2)
+    src = open(__file__, encoding="utf-8").read().split("def selftest")[0]
+    sends = re.findall(r'await send\("(\w+)"', src)
+    check("only subscribe commands sent", sends and set(sends) == {"subscribe"})
+    check("no HTTP body or method (GET only)", "data=" not in src and "method=" not in src)
+    check("bot never imported", not re.search(r"^\s*(import|from)\s+kalshi_trade", src, re.M))
+    rec.files.close(); rec2.files.close()
+    # several series at once (alt_log.py): each market's dist uses its own
+    # index, files carry the alt_ prefix, BTC defaults are restored after
+    keep = (SERIES_LIST, TAG, INDEX_OF, NAME)
+    try:
+        configure(["KXETH15M", "KXSOL15M"], "alt",
+                  {"KXETH15M": "ETHUSD_RTI", "KXSOL15M": "SOLUSD_RTI"}, "alt_log")
+        rec4 = Recorder(Files(tmp + "/d"))
+        E, S = "KXETH15M-TEST", "KXSOL15M-TEST"
+        rec4.markets[E] = {"strike": 2000.0, "close_ms": t0 + 900000}
+        rec4.markets[S] = {"strike": 70.0, "close_ms": t0 + 900000}
+        rec4.handle({"type": "cfbenchmarks_value_5hz", "sid": 8, "msg": {
+            "index_id": "ETHUSD_RTI", "value_usd": "2010.5", "source_ts_ms": t0}}, t0)
+        rec4.handle({"type": "cfbenchmarks_value_5hz", "sid": 9, "msg": {
+            "index_id": "SOLUSD_RTI", "value_usd": "69.25", "source_ts_ms": t0}}, t0)
+        for tk_, sid in ((E, 1), (S, 2)):
+            rec4.handle({"type": "orderbook_snapshot", "sid": sid, "seq": 1, "msg": {
+                "market_ticker": tk_, "yes_dollars_fp": [["0.4000", "10.00"]],
+                "no_dollars_fp": [["0.4200", "10.00"]]}}, t0 + 540000)
+        rec4.files.flush()
+        r4 = list(csv.reader(open(os.path.join(tmp, "d", "alt_book_%s.csv" % day))))
+        dist = {r[3]: r[14] for r in r4[1:]}
+        check("alt coins: own files, each market against its own index",
+              dist == {E: "10.5", S: "-0.75"})
+        check("alt index rows keep the index id",
+              [r[3] for r in csv.reader(open(os.path.join(tmp, "d", "alt_brti_%s.csv" % day)))][1:]
+              == ["ETHUSD_RTI", "SOLUSD_RTI"])
+        rec4.files.close()
+    finally:
+        configure(*keep)
+    check("BTC defaults untouched", SERIES_LIST == ["KXBTC15M"] and TAG == "ws"
+          and INDEX_OF == {"KXBTC15M": "BRTI"})
+    # 12-05 the live top-of-book file for the app server
+    tp = tempfile.mkdtemp()
+    rec5 = Recorder(Files(tp))
+    rec5.markets[T] = {"strike": 100000.0, "close_ms": t0 + 900000}
+    rec5.handle({"type": "orderbook_snapshot", "sid": 1, "seq": 1, "msg": {
+        "market_ticker": T, "yes_dollars_fp": [["0.4000", "10.00"]], "no_dollars_fp": [["0.4200", "12.00"]]}},
+        t0 + 600000)
+    j = json.load(open(os.path.join(tp, "ws_top.json")))
+    check("top file written at once: bid 0.40 / ask 0.42 with sizes", j["at_ms"] == t0 + 600000
+          and j["books"][T] == [0.4, 0.42, 10.0, 12.0])
+    rec5.handle({"type": "orderbook_delta", "sid": 1, "seq": 2, "msg": {
+        "market_ticker": T, "price_dollars": "0.4100", "delta_fp": "5.00", "side": "yes"}}, t0 + 600050)
+    j = json.load(open(os.path.join(tp, "ws_top.json")))
+    check("... a change 50 ms later waits (at most every 100 ms)", j["books"][T][0] == 0.4)
+    rec5.handle({"type": "cfbenchmarks_value_5hz", "sid": 9, "msg": {"index_id": "BRTI",
+                 "value_usd": "99950", "source_ts_ms": t0}}, t0 + 600120)
+    j = json.load(open(os.path.join(tp, "ws_top.json")))
+    check("... and goes out with the next message after 100 ms", j["books"][T][0] == 0.41 and j["at_ms"] == t0 + 600120)
+    rec5.handle({"type": "cfbenchmarks_value_5hz", "sid": 9, "msg": {"index_id": "BRTI",
+                 "value_usd": "99951", "source_ts_ms": t0}}, t0 + 600500)
+    check("... nothing new: no rewrite inside a second", json.load(open(os.path.join(tp, "ws_top.json")))["at_ms"] == t0 + 600120)
+    rec5.handle({"type": "cfbenchmarks_value_5hz", "sid": 9, "msg": {"index_id": "BRTI",
+                 "value_usd": "99952", "source_ts_ms": t0}}, t0 + 601200)
+    check("... but a heartbeat every second", json.load(open(os.path.join(tp, "ws_top.json")))["at_ms"] == t0 + 601200)
+    rec5.handle({"type": "orderbook_delta", "sid": 1, "seq": 9, "msg": {
+        "market_ticker": T, "price_dollars": "0.4100", "delta_fp": "-5.00", "side": "yes"}}, t0 + 601250)
+    j = json.load(open(os.path.join(tp, "ws_top.json")))
+    check("sequence gap: the books are withdrawn at once (the app goes back to REST)", rec5.gap and j["books"] == {})
+    rec5.gap = False
+    rec5.handle({"type": "cfbenchmarks_value_5hz", "sid": 9, "msg": {"index_id": "BRTI",
+                 "value_usd": "99952", "source_ts_ms": t0}}, t0 + 900000 + 5000)
+    check("closed markets left out", T not in json.load(open(os.path.join(tp, "ws_top.json")))["books"])
+    rec5.files.close()
+    print("%d/%d passed" % (sum(ok), len(ok)))
+    return 0 if all(ok) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
