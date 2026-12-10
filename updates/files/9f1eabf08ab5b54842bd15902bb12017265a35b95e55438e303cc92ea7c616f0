@@ -1,0 +1,674 @@
+"""calldesk.py - Call Desk for a new user (12-06 the owner: "an easy user experience. Clear cut rules on
+what they need to do on their end and what needs to be done on my app so long as it doesn't screw
+anyone over").
+
+Double-click "Start Call Desk.bat". The first time, this opens a setup page on THIS PC
+(http://127.0.0.1:8790 - reachable from this PC only):
+  1. pick Demo (Kalshi's practice site, fake money) or Live
+  2. paste your Kalshi API key ID and choose your private key file -> "Check" signs one read-only
+     request (your balance) and counts the open 15-minute BTC markets
+  3. "Save and start" -> the key is saved in THIS folder, encrypted with Windows' own protection
+     for your Windows login (DPAPI), and the Call Desk starts
+  4. scan the QR code with your phone (same Wi-Fi) and add the app to your home screen
+
+The rules this file keeps:
+  * the key is read only here and sent only to Kalshi - never to the phone, never to anyone else,
+    and never shown again after setup
+  * nothing trades on its own: every order comes from a tap in the app
+  * no push notifications, no data sent anywhere but Kalshi (feedback only when you press Send)
+
+Updates (12-09): updater.py checks the owner's signed updates on start and every few hours; Settings ->
+Updates in the app installs them (or Auto-update does, when nothing is open). After an install this
+exits with updater.RESTART_CODE and Start Call Desk.bat starts it again.
+
+    python calldesk.py            run it
+    python calldesk.py --test     self-test (no network)
+"""
+import base64
+import json
+import os
+import socket
+import sys
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ACCOUNT = "account.json"                 # {"env", "key_id", "blob", "how"} - the key, encrypted
+SETUP_PORT = 8790
+APP_PORT = 8770
+BASES = {"demo": "https://demo-api.kalshi.co", "live": "https://api.elections.kalshi.com"}
+SITES = {"demo": "https://demo.kalshi.co", "live": "https://kalshi.com"}
+CONFIG_DEFAULTS = {"APP_ENABLED": True, "APP_PORT": APP_PORT, "APP_BIND": "0.0.0.0",
+                   "CALL_ENABLED": True, "CALL_MAX_DOLLARS": 25, "SCALP_ENABLED": True,
+                   "SCALP_MAX_DOLLARS": 5}
+STATE = {"running": False, "env": None, "error": None, "started": None}
+
+
+# ---------------------------------------------------------------- the key, protected by Windows
+def protect(data):
+    """(blob, how): Windows DPAPI for this Windows login; elsewhere (tests) a plain encoding."""
+    if os.name != "nt":
+        return base64.b64encode(data).decode(), "plain"
+    import ctypes
+    from ctypes import wintypes
+
+    class BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+    buf = ctypes.create_string_buffer(data, len(data))
+    inb = BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out = BLOB()
+    if not ctypes.windll.crypt32.CryptProtectData(ctypes.byref(inb), ctypes.c_wchar_p("Call Desk key"), None,
+                                                  None, None, 0x1, ctypes.byref(out)):
+        raise OSError("Windows could not protect the key (error %d)" % ctypes.GetLastError())
+    try:
+        return base64.b64encode(ctypes.string_at(out.pbData, out.cbData)).decode(), "dpapi"
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
+
+
+def unprotect(blob, how):
+    raw = base64.b64decode(blob)
+    if how == "plain":
+        return raw
+    import ctypes
+    from ctypes import wintypes
+
+    class BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    inb = BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out = BLOB()
+    if not ctypes.windll.crypt32.CryptUnprotectData(ctypes.byref(inb), None, None, None, None, 0x1,
+                                                    ctypes.byref(out)):
+        raise OSError("Windows could not open the saved key - set it up again (error %d)" % ctypes.GetLastError())
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
+
+
+def load_account(here=HERE):
+    try:
+        with open(os.path.join(here, ACCOUNT)) as f:
+            a = json.load(f)
+        return a if a.get("key_id") and a.get("blob") and a.get("env") in BASES else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_account(env, key_id, pem, here=HERE):
+    blob, how = protect(pem)
+    p = os.path.join(here, ACCOUNT)
+    with open(p + ".tmp", "w") as f:
+        json.dump({"env": env, "key_id": key_id, "blob": blob, "how": how}, f)
+    os.replace(p + ".tmp", p)
+    return how
+
+
+# ---------------------------------------------------------------- talking to Kalshi
+def pem_candidates(raw):
+    """The ways a pasted or downloaded key may have been mangled (12-06 20:57: a key copied out of the
+    browser came through without its line breaks) -> clean PEM texts to try, best first."""
+    import re
+    t = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    t = t.strip().strip('"').strip("'").replace("\\r", "").replace("\\n", "\n").replace("\r", "")
+    out = [t]
+    m = re.search(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", t, re.S)
+    if m:
+        kind, body = m.group(1), re.sub(r"\s+", "", m.group(2))
+        out.append(wrap(kind, body))
+    else:
+        body = re.sub(r"\s+", "", t)
+        if re.fullmatch(r"[A-Za-z0-9+/=]{100,}", body or ""):
+            out += [wrap("PRIVATE KEY", body), wrap("RSA PRIVATE KEY", body)]
+    return [c.encode() for c in out]
+
+
+def wrap(kind, body):
+    return "-----BEGIN %s-----\n%s\n-----END %s-----\n" % (
+        kind, "\n".join(body[i:i + 64] for i in range(0, len(body), 64)), kind)
+
+
+def read_key(pem):
+    from cryptography.hazmat.primitives import serialization
+    err = None
+    for c in pem_candidates(pem):
+        for load in (serialization.load_pem_private_key, serialization.load_ssh_private_key):
+            try:
+                return load(c, password=None)
+            except Exception as e:
+                err = err or e
+    raise ValueError(str(err)[:100])
+
+
+def describe(raw):
+    """What the pasted text looks like - never any of the key itself."""
+    t = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    t = t.strip()
+    if not t:
+        return "Nothing was pasted or chosen."
+    return "What came through: %d characters on %d line(s); BEGIN line %s; END line %s." % (
+        len(t), len(t.splitlines()), "found" if "-----BEGIN" in t else "missing", "found" if "-----END" in t else "missing")
+
+
+def point_at(kt, env, key_id, pk):
+    """Aim kalshi_trade at this account: its site, its key ID, its key - and no push alerts."""
+    kt.BASE = BASES[env]
+    kt.KEY_ID = key_id
+    kt.load_key = lambda: pk
+    kt.NTFY_ALERTS = ""
+    kt.NTFY_DATA = ""
+    try:                                   # Kalshi also issues Ed25519 keys: signed without RSA padding
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        if isinstance(pk, Ed25519PrivateKey):
+            kt.sign = lambda k, ts, method, path: base64.b64encode(
+                k.sign(("%s%s%s" % (ts, method, path)).encode("utf-8"))).decode("utf-8")
+    except ImportError:
+        pass
+
+
+def check(env, key_id, pem, kt=None):
+    """One read-only signed request (the balance) + the open 15-minute BTC markets.
+    {"ok": bool, "msg": str, "balance": float|None, "markets": int|None}"""
+    key_id = (key_id or "").strip()
+    if env not in BASES:
+        return {"ok": False, "msg": "Pick Demo or Live first."}
+    if len(key_id) < 8:
+        return {"ok": False, "msg": "That key ID looks too short - copy the whole ID from Kalshi."}
+    try:
+        pk = read_key(pem)
+    except Exception:
+        return {"ok": False, "msg": "That isn't readable as a private key. Copy the whole private key from Kalshi - "
+                                    "from -----BEGIN through -----END ... KEY----- - or choose the file it downloaded. "
+                                    + describe(pem)}
+    if kt is None:
+        import kalshi_trade as kt
+    old = (kt.BASE, kt.KEY_ID, kt.load_key)
+    try:
+        point_at(kt, env, key_id, pk)
+        try:
+            d = kt.call(pk, "GET", "/portfolio/balance")
+        except Exception as e:
+            return {"ok": False, "msg": "Kalshi didn't accept it (%s). Check that the key was made on the %s site "
+                                        "and that the key ID matches the file." % (str(e)[:120], env.upper())}
+        bal = None
+        try:
+            import app_server
+            b = app_server.parse_balance(d)
+            bal = b.get("cash") if isinstance(b, dict) else b
+        except Exception:
+            pass
+        if bal is None and isinstance(d, dict) and "balance" in d:
+            bal = float(d["balance"]) / 100.0
+        if bal is None:
+            return {"ok": False, "msg": "Kalshi answered but not with a balance: %s" % str(d)[:120]}
+        n = None
+        try:
+            m = kt.public("/markets?series_ticker=KXBTC15M&status=open&limit=20") or {}
+            n = len(m.get("markets") or [])
+        except Exception:
+            pass
+        msg = "Connected to Kalshi %s - balance $%.2f." % (env.upper(), bal)
+        if n == 0:
+            msg += " But Kalshi %s shows no open 15-minute BTC markets right now, so there's nothing to trade there." % env
+        elif n:
+            msg += " 15-minute BTC markets are open."
+        return {"ok": True, "msg": msg, "balance": bal, "markets": n}
+    finally:
+        if not STATE["running"]:
+            kt.BASE, kt.KEY_ID, kt.load_key = old
+
+
+# ---------------------------------------------------------------- running the desk
+def write_config(here=HERE):
+    p = os.path.join(here, "config.json")
+    try:
+        with open(p) as f:
+            c = json.load(f)
+    except (OSError, ValueError):
+        c = {}
+    changed = False
+    for k, v in CONFIG_DEFAULTS.items():
+        if k not in c:
+            c[k] = v
+            changed = True
+    if changed:
+        with open(p, "w") as f:
+            json.dump(c, f, indent=1)
+    return c
+
+
+def start_desk(acct, here=HERE, say=print, kt=None, starter=None):
+    """Point kalshi_trade at the saved account and start call.py + the phone app server."""
+    if STATE["running"]:
+        return True
+    try:
+        pk = read_key(unprotect(acct["blob"], acct.get("how", "dpapi")))
+    except Exception as e:
+        STATE["error"] = str(e)[:200]
+        return False
+    if kt is None:
+        import kalshi_trade as kt
+    point_at(kt, acct["env"], acct["key_id"], pk)
+    write_config(here)
+    STATE.update(running=True, env=acct["env"], error=None, started=time.time())
+    if starter:                                   # tests
+        starter()
+        return True
+    import call
+    import app_server
+    call.STANDALONE = True
+
+    def log_to(name):
+        def say_(*a):
+            try:
+                with open(os.path.join(here, name), "a", encoding="utf-8") as f:
+                    f.write(" ".join(str(x) for x in a) + "\n")
+            except OSError:
+                pass
+        return say_
+    threading.Thread(target=call.run, args=(os.path.join(here, "call_console.log"),), daemon=True, name="call").start()
+    threading.Thread(target=app_server.serve, kwargs={"here": here, "say": log_to("app_server_console.log")},
+                     daemon=True, name="app_server").start()
+    say("  Call Desk running on Kalshi %s - phone app on port %d" % (acct["env"].upper(), APP_PORT))
+    return True
+
+
+def lan_ip():
+    """This PC's address on the home network (no traffic is sent)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def in_tailnet(ip):
+    """100.64.0.0/10 - the addresses Tailscale gives each device."""
+    try:
+        a, b = [int(x) for x in str(ip).split(".")[:2]]
+    except ValueError:
+        return False
+    return a == 100 and 64 <= b <= 127
+
+
+def tailscale_ip(run=None):
+    """This PC's Tailscale address (12-09 22:19 the owner: "It has to work while he's away"), or None.
+    Asks the Tailscale program; else looks through this PC's own addresses."""
+    import subprocess
+    exes = ["tailscale", os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Tailscale", "tailscale.exe")]
+    for exe in exes:
+        try:
+            out = (run or subprocess.run)([exe, "ip", "-4"], capture_output=True, text=True, timeout=4,
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            for line in str(out).split():
+                if in_tailnet(line.strip()):
+                    return line.strip()
+        except Exception:
+            pass
+    try:
+        for fam, _, _, _, sa in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            if in_tailnet(sa[0]):
+                return sa[0]
+    except OSError:
+        pass
+    return None
+
+
+def pairing(here=HERE):
+    tok = None
+    try:
+        with open(os.path.join(here, "app_config.json")) as f:
+            tok = json.load(f).get("token")
+    except (OSError, ValueError):
+        pass
+    if not tok:
+        return None
+    ts = tailscale_ip()
+    return {"url": "http://%s:%d/?t=%s" % (lan_ip(), APP_PORT, tok), "ip": lan_ip(), "port": APP_PORT,
+            "away": ("http://%s:%d/?t=%s" % (ts, APP_PORT, tok)) if ts else None}
+
+
+# ---------------------------------------------------------------- the setup page (this PC only)
+def make_handler(here=HERE, checker=check, starter=None):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def send(self, code, body, ctype="application/json"):
+            b = body.encode() if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(b)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(b)
+
+        def local(self):
+            host = (self.headers.get("Host") or "").split(":")[0]
+            return self.client_address[0] in ("127.0.0.1", "::1") and host in ("127.0.0.1", "localhost")
+
+        def do_GET(self):
+            if not self.local():
+                return self.send(403, '{"error": "setup is only open on this PC"}')
+            if self.path in ("/", "/index.html"):
+                return self.send(200, PAGE, "text/html; charset=utf-8")
+            if self.path == "/api/status":
+                a = load_account(here)
+                return self.send(200, json.dumps({
+                    "saved": bool(a), "env": (a or {}).get("env"), "running": STATE["running"],
+                    "error": STATE["error"], "pair": pairing(here) if STATE["running"] else None,
+                    "protected": (a or {}).get("how") == "dpapi"}))
+            return self.send(404, '{"error": "no such page"}')
+
+        def do_POST(self):
+            if not self.local():
+                return self.send(403, '{"error": "setup is only open on this PC"}')
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                d = json.loads(self.rfile.read(min(n, 20000)) or b"{}")
+            except (ValueError, OSError):
+                return self.send(400, '{"ok": false, "msg": "bad request"}')
+            env, kid, pem = d.get("env"), (d.get("key_id") or "").strip(), (d.get("pem") or "").encode()
+            if self.path == "/api/check":
+                return self.send(200, json.dumps(checker(env, kid, pem)))
+            if self.path == "/api/save":
+                if STATE["running"]:
+                    return self.send(200, json.dumps({"ok": False, "msg": "The desk is already running on a key. "
+                                                      "To change it: close this program, delete account.json in "
+                                                      "this folder, and start again."}))
+                r = checker(env, kid, pem)
+                if not r.get("ok"):
+                    return self.send(200, json.dumps(r))
+                try:
+                    how = save_account(env, kid, pem, here)
+                except Exception as e:
+                    return self.send(200, json.dumps({"ok": False, "msg": "Couldn't save the key: %s" % str(e)[:150]}))
+                ok = start_desk(load_account(here), here, starter=starter)
+                r["msg"] += (" Key saved, encrypted for your Windows login." if how == "dpapi" else " Key saved.")
+                r["ok"] = ok
+                if not ok:
+                    r["msg"] = "Saved, but the desk didn't start: %s" % STATE["error"]
+                return self.send(200, json.dumps(r))
+            return self.send(404, '{"error": "no such api"}')
+    return H
+
+
+PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Call Desk - setup</title>
+<style>
+body{margin:0;background:#0b0f1b;color:#e8ecf4;font:15px/1.45 -apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:620px;margin:0 auto;padding:28px 20px 60px}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#8b95a8;margin:0 0 22px}
+.card{background:#141a2a;border:1px solid #232b40;border-radius:12px;padding:18px;margin:0 0 14px}
+.step{color:#8b95a8;font-size:12px;letter-spacing:.06em;text-transform:uppercase;margin:0 0 6px}
+h2{font-size:17px;margin:0 0 10px}
+.seg{display:flex;gap:8px}.seg button{flex:1}
+button{background:#232b40;color:#e8ecf4;border:1px solid #2f3a55;border-radius:9px;padding:11px 14px;font:inherit;cursor:pointer}
+button.on{background:#2f6fed;border-color:#2f6fed}button.go{background:#1f9d55;border-color:#1f9d55;width:100%;font-weight:600}
+button:disabled{opacity:.5;cursor:default}
+label{display:block;color:#8b95a8;font-size:13px;margin:12px 0 4px}
+input,textarea{width:100%;box-sizing:border-box;background:#0b0f1b;color:#e8ecf4;border:1px solid #2f3a55;border-radius:8px;padding:10px;font:13px ui-monospace,Consolas,monospace}
+textarea{height:70px}
+ol{margin:6px 0 0;padding-left:20px;color:#c5cbd8}li{margin:3px 0}a{color:#6aa1ff}
+.msg{margin-top:12px;padding:10px 12px;border-radius:8px;display:none}.msg.ok{display:block;background:#11331f;color:#8ee0ad}
+.msg.bad{display:block;background:#3a1518;color:#ff9da3}
+.badge{display:inline-block;padding:2px 8px;border-radius:6px;font-size:12px;font-weight:700}
+.demo{background:#2f6fed33;color:#8fb5ff}.live{background:#e5484d33;color:#ff9da3}
+#qr{background:#fff;padding:12px;border-radius:10px;display:inline-block;margin:6px 0}
+a.btn{display:inline-block;background:#2f6fed;color:#fff;text-decoration:none;padding:7px 12px;border-radius:8px;font-weight:600}
+.url{word-break:break-all;color:#8b95a8;font-size:12px}.hide{display:none}
+</style></head><body><div class="wrap">
+<h1>Call Desk</h1><p class="sub">Set up takes about 5 minutes. Your Kalshi key stays on this PC.</p>
+
+<div id="setup">
+<div class="card"><div class="step">Step 1</div><h2>Practice or real money?</h2>
+<div class="seg"><button id="bDemo" onclick="pick('demo')">Demo (fake money)</button><button id="bLive" onclick="pick('live')">Live (real money)</button></div>
+<div class="msg ok" id="envNote" style="display:none"></div></div>
+
+<div class="card"><div class="step">Step 2</div><h2>Your Kalshi API key</h2>
+<ol id="keyHow"><li>Pick Demo or Live above first.</li></ol>
+<label>Key ID (from Kalshi)</label><input id="kid" placeholder="looks like a1b2c3d4-5e6f-7890-abcd-ef1234567890" autocomplete="off" spellcheck="false">
+<label>Private key (from Kalshi) - paste it here</label><textarea id="kpem" placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----" spellcheck="false"></textarea>
+<label>...or, if Kalshi downloaded it as a file, choose that file</label><input type="file" id="kfile" accept=".key,.pem,.txt">
+<div style="display:flex;gap:8px;margin-top:12px"><button onclick="go('check')" id="bCheck">Check key</button>
+<button class="go" onclick="go('save')" id="bSave">Save and start</button></div>
+<div class="msg" id="msg"></div></div>
+</div>
+
+<div id="pair" class="hide">
+<div class="card"><div class="step">Ready</div><h2>Call Desk is running <span id="envB" class="badge"></span></h2>
+<p style="margin:0;color:#c5cbd8">Keep this PC on and this window open while you trade.</p></div>
+<div class="card"><div class="step">Step 3</div><h2>Connect your phone</h2>
+<div id="awayBox" class="hide">
+<h2 style="font-size:16px;margin-top:4px">&#9733; Use it anywhere (home, work, on data)</h2>
+<ol><li>Your phone needs the <b>Tailscale</b> app turned ON, signed in to the same account as this PC.</li>
+<li>Open your phone's camera, scan this code, and tap the link.</li>
+<li>In the page: iPhone Share &rarr; <b>Add to Home Screen</b>; Android menu &rarr; <b>Add to Home screen</b>.</li></ol>
+<div id="qr2"></div><div class="url" id="url2"></div>
+<p style="color:#c5cbd8;margin:10px 0 18px">This one works everywhere. You only need the code below if you don't use Tailscale.</p></div>
+<div id="noAway" class="hide"><p style="color:#ffcf5c;margin:4px 0 10px"><b>Want it at work or on data?</b> Install <b>Tailscale</b>
+(free, tailscale.com/download) on this PC and on your phone, sign in to the same account on both, then close this
+window and start Call Desk again - a second code that works anywhere will appear here.</p></div>
+<h2 style="font-size:16px">Home Wi-Fi only</h2>
+<ol><li>Put your phone on the <b>same Wi-Fi</b> as this PC.</li>
+<li>Open the camera and scan this code, then open the link.</li>
+<li>If nothing loads: Windows may have asked to let Python on the network - choose <b>Allow</b> (private networks), then try again.</li>
+<li>In the page: iPhone Share &rarr; <b>Add to Home Screen</b>; Android menu &rarr; <b>Add to Home screen</b>.</li></ol>
+<div id="qr"></div><div class="url" id="url"></div></div>
+<div class="card"><div class="step">Change key</div><p style="margin:0;color:#c5cbd8">Close this program, delete <b>account.json</b> in this folder, and start it again.</p></div>
+</div>
+<div class="msg bad" id="err"></div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+let ENV=null;
+const HOW={demo:['No demo account yet? Sign up free at <a href="https://demo.kalshi.co" target="_blank">demo.kalshi.co</a> (it is separate from a real Kalshi account).',
+ '<a class="btn" href="https://demo.kalshi.co/account/profile" target="_blank">Open Kalshi Demo API keys page &rarr;</a> (log in if asked)',
+ 'Scroll to <b>API Keys</b> and click <b>Create New API Key</b>. Any name is fine; the default key type is fine.',
+ 'Kalshi shows a <b>Key ID</b> and a <b>private key</b>. Copy each one into the boxes below <b>before you close Kalshi\'s page</b> - Kalshi never shows the private key again.'],
+ live:['<a class="btn" href="https://kalshi.com/account/profile" target="_blank">Open Kalshi API keys page &rarr;</a> (log in if asked)',
+ 'Scroll to <b>API Keys</b> and click <b>Create New API Key</b>. Any name is fine; the default key type is fine.',
+ 'Kalshi shows a <b>Key ID</b> and a <b>private key</b>. Copy each one into the boxes below <b>before you close Kalshi\'s page</b> - Kalshi never shows the private key again.']};
+function pick(e){ENV=e;document.getElementById('bDemo').className=e=='demo'?'on':'';document.getElementById('bLive').className=e=='live'?'on':'';
+ document.getElementById('keyHow').innerHTML=HOW[e].map(x=>'<li>'+x+'</li>').join('');
+ const n=document.getElementById('envNote');n.style.display='block';n.className='msg '+(e=='live'?'bad':'ok');
+ n.textContent=e=='live'?'LIVE: every order uses real money from your Kalshi account.':'DEMO: practice with Kalshi\'s fake money. Nothing here can cost you anything.';}
+document.getElementById('kfile').addEventListener('change',ev=>{const f=ev.target.files[0];if(!f)return;const r=new FileReader();
+ r.onload=()=>{document.getElementById('kpem').value=r.result;};r.readAsText(f);});
+async function go(what){const m=document.getElementById('msg');m.className='msg';
+ if(!ENV){m.className='msg bad';m.textContent='Pick Demo or Live in step 1 first.';return;}
+ const b=document.getElementById(what=='check'?'bCheck':'bSave');const t=b.textContent;b.disabled=true;b.textContent='Checking with Kalshi...';
+ try{const r=await (await fetch('/api/'+what,{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({env:ENV,key_id:document.getElementById('kid').value,pem:document.getElementById('kpem').value})})).json();
+  m.className='msg '+(r.ok?'ok':'bad');m.textContent=r.msg;if(r.ok&&what=='save'){document.getElementById('kpem').value='';setTimeout(status,800);}}
+ catch(e){m.className='msg bad';m.textContent='This page lost touch with the program - is it still running?';}
+ b.disabled=false;b.textContent=t;}
+let drawn=false;
+async function status(){try{const s=await (await fetch('/api/status')).json();
+ const er=document.getElementById('err');if(s.error){er.className='msg bad';er.textContent=s.error;}else er.className='msg bad hide';
+ if(s.running){document.getElementById('setup').className='hide';document.getElementById('pair').className='';
+  const b=document.getElementById('envB');b.textContent=s.env=='live'?'LIVE':'DEMO';b.className='badge '+s.env;
+  if(s.pair&&!drawn&&s.pair.away){document.getElementById('awayBox').className='';document.getElementById('url2').textContent=s.pair.away;
+   try{new QRCode(document.getElementById('qr2'),{text:s.pair.away,width:220,height:220});}catch(e){}}
+  else if(s.pair&&!drawn)document.getElementById('noAway').className='';
+  if(s.pair&&!drawn){drawn=true;document.getElementById('url').textContent=s.pair.url;
+   try{new QRCode(document.getElementById('qr'),{text:s.pair.url,width:220,height:220});}catch(e){document.getElementById('qr').textContent='(QR code unavailable - type the link below into your phone)';}}
+  if(!s.pair)setTimeout(status,1500);}
+}catch(e){}}
+status();
+</script></body></html>
+"""
+
+
+# ---------------------------------------------------------------- main
+def main():
+    os.chdir(HERE)
+    sys.path.insert(0, HERE)
+    print("Call Desk")
+    a = load_account()
+    if a:
+        if start_desk(a):
+            print("  started on Kalshi %s with the saved key" % a["env"].upper())
+        else:
+            print("  couldn't start with the saved key: %s" % STATE["error"])
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", SETUP_PORT), make_handler())
+    except OSError:
+        print("  Call Desk already seems to be running - opening its page.")
+        webbrowser.open("http://127.0.0.1:%d/" % SETUP_PORT)
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    if os.path.exists(os.path.join(HERE, "version.json")):
+        try:
+            import updater
+            v = (updater.read_json(os.path.join(HERE, "version.json"), {}) or {}).get("version")
+            print("  version %s - updates are checked automatically (Settings > Updates in the app)" % v)
+            threading.Thread(target=updater.loop, args=(HERE,), kwargs={"say": print}, daemon=True, name="updater").start()
+        except Exception as e:
+            print("  updates are off: %s" % str(e)[:100])
+    url = "http://127.0.0.1:%d/" % SETUP_PORT
+    print("  setup page: %s  (open on this PC)" % url)
+    print("  keep this window open while you trade; close it to stop the desk")
+    if not os.environ.get("CD_NOBROWSER"):
+        webbrowser.open(url)
+    while True:
+        time.sleep(3600)
+
+
+# ---------------------------------------------------------------- self-test
+def selftest():
+    import tempfile
+    import urllib.request
+    import urllib.error
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives import serialization
+    ok = [0, 0]
+
+    def chk(name, cond):
+        ok[0 if cond else 1] += 1
+        print("  %s %s" % ("PASS" if cond else "FAIL", name))
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                            serialization.NoEncryption())
+
+    import types
+    kt = types.SimpleNamespace(BASE="https://api.elections.kalshi.com", KEY_ID="OWNER", NTFY_ALERTS="topic",
+                               NTFY_DATA="x", calls=[], load_key=lambda: "owner key")
+
+    def _call(pk, m, route, body=None, query=""):
+        kt.calls.append((kt.BASE, kt.KEY_ID, m, route))
+        if kt.KEY_ID == "bad-key-id-000":
+            raise RuntimeError("401 unauthorized")
+        return {"balance": 123456}
+    kt.call = _call
+    kt.public = lambda route: {"markets": [{"ticker": "KXBTC15M-X"}]} if kt.BASE == BASES["live"] else {"markets": []}
+    KT = kt
+    r = check("demo", "abcd-1234-efgh", pem, kt=kt)
+    chk("check: signs one balance read on DEMO with the key ID typed in", r["ok"] and KT.calls[-1] ==
+        (BASES["demo"], "abcd-1234-efgh", "GET", "/portfolio/balance") and r["balance"] == 1234.56)
+    chk("check: says plainly when demo has no 15-minute BTC markets", "no open 15-minute BTC markets" in r["msg"])
+    chk("check: puts kalshi_trade back afterwards while nothing is running",
+        kt.BASE == "https://api.elections.kalshi.com" and kt.KEY_ID == "OWNER" and kt.load_key() == "owner key")
+    r = check("live", "abcd-1234-efgh", pem, kt=kt)
+    chk("check: LIVE uses Kalshi's real site and finds markets", KT.calls[-1][0] == BASES["live"] and r["markets"] == 1)
+    chk("check: a key Kalshi refuses -> a plain message", not check("demo", "bad-key-id-000", pem, kt=kt)["ok"])
+    chk("check: not a key file -> says what came through", "private key" in check("demo", "abcd-1234-efgh", b"hello", kt=kt)["msg"]
+        and "5 characters" in check("demo", "abcd-1234-efgh", b"hello", kt=kt)["msg"])
+    one_line = pem.decode().replace("\n", " ").encode()
+    chk("a key pasted as ONE line (browser lost the line breaks) still reads", check("demo", "abcd-1234-efgh", one_line, kt=kt)["ok"])
+    body = "".join(pem.decode().strip().splitlines()[1:-1]).encode()
+    chk("just the key body without the BEGIN/END lines still reads", check("demo", "abcd-1234-efgh", body, kt=kt)["ok"])
+    chk("quoted, with literal \\n (copied from JSON) still reads",
+        check("demo", "abcd-1234-efgh", ('"' + pem.decode().replace("\n", "\\n") + '"').encode(), kt=kt)["ok"])
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+    ek = Ed25519PrivateKey.generate()
+    epem = ek.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    chk("an Ed25519 key reads", check("demo", "abcd-1234-efgh", epem, kt=kt)["ok"])
+    import types as _t
+    kt2 = _t.SimpleNamespace(BASE="", KEY_ID="", load_key=None, sign=None)
+    point_at(kt2, "demo", "k", read_key(epem))
+    sig = base64.b64decode(kt2.sign(read_key(epem), "123", "GET", "/trade-api/v2/portfolio/balance"))
+    try:
+        ek.public_key().verify(sig, b"123GET/trade-api/v2/portfolio/balance")
+        good = True
+    except Exception:
+        good = False
+    chk("... and signs Kalshi's way for Ed25519 (timestamp+method+path)", good)
+    chk("check: no Demo/Live picked -> asks for it", not check(None, "abcd-1234", pem, kt=kt)["ok"])
+    d = tempfile.mkdtemp()
+    how = save_account("demo", "abcd-1234-efgh", pem, d)
+    a = load_account(d)
+    raw = open(os.path.join(d, ACCOUNT)).read()
+    chk("save: account.json holds the key ID and an encoded blob, not the PEM text",
+        a["key_id"] == "abcd-1234-efgh" and "BEGIN" not in raw and unprotect(a["blob"], a["how"]) == pem)
+    started = []
+    STATE.update(running=False, env=None, error=None)
+    chk("start: unlocks the key, aims kalshi_trade at DEMO, silences push alerts",
+        start_desk(a, d, kt=kt, starter=lambda: started.append(1)) and started == [1] and kt.BASE == BASES["demo"]
+        and kt.KEY_ID == "abcd-1234-efgh" and kt.NTFY_ALERTS == "" and kt.NTFY_DATA == ""
+        and kt.load_key().private_numbers() == key.private_numbers())
+    c = json.load(open(os.path.join(d, "config.json")))
+    chk("start: writes config.json with the desk on, the app on port %d" % APP_PORT,
+        c["CALL_ENABLED"] is True and c["APP_PORT"] == APP_PORT and c["APP_BIND"] == "0.0.0.0")
+    with open(os.path.join(d, "app_config.json"), "w") as f:
+        json.dump({"token": "tok_abc"}, f)
+    class Out:
+        stdout = "100.101.7.42\n"
+    chk("Tailscale address read from the Tailscale program", tailscale_ip(run=lambda *a, **k: Out()) == "100.101.7.42")
+    chk("Tailscale: only 100.64-100.127 addresses count", in_tailnet("100.64.0.1") and in_tailnet("100.127.9.9")
+        and not in_tailnet("100.10.0.1") and not in_tailnet("192.168.1.5"))
+
+    def nots(*a, **k):
+        raise OSError("not installed")
+    chk("no Tailscale -> none (no crash)", tailscale_ip(run=nots) in (None,) or in_tailnet(tailscale_ip(run=nots)))
+    p = pairing(d)
+    chk("pairing: the phone link carries this PC's address, the app port and the token",
+        p["url"].startswith("http://") and p["url"].endswith(":%d/?t=tok_abc" % APP_PORT))
+    # the setup page, over HTTP
+    STATE.update(running=False, env=None, error=None)
+    d2 = tempfile.mkdtemp()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(d2, checker=lambda e, k, p: check(e, k, p, kt=kt),
+                                                            starter=lambda: None))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % srv.server_address[1]
+
+    def post(path, body):
+        rq = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        return json.loads(urllib.request.urlopen(rq, timeout=5).read())
+    html = urllib.request.urlopen(base + "/", timeout=5).read().decode()
+    chk("page: serves the setup page (Demo/Live, key ID, key file)", "Demo (fake money)" in html and 'id="kfile"' in html)
+    s = json.loads(urllib.request.urlopen(base + "/api/status", timeout=5).read())
+    chk("status: nothing saved, not running", s["saved"] is False and s["running"] is False)
+    r = post("/api/save", {"env": "demo", "key_id": "bad-key-id-000", "pem": pem.decode()})
+    chk("save with a refused key -> not saved", not r["ok"] and not os.path.exists(os.path.join(d2, ACCOUNT)))
+    r = post("/api/save", {"env": "demo", "key_id": "abcd-1234-efgh", "pem": pem.decode()})
+    chk("save with a good key -> saved and started", r["ok"] and os.path.exists(os.path.join(d2, ACCOUNT)) and STATE["running"])
+    r = post("/api/save", {"env": "live", "key_id": "abcd-1234-efgh", "pem": pem.decode()})
+    chk("a second save while running -> refused with how to change the key", not r["ok"] and "account.json" in r["msg"])
+    s = json.loads(urllib.request.urlopen(base + "/api/status", timeout=5).read())
+    chk("status: running on DEMO, no key in the answer", s["running"] and s["env"] == "demo" and "BEGIN" not in json.dumps(s)
+        and "abcd" not in json.dumps(s))
+    rq = urllib.request.Request(base + "/api/status", headers={"Host": "evil.example.com"})
+    try:
+        urllib.request.urlopen(rq, timeout=5)
+        code = 200
+    except urllib.error.HTTPError as e:
+        code = e.code
+    chk("setup refuses a request that isn't addressed to this PC (403)", code == 403)
+    srv.shutdown()
+    STATE.update(running=False, env=None, error=None)
+    print("calldesk self-test: %d passed, %d failed" % tuple(ok))
+    return ok[1] == 0
+
+
+if __name__ == "__main__":
+    if "--test" in sys.argv:
+        import urllib.error  # noqa: F401
+        sys.exit(0 if selftest() else 1)
+    main()
