@@ -949,10 +949,12 @@ async function fillPaper() {
     <div class="dim">Practice with play money on Kalshi's live prices and fees. Nothing goes to Kalshi while it's on.</div>
     <div class="srow" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
       <span>Paper trading</span>
-      <button class="${p.on ? "orange" : "off"}" style="min-width:76px" onclick="paperSet({on: ${!p.on}})">${p.on ? "ON" : "OFF"}</button></div>
+      <button class="${p.on ? "orange" : "off"}" style="min-width:76px" onclick="paperSet(${p.on} ? {on: false} : {on: true, budget: $('pBudget').value})">${p.on ? "ON" : "OFF"}</button></div>
     <div class="row"><span style="align-self:center;white-space:nowrap">Budget $</span>
       <input id="pBudget" inputmode="decimal" value="${p.budget}" style="text-align:right">
-      <button onclick="paperSet({budget: $('pBudget').value, reset: ${p.on}})">${p.on ? "Reset" : "Set"}</button></div>
+      <button onclick="paperSet({budget: $('pBudget').value, reset: ${p.on}})">${p.on ? "Start over" : "Set"}</button></div>
+    <div class="dim" style="font-size:12px">${p.on ? "To change the budget: type it, then Start over (tap twice) - that clears your paper trades."
+      : "Type a budget, then turn it ON."}</div>
     ${p.on || p.trades ? `<div>Balance <b>${usd(p.cash)}</b>${p.in_trades ? ` + ${usd(p.in_trades)} in trades` : ""} ·
       <b class="${p.pnl >= 0 ? "pos" : "neg"}">${money(p.pnl)}</b> since the start</div>
       <div class="dim">${p.trades} trade${p.trades === 1 ? "" : "s"} closed · ${p.won} won</div>` : ""}
@@ -985,7 +987,7 @@ async function mgReset() {
 }
 let PRARM = 0;
 async function paperSet(b) {
-  if (b.reset && Date.now() - PRARM > 4000) { PRARM = Date.now(); banner("refused", "TAP RESET AGAIN", ["Starts paper trading over with this budget"]); return; }
+  if (b.reset && Date.now() - PRARM > 4000) { PRARM = Date.now(); banner("refused", "TAP START OVER AGAIN", ["Clears your paper trades and starts again with this budget"]); return; }
   PRARM = 0;
   let j; try { j = await api("/api/paper", b); } catch (e) { return; }
   banner(j.status === "confirmed" ? "confirmed" : "refused", j.msg || "");
