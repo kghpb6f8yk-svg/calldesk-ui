@@ -1,0 +1,1141 @@
+"""call_desk.py - the CALL desk: a small window on the PC for the CALL system.
+
+Asked for 2026-12-01 15:43 (the owner): "a desktop version of a flip and call
+system. Specifically the call system. I'd like to be able to input the amount of
+money I'd like to spend and what price I'd like the resting order to be placed.
+The bot can check every few seconds for my input and it should say confirmed
+whenever it's registered. It will also need a cancel button."
+
+What it does:
+  * UP / DOWN, then up to THREE rows of $ to spend + resting price in cents ->
+    SEND CALL. One row is a plain CALL; two or three rows are your own ladder
+    (12-01 17:33: "give me 3 spend and price options. Effectively allowing me to
+    place a ladder of my own"), all on the same side in the same window, the
+    $ limit counting the total
+  * each order row has an optional "Cash out (c)" box (12-02 09:38: "Add a take
+    profit to the call desk. So for each order when I place a call I can set a
+    cash out price"): once our side's bid reaches it, the bot pulls that order's
+    resting buy and sells what it holds (never under that price). Blank = no TP
+  * CANCEL / CASH OUT (12-01 17:31: "I want my cancel call button to also act as a
+    cash out button if I'm in an active order") pulls every resting order and, if
+    the CALL holds contracts while its window is still open, sells them at the bid
+  * FLIP $ (asks "are you sure" first) flips the account's position in the
+    CURRENT window so the other side nets +$X - same as FLIP from the phone
+  * INSURANCE: ON / OFF (12-02 08:29: "an insurance toggle button for the call
+    desk") shows whether Insurance (takeprofit.py) is on, read from config.json
+    TP_ENABLED; clicking sends INSURANCE OFF / ON and the bot flips the setting
+  * REVERSALS: ON / OFF beside it. 12-04 (the owner, as on the phone): it means ONLY the reversal
+    bet after Insurance - when Insurance sells a winner, a share of that sale's profit buys the
+    other side (config.json TP_REVERSE_PCT). OFF sets it to 0 and remembers the %; ON (asks
+    first - real money) puts that % back (20% if nothing was remembered). It never touches the
+    6 PM reversal, the morning reversal or any other reversal strategy.
+  * an UPDATE button after each row's Cash out box (12-02 14:06: "a live update button where I
+    can remove the take profit or lower it"; 12-04: same as the phone): if the row's $ and price
+    still match the working order, it sends just the cash out - CALL TP <order> <price>, or
+    CALL TP <order> OFF when the box is blank. If the price or $ changed, it moves the order
+    itself - CALL SET <order> <price> $<dollars> TP<x>|TP OFF (the bot cancels the resting bid,
+    keeps what already filled and rests the rest at the new price, inside the CALL limits)
+  * next to each row's Cash out box: the projected profit if that cash out is hit
+    (12-02 10:37: "When you put in the price and the cashout price: have it show a
+    projected profit right next to it") - the bot's own sizing, paying the Kalshi
+    taker fee on the buy and on the sale (a resting fill pays no fee, so it can do a
+    little better)
+  * a panel on the right with the last 15 BTC windows (12-02 10:10: "show the last 15"; 12-02 10:03: "the results of
+    the last 10 windows. Keep it simple. The time, a green arrow if it ended up and
+    a red arrow if it ended down, and lastly the amount above or below the strike
+    it finished"), newest on top, from brti_windows.csv (Kalshi's settle average
+    minus the strike), re-read every 5 s
+  * under the windows: Day High / Day Low (12-02 11:11: "Day High and the highest number
+    bitcoin reached today and Day Low with the lowest number it reached today") - the
+    BTC price since local midnight, from spot_log.csv (the main bot logs it every few
+    seconds), re-read every 30 s
+  * the version is in the title bar; a window taller than the screen gets a scroll bar
+    (12-02 11:26: Michael's desk showed no FLIP / Insurance / Reversals - the bottom rows
+    were off his screen or an old copy was running)
+  * beside "Working now:" the CALL desk's P&L and win rate (12-02 11:54 / 11:58: "I just need
+    a P&L specifically for the call desk"; 12:01: from Kalshi itself): read from
+    call_pnl.json, which the bot fills from the account's REAL fills in every window a CALL
+    bought in since the desk went live (12-01 15:50 CT) - cash-outs, take profits and
+    windows held to settlement alike. Only TODAY's windows (12-02 12:26: "Update the P&L to
+    only show the current days work") - those that opened since the PC's local midnight.
+    Re-read every 5 s
+  * between Day High and Day Low a small strip (12-02 14:21): a green line for the day's high,
+    a red line for the day's low, and a dot in the middle at the current price, with a faint
+    trail of its last 10 minutes to its left. Re-read every 5 s
+  * shows CONFIRMED / REFUSED with the bot's own answer, and the CALL that is
+    working right now (read from call_state.json)
+
+How: it writes ONE command to call_desk.json. The CALL listener inside the bot
+(call.py) checks that file every second and answers in call_desk_status.json.
+It uses the SAME rules as a phone CALL: the CALL is for the NEXT 15-minute
+window, CALL_MAX_DOLLARS caps it, the 15-minute bots follow it, and if the
+price is already at or under yours when the window opens it buys at once,
+otherwise the order rests at your price until the window closes.
+
+This window places nothing itself, holds no key and opens no connection - it
+only writes and reads files in this folder.
+
+Run:  call_desk.bat (double-click)     python call_desk.py --test (self-check)
+"""
+import json
+import math
+import os
+import sys
+import time
+import uuid
+
+VERSION = "2026-12-02j"
+HERE = os.path.dirname(os.path.abspath(__file__))
+DESK = os.path.join(HERE, "call_desk.json")
+DESK_STATUS = os.path.join(HERE, "call_desk_status.json")
+CALL_STATE = os.path.join(HERE, "call_state.json")
+WINDOWS = os.path.join(HERE, "brti_windows.csv")
+SPOT = os.path.join(HERE, "spot_log.csv")
+CALL_PNL = os.path.join(HERE, "call_pnl.json")
+SHOW_WINDOWS = 15
+CONFIG = os.path.join(HERE, "config.json")
+PERIOD = 900
+ANSWER_WAIT = 15          # s before "no answer yet" is shown
+MAX_AGE = 120             # the bot ignores commands older than this
+
+
+# ---------------------------------------------------------------- logic (tested)
+def money(txt):
+    """'$10', '10', '10.50' -> 10.5 or None."""
+    try:
+        v = float(str(txt).strip().replace("$", "").replace(",", ""))
+    except ValueError:
+        return None
+    return round(v, 2) if v > 0 else None
+
+
+def cents(txt):
+    """'40', '40c', '.40', '0.40', '40¢' -> 40, or None if not 1-99c."""
+    s = str(txt).strip().lower().rstrip("c").rstrip("¢").strip()
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    if v < 1:
+        v = v * 100
+    v = int(round(v))
+    return v if 1 <= v <= 99 else None
+
+
+def max_dollars(path=None):
+    try:
+        with open(path or CONFIG) as f:
+            return float(json.load(f).get("CALL_MAX_DOLLARS", 25.0))
+    except Exception:
+        return 25.0
+
+
+def max_order(path=None):
+    """CALL_MAX_ORDER_DOLLARS: the most one row may spend (12-01 17:55 the owner:
+    "Reduce our max to $15 or $5 per order"). None = no per-row limit."""
+    try:
+        with open(path or CONFIG) as f:
+            v = json.load(f).get("CALL_MAX_ORDER_DOLLARS")
+        return float(v) if v not in (None, "", 0) else None
+    except Exception:
+        return None
+
+
+def insurance_state(path=None):
+    """True / False from config.json TP_ENABLED; None if it can't be read."""
+    try:
+        with open(path or CONFIG) as f:
+            v = json.load(f).get("TP_ENABLED")
+        return v if isinstance(v, bool) else None
+    except Exception:
+        return None
+
+
+def insurance_command(state):
+    """What clicking the button sends: the opposite of what config says now."""
+    if state is None:
+        return None
+    return "INSURANCE OFF" if state else "INSURANCE ON"
+
+
+def reversal_state(path=None):
+    """The reversal bet after Insurance: True if TP_REVERSE_PCT > 0, False if 0, None if config
+    can't be read or has no TP_REVERSE_PCT."""
+    try:
+        with open(path or CONFIG) as f:
+            c = json.load(f)
+        if "TP_REVERSE_PCT" not in c:
+            return None
+        return float(c.get("TP_REVERSE_PCT") or 0) > 0
+    except Exception:
+        return None
+
+
+def set_reversal(on, here=None):
+    """Flip the reversal bet exactly as the phone does (app_server.set_reversal: config.json is
+    edited in place, OFF remembers the % in rev_bet_memory.json). Returns (status, [messages])."""
+    try:
+        import app_server
+    except Exception as e:
+        return "refused", ["app_server.py isn't beside call_desk.py (%s)" % str(e)[:60]]
+    return app_server.set_reversal(here or HERE, bool(on))
+
+
+def working_legs(path=None, now=None):
+    """The legs of the BTC CALL working now (not cancelled, cashed out or settled) from
+    call_state.json, or [] when none - what the UPDATE button compares a row with."""
+    now = now if now is not None else time.time()
+    try:
+        with open(path or CALL_STATE) as f:
+            st = json.load(f) or {}
+    except Exception:
+        return []
+    for c in [st.get("call")] + list(st.get("riding") or []):
+        if c and not c.get("settled") and float(c.get("close") or 0) > now and (c.get("coin") or "BTC") == "BTC":
+            if c.get("cancelled") or c.get("cashed"):
+                return []
+            return list(c.get("legs") or [])
+    return []
+
+
+def kfee(n, p):
+    """Kalshi taker fee, as the bot charges it."""
+    return math.ceil(0.07 * n * p * (1.0 - p) * 100 - 1e-9) / 100.0
+
+
+def contracts(price, dollars):
+    """What the bot buys for $dollars at price (fee included) - call.py's size()."""
+    if price <= 0:
+        return 0
+    n = int(dollars / price)
+    while n > 0 and n * price + kfee(n, price) > dollars + 1e-9:
+        n -= 1
+    return n
+
+
+def projected(dollars_txt, price_txt, cashout_txt):
+    """(contracts, profit $) if this row fills and sells at its cash out; None if the row is not
+    complete or not valid."""
+    d, c, t = money(dollars_txt), cents(price_txt), cents(cashout_txt)
+    if d is None or c is None or t is None or t <= c:
+        return None
+    p, tp = c / 100.0, t / 100.0
+    n = contracts(p, d)
+    if n < 1:
+        return None
+    return n, round(n * tp - kfee(n, tp) - (n * p + kfee(n, p)), 2)
+
+
+def fit_height(content_h, screen_h, margin=90):
+    """(window height, needs a scroll bar): the whole content when it fits the screen less a
+    margin for the taskbar and title bar, else the screen's usable height."""
+    room = max(300, int(screen_h) - margin)
+    return (int(content_h), False) if content_h <= room else (room, True)
+
+
+def last_windows(path=None, k=SHOW_WINDOWS):
+    """The last k settled windows, newest first: [(close_ts, "yes"/"no", settle - strike), ...].
+    Reads only the end of the file. Settle = Kalshi's average when logged, else ours."""
+    import csv
+    path = path or WINDOWS
+    try:
+        with open(path, "rb") as f:
+            head = f.readline().decode("utf-8", "replace")
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 400 * (k + 5)))
+            tail = f.read().decode("utf-8", "replace")
+    except Exception:
+        return []
+    lines = tail.splitlines()
+    if size > 400 * (k + 5):
+        lines = lines[1:]                                 # the first one may be cut
+    rows = list(csv.DictReader([head] + [x for x in lines if x.strip() and x != head.strip()]))
+    out, seen = [], set()
+    for r in reversed(rows):
+        try:
+            res = (r.get("result") or "").strip().lower()
+            ts = int(float(r["close_ts"]))
+            strike = float(r["strike"])
+        except Exception:
+            continue
+        try:
+            diff = round(float(r.get("k_settle_avg") or r.get("our_settle_avg")) - strike, 2)
+        except (TypeError, ValueError):
+            diff = None                                   # result known, settle value not: arrow only
+        if res not in ("yes", "no") or ts in seen:
+            continue
+        seen.add(ts)
+        out.append((ts, res, diff))
+    # newest first BY TIME: a window filled in late (12-02 14:35, the logger's backfill after a
+    # restart) sits after newer rows in the file
+    return sorted(out, key=lambda x: -x[0])[:k]
+
+
+def call_record(path=None, now=None):
+    """(windows won, windows traded, total P&L $) TODAY from call_pnl.json (the bot's book of
+    real Kalshi fills): windows that opened since local midnight. None if not written yet."""
+    start = midnight(now if now is not None else time.time())
+    try:
+        with open(path or CALL_PNL) as f:
+            ws = [w for w in ((json.load(f) or {}).get("windows") or {}).values()
+                  if w.get("fills") and float(w.get("close") or 0) - PERIOD >= start]
+    except Exception:
+        return None
+    return (sum(1 for w in ws if float(w.get("pnl") or 0) > 0), len(ws),
+            round(sum(float(w.get("pnl") or 0) for w in ws), 2))
+
+
+def record_text(rec):
+    """'Today +$15.99   Won 9 of 10 (90%)'."""
+    if rec is None:
+        return "Today: reading Kalshi..."
+    if not rec[1]:
+        return "Today: no CALLs settled yet"
+    won, n, pnl = rec
+    return "Today %s$%.2f   Won %d of %d (%d%%)" % ("+" if pnl >= 0 else "-", abs(pnl), won, n, round(100.0 * won / n))
+
+
+def midnight(now):
+    """Local midnight (the PC's clock) at or before `now`."""
+    t = time.localtime(now)
+    return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def day_range(path=None, now=None):
+    """(high, low) of BTC since local midnight from spot_log.csv (ts,px); None if no price yet today."""
+    now = now if now is not None else time.time()
+    start = midnight(now)
+    hi = lo = None
+    try:
+        with open(path or SPOT) as f:
+            for line in f:
+                parts = line.strip().split(",")
+                if len(parts) < 2:
+                    continue
+                try:
+                    ts, px = float(parts[0]), float(parts[1])
+                except ValueError:
+                    continue                              # the header
+                if ts < start or ts > now + 60 or px <= 0:
+                    continue
+                hi = px if hi is None or px > hi else hi
+                lo = px if lo is None or px < lo else lo
+    except Exception:
+        return None
+    return None if hi is None else (hi, lo)
+
+
+TRAIL_SECS = 600            # the trail left of the dot: the last 10 minutes
+TRACK_H = 56               # px - the strip between Day High and Day Low
+TRACK_PAD = 6              # px - the dot's centre never sits on the lines
+
+
+def day_track(path=None, now=None, trail=TRAIL_SECS):
+    """(high, low, last price, [(ts, px) of the last `trail` s]) since local midnight from
+    spot_log.csv; None if there is no price today yet."""
+    now = now if now is not None else time.time()
+    start = midnight(now)
+    hi = lo = last = None
+    tail = []
+    try:
+        with open(path or SPOT) as f:
+            for line in f:
+                parts = line.strip().split(",")
+                if len(parts) < 2:
+                    continue
+                try:
+                    ts, px = float(parts[0]), float(parts[1])
+                except ValueError:
+                    continue
+                if ts < start or ts > now + 60 or px <= 0:
+                    continue
+                hi = px if hi is None or px > hi else hi
+                lo = px if lo is None or px < lo else lo
+                last = px
+                if ts >= now - trail:
+                    tail.append((ts, px))
+    except Exception:
+        return None
+    return None if hi is None else (hi, lo, last, tail)
+
+
+def track_y(px, hi, lo, h=TRACK_H, pad=TRACK_PAD):
+    """Pixel row in the strip: the high at the top (pad), the low at the bottom (h - pad)."""
+    if hi <= lo:
+        return h / 2.0
+    f = (hi - px) / (hi - lo)
+    return pad + max(0.0, min(1.0, f)) * (h - 2 * pad)
+
+
+def window_line(ts, res, diff):
+    """('10:45-11:00', arrow, color, '+$320.76')."""
+    return ("%s-%s" % (hhmm(ts - PERIOD)[:-2], hhmm(ts)[:-2]), "\u25b2" if res == "yes" else "\u25bc",
+            "#1e8e3e" if res == "yes" else "#c5221f",
+            "" if diff is None else ("+$%.2f" if diff >= 0 else "-$%.2f") % abs(diff))
+
+
+def answer_banner(status, what):
+    """(status bar text, colour) for the bot's answer. 12-02 12:29: a CASH OUT that sold
+    nothing used to show a green CONFIRMED."""
+    if status == "confirmed":
+        return "CONFIRMED - %s" % what.upper(), "#1e8e3e"
+    if status == "not_sold":
+        return "NOT SOLD - still holding, riding to settlement", "#c5221f"
+    if status == "partly_sold":
+        return "PARTLY SOLD - the rest rides to settlement", "#e37400"
+    if status == "expired":
+        return "NOT ACTED ON - too old by the time the bot saw it", "#c5221f"
+    return "REFUSED", "#c5221f"
+
+
+def update_text(rows, i, legs=None, per=None):
+    """The UPDATE button on row i (0-based): (command, None) or (None, why). The order number
+    is the row's place among the filled rows - how the CALL was sent (blank rows skipped).
+    legs: the working CALL's legs (working_legs()). If the row's $ or price differs from its
+    leg, the order itself is moved: CALL SET (per = the per-order $ limit)."""
+    r = rows[i]
+    if not str(r[0]).strip() and not str(r[1]).strip():
+        return None, "row %d is empty - nothing to update" % (i + 1)
+    k = sum(1 for x in rows[:i + 1] if str(x[0]).strip() or str(x[1]).strip())
+    t = str(r[2]).strip() if len(r) > 2 else ""
+    if legs is not None:
+        leg = legs[k - 1] if k - 1 < len(legs) else None
+        d, pc = money(r[0]), cents(r[1])
+        changed = (leg is None or d is None or pc is None or abs(d - float(leg.get("dollars") or 0)) > 1e-9
+                   or abs(pc / 100.0 - float(leg.get("price") or 0)) > 1e-9)
+        if changed:
+            if not legs:
+                return None, "no CALL working - use SEND CALL"
+            if k > len(legs) + 1:
+                return None, "the CALL has %d order%s - fill row %d first" % (len(legs), "" if len(legs) == 1 else "s", len(legs) + 1)
+            if d is None or d <= 0:
+                return None, "row %d: spend $ must be a number over 0" % (i + 1)
+            if pc is None:
+                return None, "row %d: price must be 1-99c" % (i + 1)
+            if per and d > per + 1e-9:
+                return None, "$%g is over the $%g per-order limit" % (d, per)
+            tp = " TP OFF"
+            if t:
+                xc = cents(t)
+                if xc is None or xc <= pc:
+                    return None, "row %d: cash out must be over the %dc price" % (i + 1, pc)
+                tp = " TP%.2f" % (xc / 100.0)
+            return "CALL SET %d %.2f $%.2f%s" % (k, pc / 100.0, d, tp), None
+    if not t:
+        return "CALL TP %d OFF" % k, None
+    c = cents(t)
+    if c is None:
+        return None, "row %d: cash out must be 1-99c" % (i + 1)
+    return "CALL TP %d %.2f" % (k, c / 100.0), None
+
+
+def call_text(side, legs):
+    """The command the bot reads - the phone format without the secret word.
+    legs: [(dollars, price_c[, tp_c]), ...] -> 'CALL UP 0.45 $10.00 TP0.80 0.40 $10.00'."""
+    out = []
+    for leg in legs:
+        d, c = leg[0], leg[1]
+        out.append("%.2f $%.2f" % (c / 100.0, d))
+        if len(leg) > 2 and leg[2]:
+            out.append("TP%.2f" % (leg[2] / 100.0))
+    return "CALL %s %s" % (side, " ".join(out))
+
+
+def check_call(side, rows, cap, per=None):
+    """rows: [(dollars_txt, price_txt[, cashout_txt])] x up to 3; blank rows are skipped.
+    per: the most one row may spend (None = no limit). (text, None) or (None, why)."""
+    if side not in ("UP", "DOWN"):
+        return None, "pick UP or DOWN"
+    legs = []
+    for i, row in enumerate(rows, 1):
+        dt, pt = row[0], row[1]
+        tt = row[2] if len(row) > 2 else ""
+        if not str(dt).strip() and not str(pt).strip():
+            if str(tt).strip():
+                return None, "row %d: a cash out price needs a $ amount and a price too" % i
+            continue
+        d = money(dt)
+        if d is None:
+            return None, "row %d: type how much to spend, e.g. 10" % i
+        c = cents(pt)
+        if c is None:
+            return None, "row %d: type the resting price in cents, 1-99 (e.g. 40)" % i
+        if c * 0.01 > d:
+            return None, "row %d: $%.2f buys no contracts at %dc" % (i, d, c)
+        if per is not None and d > per + 1e-9:
+            return None, "row %d: $%.2f is over the $%g per-order limit" % (i, d, per)
+        tp = None
+        if str(tt).strip():
+            tp = cents(tt)
+            if tp is None or tp <= c:
+                return None, "row %d: cash out must be over the %dc price, up to 99c" % (i, c)
+        legs.append((d, c, tp))
+    if not legs:
+        return None, "fill in at least one row: $ to spend and a price"
+    tot = sum(x[0] for x in legs)
+    if tot > cap + 1e-9:
+        return None, "$%.2f in total is over the $%.0f CALL limit (CALL_MAX_DOLLARS)" % (tot, cap)
+    return call_text(side, legs), None
+
+
+def next_window(now):
+    """(open, close) of the window a CALL sent now is for: the NEXT one."""
+    close = (int(now) // PERIOD + 2) * PERIOD
+    return close - PERIOD, close
+
+
+def hhmm(ts):
+    t = time.localtime(ts)
+    return time.strftime("%I:%M", t).lstrip("0") + ("am" if t.tm_hour < 12 else "pm")
+
+
+def write_command(text, path=None, now=None):
+    """Write one command atomically. Returns its id."""
+    path = path or DESK
+    did = uuid.uuid4().hex[:12]
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"id": did, "time": int(now if now is not None else time.time()), "text": text}, f)
+    os.replace(tmp, path)
+    return did
+
+
+def read_answer(did, path=None):
+    """The bot's answer to command `did`: {"status", "msgs"} or None yet."""
+    try:
+        with open(path or DESK_STATUS) as f:
+            d = json.load(f) or {}
+    except Exception:
+        return None
+    return d if d.get("id") == did else None
+
+
+def side_word(s):
+    return "UP" if s == "YES" else "DOWN" if s == "NO" else str(s)
+
+
+def describe(path=None, now=None):
+    """One line on the CALL that is working now, from call_state.json."""
+    now = now if now is not None else time.time()
+    try:
+        with open(path or CALL_STATE) as f:
+            c = (json.load(f) or {}).get("call") or {}
+    except Exception:
+        return "no CALL state yet"
+    if not c:
+        return "no CALL"
+    close = int(c.get("close") or 0)
+    legs = c.get("legs") or []
+    tpw = lambda l: (" TP%d" % int(round(float(l["tp"]) * 100))) if l.get("tp") else ""
+    if len(legs) > 1:
+        at = "ladder " + " / ".join("%dc $%g%s" % (int(round(float(l["price"]) * 100)), float(l["dollars"]), tpw(l))
+                                    for l in legs)
+    else:
+        at = "at %dc%s" % (int(round(float(c.get("price") or 0) * 100)), tpw(legs[0]) if legs else "")
+    sold = sum(int(l.get("tp_sold") or 0) for l in legs)
+    head = "%s %s, $%.2f (%s contracts) for %s-%s" % (
+        side_word(c.get("side")), at, float(c.get("dollars") or 0), c.get("n_want", "?"),
+        hhmm(close - PERIOD), hhmm(close))
+    n = int(float(c.get("n") or 0))
+    if c.get("cashed"):
+        return head + " - CASHED OUT"
+    if sold and n <= 0:
+        return head + " - all %d SOLD at take profit" % sold
+    if sold:
+        head += " (%d sold at TP)" % sold
+    if c.get("settled"):
+        return head + " - settled"
+    if c.get("cancelled"):
+        return head + " - CANCELLED" + (" (%d filled, held)" % n if n else "")
+    if now < close - PERIOD:
+        return head + " - waiting for that window to open"
+    if now >= close:
+        return head + " - window closed, %d held to settlement" % n
+    if c.get("done"):
+        return head + " - %d filled, riding to settlement" % n
+    return head + " - working: %d of %s filled%s" % (
+        n, c.get("n_want", "?"), " (%s)" % c.get("how") if c.get("how") else "")
+
+
+# ---------------------------------------------------------------- the window
+def app():
+    import tkinter as tk
+    from tkinter import messagebox
+
+    win = tk.Tk()
+    win.title("CALL desk - OverUnder  v%s" % VERSION)
+    win.attributes("-topmost", True)
+    BG, FG = "#1e1f22", "#e8e8e8"
+    win.configure(bg=BG)
+    canvas = tk.Canvas(win, bg=BG, highlightthickness=0, bd=0)
+    vbar = tk.Scrollbar(win, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=vbar.set)
+    root = tk.Frame(canvas, bg=BG, padx=14, pady=12)     # everything below is built in here
+    canvas.create_window((0, 0), window=root, anchor="nw")
+    canvas.pack(side="left", fill="both", expand=True)
+    F = ("Segoe UI", 11)
+    FB = ("Segoe UI", 11, "bold")
+
+    side = tk.StringVar(value="")
+    pend = {"id": None, "at": 0.0, "what": ""}
+
+    def lab(parent, text, **kw):
+        return tk.Label(parent, text=text, bg=BG, fg=kw.pop("fg", FG), font=kw.pop("font", F), **kw)
+
+    lab(root, "CALL for the NEXT window", font=("Segoe UI", 12, "bold")).grid(row=0, column=0, columnspan=4, sticky="w")
+    win_l = lab(root, "", fg="#9aa0a6")
+    win_l.grid(row=1, column=0, columnspan=4, sticky="w", pady=(0, 8))
+
+    up_b = tk.Button(root, text="UP", width=9, font=FB, relief="raised", command=lambda: pick("UP"))
+    dn_b = tk.Button(root, text="DOWN", width=9, font=FB, relief="raised", command=lambda: pick("DOWN"))
+    up_b.grid(row=2, column=0, columnspan=2, sticky="we", padx=(0, 4))
+    dn_b.grid(row=2, column=2, columnspan=2, sticky="we", padx=(4, 0))
+
+    def pick(s):
+        side.set(s)
+        up_b.configure(bg="#1e8e3e" if s == "UP" else "SystemButtonFace" if os.name == "nt" else "#dddddd",
+                       fg="white" if s == "UP" else "black")
+        dn_b.configure(bg="#c5221f" if s == "DOWN" else "SystemButtonFace" if os.name == "nt" else "#dddddd",
+                       fg="white" if s == "DOWN" else "black")
+
+    grid = tk.Frame(root, bg=BG)
+    grid.grid(row=3, column=0, columnspan=4, sticky="w", pady=(10, 2))
+    tk.Label(grid, text="", bg=BG).grid(row=0, column=0)
+    tk.Label(grid, text="Spend $", bg=BG, fg=FG, font=F).grid(row=0, column=1, sticky="w")
+    tk.Label(grid, text="Price (c)", bg=BG, fg=FG, font=F).grid(row=0, column=2, sticky="w", padx=(8, 0))
+    tk.Label(grid, text="Cash out (c)", bg=BG, fg=FG, font=F).grid(row=0, column=3, sticky="w", padx=(8, 0))
+    rows, projs = [], []
+    tk.Label(grid, text="Profit at cash out", bg=BG, fg=FG, font=F).grid(row=0, column=5, sticky="w", padx=(8, 0))
+    for i in range(3):
+        tk.Label(grid, text="Order %d" % (i + 1), bg=BG, fg="#9aa0a6", font=F).grid(row=i + 1, column=0,
+                                                                                  sticky="w", padx=(0, 8))
+        a = tk.Entry(grid, width=9, font=F)
+        a.grid(row=i + 1, column=1, sticky="w", pady=1)
+        p = tk.Entry(grid, width=9, font=F)
+        p.grid(row=i + 1, column=2, sticky="w", padx=(8, 0), pady=1)
+        x = tk.Entry(grid, width=9, font=F)
+        x.grid(row=i + 1, column=3, sticky="w", padx=(8, 0), pady=1)
+        tk.Button(grid, text="Update", font=("Segoe UI", 9, "bold"), bg="#3c4043", fg="white", padx=4, pady=0,
+                  command=lambda i=i: send_update(i)).grid(row=i + 1, column=4, sticky="w", padx=(6, 0))
+        pl = tk.Label(grid, text="", bg=BG, fg="#1e8e3e", font=FB, width=16, anchor="w")
+        pl.grid(row=i + 1, column=5, sticky="w", padx=(8, 0))
+        rows.append((a, p, x))
+        projs.append(pl)
+    cap_l = lab(root, "", fg="#9aa0a6")
+    cap_l.grid(row=4, column=0, columnspan=4, sticky="w")
+
+    send_b = tk.Button(root, text="SEND CALL", font=FB, bg="#1a73e8", fg="white", width=14,
+                       command=lambda: send_call())
+    cancel_b = tk.Button(root, text="CANCEL / CASH OUT", font=FB, bg="#5f6368", fg="white", width=17,
+                         command=lambda: send("CALL CASHOUT", "cancel / cash out"))
+    send_b.grid(row=5, column=0, columnspan=2, sticky="we", pady=(12, 4), padx=(0, 4))
+    cancel_b.grid(row=5, column=2, columnspan=2, sticky="we", pady=(12, 4), padx=(4, 0))
+
+    status = tk.Label(root, text="ready", bg="#2b2d31", fg=FG, font=FB, width=44, height=2,
+                      anchor="w", justify="left", wraplength=400, padx=8)
+    status.grid(row=6, column=0, columnspan=4, sticky="we", pady=(6, 4))
+    detail = lab(root, "", fg="#9aa0a6", wraplength=400, justify="left", font=("Segoe UI", 9))
+    detail.grid(row=7, column=0, columnspan=4, sticky="w")
+
+    lab(root, "Working now:", font=FB).grid(row=8, column=0, columnspan=2, sticky="w", pady=(8, 0))
+    rec_l = lab(root, "", font=FB)
+    rec_l.grid(row=8, column=2, columnspan=2, sticky="e", pady=(8, 0))
+    cur = lab(root, "", wraplength=400, justify="left")
+    cur.grid(row=9, column=0, columnspan=4, sticky="w")
+
+    tk.Frame(root, height=1, bg="#3c4043").grid(row=10, column=0, columnspan=4, sticky="we", pady=10)
+    lab(root, "FLIP this window to net $").grid(row=11, column=0, columnspan=2, sticky="w")
+    flip_e = tk.Entry(root, width=8, font=F)
+    flip_e.grid(row=11, column=2, sticky="w")
+    tk.Button(root, text="FLIP", font=FB, bg="#e37400", fg="white", width=8,
+              command=lambda: send_flip()).grid(row=11, column=3, sticky="e")
+    tk.Frame(root, height=1, bg="#3c4043").grid(row=12, column=0, columnspan=4, sticky="we", pady=10)
+    ins_b = tk.Button(root, text="INSURANCE: ...", font=FB, fg="white", bg="#5f6368",
+                      command=lambda: send_ins())
+    ins_b.grid(row=13, column=0, columnspan=2, sticky="we", padx=(0, 4))
+    rev_b = tk.Button(root, text="REVERSALS: ...", font=FB, fg="white", bg="#5f6368",
+                      command=lambda: send_rev())
+    rev_b.grid(row=13, column=2, columnspan=2, sticky="we", padx=(4, 0))
+
+    def show(text, color):
+        status.configure(text=text, bg=color)
+
+    def send(text, what):
+        try:
+            pend["id"] = write_command(text)
+        except Exception as e:
+            show("could not write the command: %s" % str(e)[:60], "#c5221f")
+            return
+        pend["at"], pend["what"] = time.time(), what
+        show("SENT - waiting for the bot to confirm...", "#8a6d00")
+        detail.configure(text=text)
+
+    def send_call():
+        text, why = check_call(side.get(), [(a.get(), p.get(), x.get()) for a, p, x in rows], max_dollars(), max_order())
+        if why:
+            show(why, "#c5221f")
+            return
+        send(text, "call")
+
+    def send_update(i):
+        t, why = update_text([(a.get(), p.get(), x.get()) for a, p, x in rows], i, working_legs(), max_order())
+        if why:
+            show(why, "#c5221f")
+            return
+        send(t, ("change order %s" if t.startswith("CALL SET") else "update order %s") % t.split()[2])
+
+    def send_flip():
+        d = money(flip_e.get())
+        if d is None:
+            show("type the $ the flip should net, e.g. 5", "#c5221f")
+            return
+        if not messagebox.askyesno("FLIP now?", "Flip the account's position in the CURRENT window "
+                                   "so the other side nets +$%.2f?\n\nThis buys at once." % d):
+            return
+        send("FLIP $%.2f" % d, "flip")
+
+    def send_ins():
+        t = insurance_command(insurance_state())
+        if not t:
+            show("can't read TP_ENABLED in config.json", "#c5221f")
+            return
+        send(t, t.lower())
+
+    def send_rev():
+        on = reversal_state()
+        if on is None:
+            show("this bot has no reversal bet (TP_REVERSE_PCT isn't in config.json)", "#c5221f")
+            return
+        if not on and not messagebox.askyesno(
+                "Reversal bet ON?", "Turn the reversal bet after Insurance back on?\n\nWhen Insurance sells "
+                "a winner, a share of its profit buys the other side - real money."):
+            return
+        st, msgs = set_reversal(not on)
+        show(("CONFIRMED - " if st == "confirmed" else "REFUSED - ") + " ".join(msgs)[:120],
+             "#1e8e3e" if st == "confirmed" else "#c5221f")
+
+    side_p = tk.Frame(root, bg="#26272b", padx=10, pady=8)
+    side_p.grid(row=0, column=4, rowspan=14, sticky="ns", padx=(14, 0))
+    tk.Label(side_p, text="Last %d windows" % SHOW_WINDOWS, bg="#26272b", fg=FG, font=FB).grid(
+        row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+    wrows = []
+    for i in range(SHOW_WINDOWS):
+        a = tk.Label(side_p, text="", bg="#26272b", fg="#9aa0a6", font=F, anchor="w")
+        b = tk.Label(side_p, text="", bg="#26272b", font=("Segoe UI", 13, "bold"))
+        c = tk.Label(side_p, text="", bg="#26272b", fg=FG, font=F, anchor="e", width=10)
+        a.grid(row=i + 1, column=0, sticky="w")
+        b.grid(row=i + 1, column=1, padx=6)
+        c.grid(row=i + 1, column=2, sticky="e")
+        wrows.append((a, b, c))
+    tk.Frame(side_p, height=1, bg="#3c4043").grid(row=SHOW_WINDOWS + 1, column=0, columnspan=3, sticky="we", pady=8)
+    tk.Label(side_p, text="Day High", bg="#26272b", fg="#9aa0a6", font=F).grid(row=SHOW_WINDOWS + 2, column=0, sticky="w")
+    tk.Label(side_p, text="Day Low", bg="#26272b", fg="#9aa0a6", font=F).grid(row=SHOW_WINDOWS + 4, column=0, sticky="w")
+    track = tk.Canvas(side_p, width=120, height=TRACK_H, bg="#26272b", highlightthickness=0, bd=0)  # widens to the panel
+    track.grid(row=SHOW_WINDOWS + 3, column=0, columnspan=3, sticky="we", pady=(2, 2))
+    hi_l = tk.Label(side_p, text="-", bg="#26272b", fg="#1e8e3e", font=FB, anchor="e")
+    lo_l = tk.Label(side_p, text="-", bg="#26272b", fg="#c5221f", font=FB, anchor="e")
+    hi_l.grid(row=SHOW_WINDOWS + 2, column=1, columnspan=2, sticky="e")
+    lo_l.grid(row=SHOW_WINDOWS + 4, column=1, columnspan=2, sticky="e")
+    wseen = {"at": 0.0, "day": 0.0}
+
+    def draw_track(r):
+        track.delete("all")
+        w = max(60, track.winfo_width())
+        track.create_line(0, 1, w, 1, fill="#1e8e3e", width=2)                       # the day's high
+        track.create_line(0, TRACK_H - 1, w, TRACK_H - 1, fill="#c5221f", width=2)  # the day's low
+        if r is None:
+            return
+        hi, lo, last, tail = r
+        mid, now = w / 2.0, time.time()
+        pts = []
+        for ts, px in tail:                                   # the trail: now at the middle, 10 min ago at the left
+            pts += [mid * (1.0 - (now - ts) / TRAIL_SECS), track_y(px, hi, lo)]
+        if len(pts) >= 4:
+            track.create_line(*pts, fill="#5f6368", width=1, smooth=True)
+        y = track_y(last, hi, lo)
+        track.create_oval(mid - 4, y - 4, mid + 4, y + 4, fill="#e8e8e8", outline="")
+
+    def show_day():
+        r = day_range()
+        hi_l.configure(text="-" if r is None else "$%s" % format(r[0], ",.2f"))
+        lo_l.configure(text="-" if r is None else "$%s" % format(r[1], ",.2f"))
+
+    def show_windows():
+        ws = last_windows()
+        for i, (a, b, c) in enumerate(wrows):
+            if i < len(ws):
+                t, arrow, color, amt = window_line(*ws[i])
+                a.configure(text=t)
+                b.configure(text=arrow, fg=color)
+                c.configure(text=amt, fg=color)
+            else:
+                a.configure(text="")
+                b.configure(text="")
+                c.configure(text="")
+
+    def tick():
+        now = time.time()
+        for (a, p, x), pl in zip(rows, projs):
+            pr = projected(a.get(), p.get(), x.get())
+            pl.configure(text="" if pr is None else "%s$%.2f (%d)" % ("+" if pr[1] >= 0 else "-", abs(pr[1]), pr[0]),
+                         fg="#1e8e3e" if pr is None or pr[1] >= 0 else "#c5221f")
+        if now - wseen.get("track", 0) >= 5:
+            wseen["track"] = now
+            try:
+                draw_track(day_track())
+            except Exception:
+                pass
+        if now - wseen["day"] >= 30:
+            wseen["day"] = now
+            try:
+                show_day()
+            except Exception:
+                pass
+        if now - wseen.get("rec", 0) >= 5:
+            wseen["rec"] = now
+            try:
+                rec = call_record()
+                rec_l.configure(text=record_text(rec),
+                                fg="#9aa0a6" if not rec or not rec[1] else ("#1e8e3e" if rec[2] >= 0 else "#c5221f"))
+            except Exception:
+                pass
+        if now - wseen["at"] >= 5:
+            wseen["at"] = now
+            try:
+                show_windows()
+            except Exception:
+                pass
+        rs = reversal_state()
+        rev_b.configure(text="REVERSALS: %s" % {True: "ON", False: "OFF", None: "?"}[rs],
+                        bg={True: "#1e8e3e", False: "#c5221f", None: "#5f6368"}[rs])
+        st = insurance_state()
+        ins_b.configure(text="INSURANCE: %s" % {True: "ON", False: "OFF", None: "?"}[st],
+                        bg={True: "#1e8e3e", False: "#c5221f", None: "#5f6368"}[st])
+        o, c = next_window(now)
+        win_l.configure(text="a CALL sent now is for %s-%s (%ds until it opens)" % (hhmm(o), hhmm(c), int(o - now)))
+        po = max_order()
+        cap_l.configure(text="row 1 alone = one order; rows 2-3 add your own ladder. Max $%.0f in total%s"
+                         % (max_dollars(), (", $%g per order" % po) if po else ""))
+        try:
+            cur.configure(text=describe())
+        except Exception as e:
+            cur.configure(text="could not read call_state.json: %s" % str(e)[:50])
+        if pend["id"]:
+            a = read_answer(pend["id"])
+            if a:
+                st = a.get("status")
+                msgs = " | ".join(a.get("msgs") or [])
+                head, color = answer_banner(st, pend["what"])
+                show(head, color)
+                detail.configure(text=msgs)
+                pend["id"] = None
+            elif now - pend["at"] > MAX_AGE:
+                show("NO ANSWER - the bot never picked it up. Is it running?", "#c5221f")
+                pend["id"] = None
+            elif now - pend["at"] > ANSWER_WAIT:
+                show("no answer yet (%ds) - is the bot running?" % (now - pend["at"]), "#8a6d00")
+        try:
+            fit()                                     # the content grew or shrank: refit the window
+        except Exception:
+            pass
+        win.after(500, tick)
+
+    win.bind("<Return>", lambda e: send_call())
+
+    size = {"wh": None}
+
+    def fit():
+        win.update_idletasks()
+        w, h = root.winfo_reqwidth(), root.winfo_reqheight()
+        if size["wh"] == (w, h):
+            return
+        size["wh"] = (w, h)
+        hh, scroll = fit_height(h, win.winfo_screenheight())
+        canvas.configure(width=w, height=hh, scrollregion=(0, 0, w, h))
+        if scroll:
+            vbar.pack(side="right", fill="y")
+            win.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
+            win.resizable(False, True)
+        else:
+            win.resizable(False, False)
+        if scroll and not size.get("placed"):            # once: top of the screen so it all fits
+            size["placed"] = True
+            win.geometry("+%d+0" % max(0, win.winfo_screenwidth() - w - 40))
+    fit()
+    tick()
+    win.mainloop()
+
+
+# ---------------------------------------------------------------- self-test
+def selftest():
+    import tempfile
+    ok = [0, 0]
+
+    def check(name, cond):
+        ok[0 if cond else 1] += 1
+        print(("  PASS " if cond else "  FAIL ") + name)
+
+    check("money: $10 / 10.5 / 0 / x", money("$10") == 10.0 and money("10.5") == 10.5
+          and money("0") is None and money("x") is None)
+    check("cents: 40, 40c, .40, 0.40, 99, 0.99 / 0, 100, x", cents("40") == 40 and cents("40c") == 40
+          and cents(".40") == 40 and cents("0.40") == 40 and cents("99") == 99 and cents("0.99") == 99
+          and cents("0") is None and cents("100") is None and cents("x") is None)
+    E = [("", "")]
+    t, why = check_call("UP", [("12", "42")] + E * 2, 50)
+    check("UP $12 at 42c -> 'CALL UP 0.42 $12.00'", t == "CALL UP 0.42 $12.00" and why is None)
+    t, why = check_call("DOWN", [("$5", ".35")] + E * 2, 50)
+    check("DOWN $5 at .35 -> 'CALL DOWN 0.35 $5.00'", t == "CALL DOWN 0.35 $5.00")
+    t, why = check_call("UP", [("10", "45"), ("10", "40"), ("5", "35")], 50)
+    check("ladder rows -> 'CALL UP 0.45 $10.00 0.40 $10.00 0.35 $5.00'",
+          t == "CALL UP 0.45 $10.00 0.40 $10.00 0.35 $5.00" and why is None)
+    t, why = check_call("UP", [("10", "45"), ("", ""), ("5", "35")], 50)
+    check("a blank middle row is skipped", t == "CALL UP 0.45 $10.00 0.35 $5.00")
+    check("ladder over the cap in TOTAL ($60 > $50) -> refused",
+          "in total" in (check_call("UP", [("30", "45"), ("30", "40")] + E, 50)[1] or ""))
+    check("a row with $ but no price -> refused", "row 2" in (check_call("UP", [("10", "45"), ("10", "")] + E, 50)[1] or ""))
+    check("no rows -> refused", check_call("UP", E * 3, 50)[1])
+    check("$5 per order: three $5 rows pass, a $6 row is refused",
+          check_call("UP", [("5", "45"), ("5", "40"), ("5", "35")], 15, 5)[0] == "CALL UP 0.45 $5.00 0.40 $5.00 0.35 $5.00"
+          and "per-order" in (check_call("UP", [("6", "45")], 15, 5)[1] or ""))
+    import tempfile as _tf
+    d0 = _tf.mkdtemp()
+    cfg2 = os.path.join(d0, "c2.json")
+    with open(cfg2, "w") as f:
+        json.dump({"CALL_MAX_DOLLARS": 15, "CALL_MAX_ORDER_DOLLARS": 5}, f)
+    check("limits read from config: $15 total, $5 per order", max_dollars(cfg2) == 15 and max_order(cfg2) == 5
+          and max_order(os.path.join(d0, "none.json")) is None)
+    check("no side picked -> refused", check_call("", [("10", "40")], 50)[1])
+    check("over the cap -> refused locally", "limit" in (check_call("UP", [("60", "40")], 50)[1] or ""))
+    check("bad price -> refused", check_call("UP", [("10", "150")], 50)[1])
+    check("bad amount -> refused", check_call("UP", [("abc", "40")], 50)[1])
+    w0 = 1796160000 // PERIOD * PERIOD
+    o, c = next_window(w0 + 300)                  # 5 min into a window
+    check("CALL is for the NEXT window", o == w0 + PERIOD and c == w0 + 2 * PERIOD)
+    d = tempfile.mkdtemp()
+    p, sp, cp = os.path.join(d, "desk.json"), os.path.join(d, "st.json"), os.path.join(d, "call_state.json")
+    did = write_command("CALL UP 0.40 $10.00", p, now=123)
+    with open(p) as f:
+        w = json.load(f)
+    check("command file: id, time, text", w == {"id": did, "time": 123, "text": "CALL UP 0.40 $10.00"})
+    check("no answer file -> None", read_answer(did, sp) is None)
+    with open(sp, "w") as f:
+        json.dump({"id": "other", "status": "confirmed", "msgs": []}, f)
+    check("answer for another id -> None", read_answer(did, sp) is None)
+    with open(sp, "w") as f:
+        json.dump({"id": did, "status": "confirmed", "msgs": ["CALL taken"]}, f)
+    check("answer for this id -> read", (read_answer(did, sp) or {}).get("status") == "confirmed")
+    with open(sp, "w") as f:
+        f.write('{"id": "')
+    check("half-written answer -> None, no crash", read_answer(did, sp) is None)
+    cl = 1796161800
+    with open(cp, "w") as f:
+        json.dump({"call": {"close": cl, "side": "YES", "price": 0.4, "dollars": 10, "n_want": 24, "n": 0}}, f)
+    check("describe: waiting", "waiting" in describe(cp, now=cl - PERIOD - 60) and "UP at 40c" in describe(cp, now=0))
+    with open(cp, "w") as f:
+        json.dump({"call": {"close": cl, "side": "NO", "price": 0.4, "dollars": 10, "n_want": 24, "n": 10}}, f)
+    check("describe: working 10 of 24", "working: 10 of 24" in describe(cp, now=cl - 300)
+          and "DOWN" in describe(cp, now=cl - 300))
+    with open(cp, "w") as f:
+        json.dump({"call": {"close": cl, "side": "NO", "price": 0.4, "dollars": 10, "n_want": 24, "n": 3,
+                            "cancelled": True}}, f)
+    check("describe: cancelled, 3 held", "CANCELLED (3 filled, held)" in describe(cp, now=cl - 300))
+    check("describe: no file", describe(os.path.join(d, "none.json")) == "no CALL state yet")
+    with open(cp, "w") as f:
+        json.dump({"call": {"close": cl, "side": "YES", "price": 0.45, "dollars": 25, "n_want": 50, "n": 10,
+                            "legs": [{"price": 0.45, "dollars": 10}, {"price": 0.40, "dollars": 10},
+                                     {"price": 0.35, "dollars": 5}]}}, f)
+    check("describe: ladder 45c $10 / 40c $10 / 35c $5", "ladder 45c $10 / 40c $10 / 35c $5" in describe(cp, now=cl - 300))
+    with open(cp, "w") as f:
+        json.dump({"call": {"close": cl, "side": "YES", "price": 0.45, "dollars": 10, "n_want": 20, "n": 20,
+                            "cancelled": True, "settled": True, "cashed": True}}, f)
+    check("describe: cashed out", "CASHED OUT" in describe(cp, now=cl - 300))
+    ip = os.path.join(d, "ins.json")
+    with open(ip, "w") as f:
+        json.dump({"TP_ENABLED": True}, f)
+    check("insurance on -> button sends INSURANCE OFF", insurance_state(ip) is True
+          and insurance_command(insurance_state(ip)) == "INSURANCE OFF")
+    with open(ip, "w") as f:
+        json.dump({"TP_ENABLED": False}, f)
+    check("insurance off -> button sends INSURANCE ON", insurance_state(ip) is False
+          and insurance_command(insurance_state(ip)) == "INSURANCE ON")
+    with open(ip, "w") as f:
+        json.dump({"CALL_ENABLED": True}, f)
+    check("no TP_ENABLED -> ? and nothing sent", insurance_state(ip) is None and insurance_command(None) is None)
+    with open(ip, "w") as f:
+        f.write('{"TP_ENABLED": tr')
+    check("half-written config -> ?", insurance_state(ip) is None)
+    # 12-04: REVERSALS = the reversal bet after Insurance only (TP_REVERSE_PCT), like the phone
+    with open(ip, "w") as f:
+        json.dump({"REVERSAL_ENABLED": True, "DOWN_ENABLED": True, "TP_REVERSE_PCT": 0.0}, f)
+    check("reversal bet 0 -> OFF, even with the 6 PM / morning reversals on", reversal_state(ip) is False)
+    with open(ip, "w") as f:
+        json.dump({"REVERSAL_ENABLED": False, "TP_REVERSE_PCT": 0.2}, f)
+    check("reversal bet 20% -> ON", reversal_state(ip) is True)
+    with open(ip, "w") as f:
+        json.dump({"TP_ENABLED": True, "REVERSAL_ENABLED": True}, f)
+    check("no TP_REVERSE_PCT -> ? (the old reversal switches don't count)", reversal_state(ip) is None)
+    if os.path.exists(os.path.join(HERE, "app_server.py")):
+        dd = tempfile.mkdtemp()
+        cfgp = os.path.join(dd, "config.json")
+        with open(cfgp, "w") as f:
+            f.write('{\n  "REVERSAL_ENABLED": true,\n  "TP_REVERSE_PCT": 0.25,\n  "TP_ENABLED": true\n}\n')
+        st1, _ = set_reversal(False, dd)
+        c1 = json.load(open(cfgp))
+        st2, _ = set_reversal(True, dd)
+        c2 = json.load(open(cfgp))
+        check("button OFF -> TP_REVERSE_PCT 0 (6 PM reversal untouched); ON -> back to the remembered 25%",
+              st1 == "confirmed" and c1["TP_REVERSE_PCT"] == 0 and c1["REVERSAL_ENABLED"] is True
+              and st2 == "confirmed" and abs(c2["TP_REVERSE_PCT"] - 0.25) < 1e-9 and c2["REVERSAL_ENABLED"] is True)
+    t, why = check_call("UP", [("10", "45", "80"), ("10", "40", ""), ("5", "35", ".70")], 50)
+    check("cash out per order: 'CALL UP 0.45 $10.00 TP0.80 0.40 $10.00 0.35 $5.00 TP0.70'",
+          t == "CALL UP 0.45 $10.00 TP0.80 0.40 $10.00 0.35 $5.00 TP0.70" and why is None)
+    check("cash out at or under the price -> refused", "row 1" in (check_call("UP", [("10", "45", "45")], 50)[1] or "")
+          and "cash out" in (check_call("UP", [("10", "45", "45")], 50)[1] or ""))
+    check("cash out 100c / junk -> refused", check_call("UP", [("10", "45", "100")], 50)[1]
+          and check_call("UP", [("10", "45", "abc")], 50)[1])
+    check("cash out on an empty row -> refused", "row 2" in (check_call("UP", [("10", "45", ""), ("", "", "80")], 50)[1] or ""))
+    check("no cash out = the same text as before", check_call("UP", [("12", "42", "")], 50)[0] == "CALL UP 0.42 $12.00")
+    with open(cp, "w") as f:
+        json.dump({"call": {"close": cl, "side": "YES", "price": 0.45, "dollars": 20, "n_want": 40, "n": 19,
+                            "legs": [{"price": 0.45, "dollars": 10, "tp": 0.8, "n": 0, "tp_sold": 22},
+                                     {"price": 0.40, "dollars": 10, "tp": None, "n": 19}]}}, f)
+    dd = describe(cp, now=cl - 300)
+    check("describe: shows TP80 on order 1 and what sold at TP", "45c $10 TP80 / 40c $10" in dd and "22 sold at TP" in dd)
+    with open(cp, "w") as f:
+        json.dump({"call": {"close": cl, "side": "YES", "price": 0.45, "dollars": 10, "n_want": 22, "n": 0,
+                            "settled": True, "done": True,
+                            "legs": [{"price": 0.45, "dollars": 10, "tp": 0.8, "n": 0, "tp_sold": 22}]}}, f)
+    check("describe: all sold at TP", "at 45c TP80" in describe(cp, now=cl - 300)
+          and "all 22 SOLD at take profit" in describe(cp, now=cl - 300))
+    wp = os.path.join(d, "w.csv")
+    hdr = "ticker,close_ts,strike,result,our_settle_avg,our_n,our_call,agrees,k_settle_avg,k_n_at_close\n"
+    base = 1796220000
+    with open(wp, "w", newline="") as f:
+        f.write(hdr)
+        for i in range(40):
+            f.write("KXBTC15M-X%d,%d,%.2f,%s,%.2f,45,x,1,%.2f,60\n" % (
+                i, base + i * PERIOD, 59000 + i, "yes" if i % 3 else "no",
+                59000 + i + (5 if i % 3 else -7) - 1, 59000 + i + (5 if i % 3 else -7)))
+        f.write("KXBTC15M-X40,%d,59040.00,,59050.00,0,,,59050.00,0\n" % (base + 40 * PERIOD))   # no result yet
+    ws = last_windows(wp)
+    check("last 15 windows: newest first, the unsettled one skipped", len(ws) == 15 == SHOW_WINDOWS
+          and ws[0][0] == base + 39 * PERIOD and ws[-1][0] == base + 25 * PERIOD)
+    check("... result and settle - strike from Kalshi's average", ws[0][1] == "no" and ws[0][2] == -7.0
+          and ws[1][1] == "yes" and ws[1][2] == 5.0)
+    with open(wp, "a", newline="") as f:
+        f.write("KXBTC15M-LATE,%d,59000.00,no,,0,,,58950.00,0\n" % (base + 34 * PERIOD + 7))  # filled in late
+        f.write("KXBTC15M-NOV,%d,59000.00,yes,,0,,,,0\n" % (base + 34 * PERIOD + 9))         # no settle value
+    ws2 = last_windows(wp)
+    check("a window filled in late lands in its place by time; one with no settle value still shows its arrow",
+          [w[0] for w in ws2] == sorted([w[0] for w in ws2], reverse=True) and len(ws2) == 15
+          and (base + 34 * PERIOD + 7, "no", -50.0) in ws2 and (base + 34 * PERIOD + 9, "yes", None) in ws2
+          and window_line(base, "yes", None)[3] == "")
+    with open(wp, "w", newline="") as f:
+        f.write(hdr + "KXBTC15M-Y,%d,59000.00,yes,59012.50,45,yes,1,,0\n" % base)
+    check("no Kalshi average -> ours; a short file works", last_windows(wp) == [(base, "yes", 12.5)])
+    check("missing file -> empty, no crash", last_windows(os.path.join(d, "nope.csv")) == [])
+    t, arrow, color, amt = window_line(base, "yes", 320.756)
+    t2, arrow2, color2, amt2 = window_line(base, "no", -45.1)
+    check("line: green up arrow +$320.76 / red down arrow -$45.10",
+          arrow == "\u25b2" and color == "#1e8e3e" and amt == "+$320.76"
+          and arrow2 == "\u25bc" and color2 == "#c5221f" and amt2 == "-$45.10" and "-" in t)
+    n = contracts(0.45, 10)
+    want = round(n * 0.80 - kfee(n, 0.80) - n * 0.45 - kfee(n, 0.45), 2)
+    pr = projected("10", "45", "80")
+    check("projected: $10 at 45c, cash out 80c = %d contracts, $%+.2f after both fees" % (n, want),
+          n == 21 and pr == (n, want) and 6.5 < want < 7.5)
+    check("... the same contract count as the bot", n * 0.45 + kfee(n, 0.45) <= 10 < (n + 1) * 0.45 + kfee(n + 1, 0.45))
+    check("projected: blank / junk / cash out under the price -> nothing",
+          projected("10", "45", "") is None and projected("", "45", "80") is None
+          and projected("10", "45", "40") is None and projected("abc", "45", "80") is None)
+    check("projected: a 1c-over cash out can lose to the fees -> negative",
+          projected("10", "50", "51")[1] < 0)
+    sp = os.path.join(d, "spot.csv")
+    now0 = midnight(1796231500) + 11 * 3600
+    with open(sp, "w") as f:
+        f.write("ts,px\n")
+        f.write("%d,61000.00\n" % (midnight(now0) - 5))          # yesterday: not counted
+        f.write("%d,57000.00\n" % (midnight(now0) - 1))
+        f.write("%d,59500.00\n" % (midnight(now0) + 2))
+        f.write("%d,60250.50\n" % (midnight(now0) + 3600))
+        f.write("%d,58800.25\n" % (midnight(now0) + 7200))
+        f.write("bad,row\n")
+        f.write("%d,59400.00\n" % (now0 - 10))
+    check("day high/low: since midnight only (yesterday's 61,000 / 57,000 left out)",
+          day_range(sp, now0) == (60250.50, 58800.25))
+    check("day high/low: no price today yet / no file -> None",
+          day_range(sp, midnight(now0) + 86400 + 60) is None and day_range(os.path.join(d, "nope.csv"), now0) is None)
+    check("fit: a 700-px desk on a 1080 screen shows whole, no scroll bar", fit_height(700, 1080) == (700, False))
+    check("fit: a 900-px desk on a 768 screen -> 678 px with a scroll bar", fit_height(900, 768) == (678, True))
+    lp = os.path.join(d, "call_pnl.json")
+    noon = midnight(1796234000) + 12 * 3600
+    td0 = midnight(noon) + 9 * 3600                                    # 9:00 today
+    with open(lp, "w") as f:
+        json.dump({"windows": {"A": {"pnl": 2.33, "fills": 2, "close": td0 + 900},
+                               "B": {"pnl": -4.66, "fills": 1, "close": td0 + 1800},
+                               "C": {"pnl": 0.0, "fills": 2, "close": td0 + 2700},
+                               "D": {"pnl": 4.82, "fills": 1, "close": td0 + 3600},
+                               "E": {"pnl": 0.0, "fills": 0, "close": td0 + 4500},
+                               "Y": {"pnl": -63.0, "fills": 6, "close": midnight(noon) - 900 * 4},
+                               "M": {"pnl": 5.0, "fills": 1, "close": midnight(noon)}}}, f)
+    rec = call_record(lp, noon)
+    check("record: today only (yesterday and the 23:45 window left out) - 4 traded, 2 won, $+2.49",
+          rec == (2, 4, 2.49))
+    check("record text: 'Today +$2.49   Won 2 of 4 (50%)'", record_text(rec) == "Today +$2.49   Won 2 of 4 (50%)")
+    check("record text: a loss shows -$; nothing today; no file yet",
+          record_text((0, 1, -3.5)).startswith("Today -$3.50")
+          and record_text(call_record(lp, noon + 86400)) == "Today: no CALLs settled yet"
+          and record_text(call_record(os.path.join(d, "nope.json"))) == "Today: reading Kalshi...")
+    check("banner: confirmed green / NOT SOLD red / PARTLY SOLD orange / refused red",
+          answer_banner("confirmed", "call") == ("CONFIRMED - CALL", "#1e8e3e")
+          and answer_banner("not_sold", "call")[0].startswith("NOT SOLD") and answer_banner("not_sold", "x")[1] == "#c5221f"
+          and answer_banner("partly_sold", "call")[0].startswith("PARTLY SOLD")
+          and answer_banner("refused", "call") == ("REFUSED", "#c5221f")
+          and answer_banner("expired", "call")[0].startswith("NOT ACTED ON"))
+    R = [("10", "50", "70"), ("", "", ""), ("5", "40", "")]
+    check("UPDATE row 1 with 65 -> 'CALL TP 1 0.65'", update_text([("10", "50", "65")] + R[1:], 0) == ("CALL TP 1 0.65", None))
+    check("UPDATE row 3 after an empty row 2 = order 2; blank box -> OFF", update_text(R, 2) == ("CALL TP 2 OFF", None))
+    check("UPDATE an empty row / a junk cash out -> refused locally", update_text(R, 1)[1]
+          and update_text([("10", "50", "abc")], 0)[1])
+    # 12-04: like the phone - a changed price or $ moves the order itself (CALL SET)
+    L = [{"price": 0.50, "dollars": 10, "tp": 0.70}, {"price": 0.40, "dollars": 5, "tp": None}]
+    check("UPDATE, same $ and price -> just the cash out: 'CALL TP 1 0.65'",
+          update_text([("10", "50", "65")] + R[1:], 0, L, 10) == ("CALL TP 1 0.65", None))
+    check("UPDATE, new price -> the order moves: 'CALL SET 1 0.60 $10.00 TP OFF'",
+          update_text([("10", "60", "")] + R[1:], 0, L, 10) == ("CALL SET 1 0.60 $10.00 TP OFF", None))
+    check("... new $ and cash out: 'CALL SET 1 0.55 $7.00 TP0.70'",
+          update_text([("7", "55", "70")] + R[1:], 0, L, 10) == ("CALL SET 1 0.55 $7.00 TP0.70", None))
+    check("... over the per-order limit -> refused", "per-order" in (update_text([("12", "55", "")], 0, L, 10)[1] or ""))
+    check("... cash out not over the new price -> refused", update_text([("10", "60", "55")], 0, L, 10)[1])
+    check("... no CALL working -> refused (use SEND CALL)", "no CALL working" in (update_text([("10", "60", "")], 0, [], 10)[1] or ""))
+    wp = os.path.join(d, "cs.json")
+    with open(wp, "w") as f:
+        json.dump({"call": {"close": 2000, "side": "YES", "legs": L}, "riding": []}, f)
+    import inspect as _ins
+    _src = _ins.getsource(app)
+    check("the window's Update button passes the working CALL and the per-order limit",
+          "update_text([(a.get(), p.get(), x.get()) for a, p, x in rows], i, working_legs(), max_order())" in _src)
+    check("working_legs reads the live CALL; cancelled / cashed / past -> none",
+          working_legs(wp, now=1500) == L and working_legs(wp, now=2100) == [])
+    tr = day_track(sp, now0)
+    check("track: high/low as day_range, last price = the newest row, trail = only the last 10 min",
+          tr and tr[0] == 60250.50 and tr[1] == 58800.25 and tr[2] == 59400.00
+          and [p for _, p in tr[3]] == [59400.00])
+    check("track_y: high at the top, low at the bottom, half-way in the middle, clamped outside",
+          track_y(60000, 60000, 59000) == TRACK_PAD and track_y(59000, 60000, 59000) == TRACK_H - TRACK_PAD
+          and track_y(59500, 60000, 59000) == TRACK_H / 2.0 and track_y(61000, 60000, 59000) == TRACK_PAD
+          and track_y(59000, 59000, 59000) == TRACK_H / 2.0)
+    try:
+        import tkinter  # noqa: F401
+        check("tkinter is installed (the window can open)", True)
+    except Exception as e:
+        check("tkinter is installed (the window can open): %s" % e, False)
+    print("\ncall_desk self-test: %d passed, %d failed" % tuple(ok))
+    return 0 if ok[1] == 0 else 1
+
+
+if __name__ == "__main__":
+    if "--test" in sys.argv:
+        sys.exit(selftest())
+    app()
