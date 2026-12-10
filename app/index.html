@@ -1008,11 +1008,19 @@ function swingInfo() {
     + ` Green: out of reach · yellow: close · red: a cross is very plausible. A guide, not a signal.`]);
 }
 let WN = null, WNI = 0;
+const WN_V101 = ["Paper trading", "Median Swing", "Hold While Away", "Call + scalp profit together",
+                 "Updates without reinstalling", "Your own login"];
 async function whatsNew(force) {
   let w; try { w = await api("/api/whatsnew"); } catch (e) { return; }
   if (!w || !w.version || !(w.items || []).length) return;
   if (!force && localStorage.getItem("calldesk_wn_seen") === w.version) return;
-  WN = w; WNI = 0; wnShow(); $("wn").classList.add("show");
+  // 12-09 22:45 the owner: an update "walked me through all the same updates" - each device remembers the
+  // pages it has shown, and a new version pops up with only the ones it hasn't (Settings > What's new: all)
+  let seen = []; try { seen = JSON.parse(localStorage.getItem("calldesk_wn_titles") || "[]"); } catch (e) {}
+  if (!seen.length && localStorage.getItem("calldesk_wn_seen")) seen = WN_V101;   // saw 1.0.1 before this was kept
+  const fresh = force ? w.items : w.items.filter(x => !seen.includes(x.title));
+  if (!fresh.length) { localStorage.setItem("calldesk_wn_seen", w.version); return; }
+  WN = Object.assign({}, w, {items: fresh}); WNI = 0; wnShow(); $("wn").classList.add("show");
 }
 function wnShow() {
   const it = WN.items[WNI], last = WNI === WN.items.length - 1;
@@ -1026,6 +1034,9 @@ function wnShow() {
 function wnNext() {
   if (WNI < WN.items.length - 1) { WNI++; return wnShow(); }
   $("wn").classList.remove("show"); localStorage.setItem("calldesk_wn_seen", WN.version);
+  let seen = []; try { seen = JSON.parse(localStorage.getItem("calldesk_wn_titles") || "[]"); } catch (e) {}
+  WN.items.forEach(x => { if (!seen.includes(x.title)) seen.push(x.title); });
+  localStorage.setItem("calldesk_wn_titles", JSON.stringify(seen));
 }
 let LASTP = null, HELDTOLD = null;
 function heldAway(s) {                     // 12-09 Hold While Away: say so once when you come back
