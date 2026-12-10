@@ -1,0 +1,1970 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="CALL Desk">
+<meta name="theme-color" content="#1e1f22">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-512.png?v=2">
+<link rel="icon" href="icon-192.png?v=2">
+<title>CALL Desk</title>
+<style>
+  :root { --bg:#1e1f22; --card:#26272b; --line:#3c4043; --fg:#e8e8e8; --dim:#9aa0a6;
+          --green:#1e8e3e; --red:#c5221f; --orange:#e37400; --blue:#1a73e8; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); overflow:hidden; overscroll-behavior:none;
+              font:14px/1.3 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { padding: env(safe-area-inset-top) 8px 0; }
+  /* iPhones blur a band just under the status bar: only the small "live" line sits there */
+  #topgap { height:24px; flex:none; display:flex; align-items:center; justify-content:center; font-size:11px; }
+  .card { background:var(--card); border-radius:12px; padding:9px 10px; }
+  h2 { font-size:14px; margin:0; }
+  .dim { color:var(--dim); font-size:12px; }
+  .row { display:flex; gap:6px; align-items:center; }
+  .grow { flex:1; }
+  button { font:inherit; font-weight:700; border:0; border-radius:10px; padding:10px 8px; color:#fff;
+           background:#5f6368; touch-action:manipulation; user-select:none; -webkit-user-select:none; }
+  button:active { filter:brightness(1.15); }
+  button.green { background:var(--green); } button.red { background:var(--red); }
+  button.blue { background:var(--blue); } button.orange { background:var(--orange); }
+  button.off { background:#e8e8e8; color:#1e1f22; }
+  button.small { padding:7px 6px; font-size:13px; border-radius:8px; }
+  input { font:16px/1.2 -apple-system, "Segoe UI", Roboto, sans-serif; width:100%; min-width:0; padding:7px 7px;
+          border-radius:8px; border:1px solid var(--line); background:#fff; color:#111; }
+  .head { display:flex; justify-content:space-between; align-items:baseline; }
+  .big { font-size:22px; font-weight:800; }
+  .pos { color:#34a853; } .neg { color:#ea4335; }
+  #coin { font:700 14px -apple-system, "Segoe UI", Roboto, sans-serif; color:#fff; background:#3c4043;
+          border:0; border-radius:8px; padding:4px 22px 4px 8px; margin-right:4px; -webkit-appearance:none; appearance:none;
+          background-image:linear-gradient(45deg,transparent 50%,#9aa0a6 50%),linear-gradient(135deg,#9aa0a6 50%,transparent 50%);
+          background-position:calc(100% - 12px) 55%, calc(100% - 7px) 55%; background-size:5px 5px; background-repeat:no-repeat; }
+  .pill { display:none; border:2px solid #9aa0a6; border-radius:999px; padding:2px 10px; font-weight:800; font-size:15px;
+          background:#141518; white-space:nowrap; align-self:center; }
+  .pill i { font-style:normal; margin-right:5px; }
+  .pill.up { border-color:#34c759; } .pill.up i { color:#34c759; }
+  .pill.dn { border-color:#ff453a; } .pill.dn i { color:#ff453a; }
+
+  /* one screen, no scrolling: header on top, the page in the middle, tabs at the bottom */
+  #main { height:100%; display:none; flex-direction:column; gap:6px; }
+  #main > #topgap { margin-bottom:-6px; }
+  #bal { color:#e8ecff; font-weight:700; cursor:pointer; white-space:nowrap; }
+  #bal:not(:empty)::before { content:"·"; color:var(--dim); font-weight:400; margin:0 6px; }
+  #bal i { font-style:normal; color:#8fd8ff; }
+  #balBox .bx { display:flex; justify-content:space-between; align-items:baseline; padding:3px 0; font-size:14px; }
+  #balBox .bx b { font-size:16px; } #balBox .bx.big b { font-size:22px; color:#fff; }
+  #pages { flex:1; min-height:0; position:relative; }
+  .page { position:absolute; inset:0; display:none; flex-direction:column; gap:6px; overflow-y:auto; }
+  .page.on { display:flex; }
+  #tabs { display:flex; gap:6px; padding:2px 0 calc(env(safe-area-inset-bottom) + 6px); }
+  #tabs button { flex:1; padding:11px 4px; background:var(--card); color:var(--dim); font-size:14px; letter-spacing:.5px; position:relative; }
+  #tabs button.on { background:#5f6368; color:#fff; }
+  #tabs button.gear { flex:0 0 52px; font-size:20px; padding:7px 0; }
+  .sh { font-size:12px; color:var(--dim); margin:8px 0 3px; text-transform:uppercase; letter-spacing:.5px; }
+  .sh:first-child { margin-top:0; }
+  .srow { display:flex; align-items:center; gap:8px; min-height:38px; }
+  .srow .l { flex:1; display:flex; align-items:center; gap:7px; }
+  .srow input, .srow .tg { width:92px; flex:none; }            /* every box the same width, lined up */
+  .srow input { text-align:right; }
+  .srow .u { width:16px; flex:none; color:var(--dim); font-size:13px; text-align:center; }
+  .tg { padding:8px 6px; font-size:13px; border-radius:8px; }
+  .ib { width:20px; height:20px; flex:none; border-radius:50%; padding:0; font:italic 700 12px Georgia, serif;
+        background:transparent; border:1.5px solid #9aa0a6; color:#9aa0a6; line-height:17px; }
+  .tg.on { background:var(--green); } .tg.offb { background:#5f6368; }
+  .srow.dirty .l { color:#f9ab00; }
+  #tabs button .dot { position:absolute; top:6px; right:10px; width:8px; height:8px; border-radius:50%; background:#34a853; display:none; }
+
+  /* the answer from the bot: a toast over the header, so nothing on the page moves */
+  #banner { position:fixed; left:8px; right:8px; top:calc(env(safe-area-inset-top) + 6px); z-index:9;
+            border-radius:12px; padding:10px 12px; font-weight:700; display:none; box-shadow:0 4px 18px rgba(0,0,0,.5); }
+  #banner small { display:block; font-weight:400; font-size:12px; opacity:.9; margin-top:3px; }
+
+  table.orders { width:calc(100% + 8px); border-collapse:separate; border-spacing:4px 0; margin:0 -4px; }
+  table.orders td { padding:0; }
+  table.orders th { font-weight:400; color:var(--dim); font-size:11px; text-align:left; padding:4px 0 2px; }
+  table.orders td.n { width:12px; color:var(--dim); font-size:12px; }
+  .profit { font-size:11px; font-weight:700; white-space:nowrap; height:14px; line-height:14px; }
+  .side button { padding:11px 8px; font-size:15px; }
+  #working { font-size:13px; }
+  #sendBtn.armed { background:linear-gradient(135deg,#ffb84d,#ff7a1a) !important; animation:armp .5s ease-in-out infinite alternate; }
+  @keyframes armp { from { filter:brightness(1); } to { filter:brightness(1.25); } }
+  .fbcard { display:flex; flex-direction:column; gap:8px; }
+  .fbbtn { width:100%; font-weight:700; }
+  #fbForm { display:flex; flex-direction:column; gap:8px; }
+  #fbForm input, #fbForm textarea { width:100%; box-sizing:border-box; font:inherit; font-size:16px; color:inherit;
+    background:#0b0f1b; border:1px solid rgba(255,255,255,.15); border-radius:10px; padding:9px 10px; resize:vertical; }
+  .seg { display:flex; background:#3c4043; border-radius:9px; padding:3px; }
+  .seg button { flex:1; padding:6px 12px; background:transparent; font-size:13px; border-radius:7px; }
+  .seg button.on { background:#5f6368; }
+  .scalpbtns { flex:1; min-height:110px; display:flex; gap:8px; }
+  .scalpbtns button { flex:1; font-size:24px; border-radius:14px; }
+  .wins { flex:1; min-height:0; display:flex; flex-direction:column; justify-content:space-between; }
+  .win { display:flex; justify-content:space-between; align-items:center; flex:1; max-height:30px; font-size:13px; }
+  .win .t { color:var(--dim); width:96px; } .win .a { width:24px; text-align:center; }
+  .win .v { width:92px; text-align:right; font-weight:600; }
+  .stripbox { display:flex; flex-direction:column; min-height:0; }
+  canvas { width:100%; flex:1; min-height:40px; display:block; margin:3px 0; }
+  #login { display:none; margin-top:20px; }
+  #auth { display:none; margin-top:20px; flex-direction:column; gap:8px; }
+  #auth .grow, #acctBox .grow { width:100%; }
+  #aMsg { color:#ff7a86; min-height:1em; } #aMsg.ok { color:#34a853; }
+  #acctBox { display:none; flex-direction:column; gap:6px; } #acctBox .row { gap:6px; }
+  #updBox { display:none; flex-direction:column; gap:6px; } #updBox .row { gap:6px; } #updBox ul { margin:2px 0 0 18px; padding:0; }
+  #updBox .grow { width:100%; } .updErr { color:#ffb84d; font-size:13px; }
+  #wn { position:fixed; inset:0; z-index:60; display:none; align-items:center; justify-content:center;
+    background:rgba(3,6,14,.72); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); padding:18px; }
+  #wn.show { display:flex; }
+  #wnCard { position:relative; width:100%; max-width:420px; max-height:calc(100% - 20px); overflow:auto;
+    background:linear-gradient(180deg,#1b2233,#121726); border:1px solid rgba(255,255,255,.12); border-radius:18px;
+    padding:16px 16px 64px; box-shadow:0 20px 60px rgba(0,0,0,.6); }
+  #wnTag { font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:#8ea2ff; font-weight:700; }
+  #wnImg { width:100%; border-radius:12px; margin:10px 0 12px; display:block; background:#0b0f1a;
+    border:1px solid rgba(255,255,255,.08); max-height:46vh; object-fit:contain; }
+  #wnImg[src=""] { display:none; }
+  #wnTitle { font-size:20px; font-weight:800; margin:2px 0 6px; } #wnText { color:#c9d1e6; line-height:1.45; font-size:15px; }
+  #wnDots { position:absolute; left:16px; bottom:24px; display:flex; gap:6px; }
+  #wnDots i { width:7px; height:7px; border-radius:50%; background:rgba(255,255,255,.22); } #wnDots i.on { background:#8ea2ff; }
+  #wnNext { position:absolute; right:14px; bottom:12px; min-width:52px; height:44px; border-radius:22px; font-size:22px; }
+  #wnNext.close { font-size:16px; font-weight:800; padding:0 20px; }
+  #paperBar { display:none; text-align:center; font-weight:800; font-size:13px; letter-spacing:.06em; color:#1a1200;
+    background:linear-gradient(135deg,#ffcf5c,#ff9f1c); border-radius:10px; padding:5px 8px; box-shadow:0 4px 16px rgba(255,159,28,.35); }
+  #paperBar.show { display:block; }
+  #mgBox { display:none; flex-direction:column; gap:4px; }
+  #paperBox { display:none; flex-direction:column; gap:6px; } #paperBox .row { gap:6px; } #paperBox .grow { width:100%; }
+  .ptrades { font-size:13px; line-height:1.55; } .ptrades .pos { color:#34c759; } .ptrades .neg { color:#ff453a; }
+  #swing { display:none; font-size:12.5px; margin-top:2px; text-align:right; }
+  #swing b { padding:1px 7px; border-radius:999px; font-weight:800; }
+  #swing.green b { background:rgba(52,199,89,.18); color:#4fe07a; } #swing.yellow b { background:rgba(255,184,77,.18); color:#ffc266; }
+  #swing.red b { background:rgba(255,77,94,.2); color:#ff7a86; }
+  #invOut { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:13px; }
+  .invList { font-size:13px; line-height:1.5; }
+  .hint { font-size:11px; color:var(--dim); }
+  /* ================= 12-03 14:25 the owner: "make this a little flashier ... nicer to look at" =========
+     the same layout, dressed up: a deep night-blue backdrop with soft colour glows, glass cards,
+     gradient buttons that glow when they're the live choice, dark inputs, tabular numbers, a
+     countdown ring round the clock, and icons on the tabs. */
+  :root { --bg:#070b14; --card:rgba(255,255,255,.045); --line:rgba(255,255,255,.09); --fg:#eef2f8; --dim:#8b95a7;
+          --green:#16c47f; --red:#ff4d5e; --orange:#ff9f1c; --blue:#4f7cff; --violet:#8b5cf6; }
+  html,body { background:var(--bg); font-variant-numeric:tabular-nums; }
+  body::before { content:""; position:fixed; inset:-20%; z-index:-1; pointer-events:none;
+    background:radial-gradient(40% 30% at 15% 10%, rgba(79,124,255,.22), transparent 70%),
+               radial-gradient(35% 30% at 90% 30%, rgba(139,92,246,.16), transparent 70%),
+               radial-gradient(45% 35% at 50% 100%, rgba(22,196,127,.10), transparent 70%); }
+  .card { background:linear-gradient(180deg, rgba(255,255,255,.065), rgba(255,255,255,.03));
+          border:1px solid var(--line); border-radius:16px; box-shadow:0 8px 24px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.05);
+          -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px); }
+  h2 { font-weight:800; letter-spacing:.2px; }
+  .pos { color:#2ee6a0; } .neg { color:#ff6b7a; }
+  button { border-radius:12px; transition:transform .08s, box-shadow .2s, filter .2s; }
+  button:active { transform:scale(.97); }
+  button.green { background:linear-gradient(135deg,#22e39a,#0ea66b); box-shadow:0 6px 18px rgba(22,196,127,.35); }
+  button.red { background:linear-gradient(135deg,#ff6b6b,#e0244a); box-shadow:0 6px 18px rgba(255,77,94,.35); }
+  button.blue { background:linear-gradient(135deg,#5b8cff,#7a5cff); box-shadow:0 6px 18px rgba(91,124,255,.4); }
+  button.orange { background:linear-gradient(135deg,#ffb84d,#ff7a1a); box-shadow:0 4px 14px rgba(255,159,28,.35); }
+  button.off { background:rgba(255,255,255,.08); color:#c9d1de; box-shadow:inset 0 0 0 1px var(--line); }
+  button:not(.green):not(.red):not(.blue):not(.orange):not(.off) { background:rgba(255,255,255,.09);
+          box-shadow:inset 0 0 0 1px var(--line); }
+  input { background:rgba(8,12,22,.75); color:#fff; border:1px solid rgba(255,255,255,.12); border-radius:10px;
+          font-weight:600; }
+  input:focus { outline:none; border-color:#5b8cff; box-shadow:0 0 0 3px rgba(91,124,255,.25); }
+  input::placeholder { color:#556; }
+  #coin { background-color:rgba(255,255,255,.1); border-radius:10px; box-shadow:inset 0 0 0 1px var(--line); }
+  .big { font-size:24px; background:linear-gradient(180deg,#fff,#b9c4d8); -webkit-background-clip:text;
+         background-clip:text; color:transparent; }
+  #btc { font-size:16px; }
+  /* the countdown ring */
+  #ring { width:30px; height:30px; flex:none; transform:rotate(-90deg); }
+  #ring .bg { stroke:rgba(255,255,255,.12); } #ring .fg { stroke:#ffb84d; transition:stroke-dashoffset .25s linear, stroke .3s; }
+  #ring.late .fg { stroke:#ff4d5e; }
+  .pill { background:rgba(8,12,22,.8); border-width:2px; font-size:15px; }
+  .pill.up { box-shadow:0 0 14px rgba(46,230,160,.45); } .pill.dn { box-shadow:0 0 14px rgba(255,77,94,.45); }
+  /* tabs: a floating glass bar with icons */
+  #tabs { gap:4px; padding:5px; margin:0 0 calc(env(safe-area-inset-bottom) + 6px); border-radius:18px;
+          background:rgba(255,255,255,.05); border:1px solid var(--line); -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px); }
+  #tabs button { background:transparent !important; box-shadow:none !important; color:var(--dim); font-size:12px;
+          letter-spacing:.6px; padding:6px 2px 5px; display:flex; flex-direction:column; align-items:center; gap:2px; border-radius:13px; }
+  #tabs button svg { width:20px; height:20px; }
+  #tabs button.on { background:linear-gradient(135deg,rgba(91,124,255,.35),rgba(122,92,255,.25)) !important; color:#fff;
+          box-shadow:inset 0 0 0 1px rgba(122,140,255,.45) !important; }
+  #tabs button.gear { flex:0 0 52px; font-size:12px; padding:6px 0 5px; }
+  #tabs button .dot { box-shadow:0 0 8px #2ee6a0; background:#2ee6a0; top:5px; right:14px; }
+  /* the toast */
+  #banner { border-radius:14px; -webkit-backdrop-filter:blur(16px); backdrop-filter:blur(16px);
+            box-shadow:0 12px 32px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.15); }
+  /* 12-03 22:38 the owner: notifications drop down from the top like a phone's own, instead of
+     popping up - a little overshoot as they land, a quicker slide back up when they go (tap or
+     swipe up to send them away early) */
+  #banner { display:block !important; visibility:hidden; transform:translateY(calc(-100% - 80px)); will-change:transform;
+            transition:transform .32s cubic-bezier(.55,0,.75,.4), visibility 0s linear .32s; touch-action:none; }
+  #banner.show { visibility:visible; transform:translateY(var(--drag, 0px));
+            transition:transform .55s cubic-bezier(.18,1.3,.4,1), visibility 0s; }
+  #banner.show.dragging { transition:none; }
+  /* CALL tab */
+  .side button { font-size:16px; letter-spacing:.5px; }
+  table.orders td.n { color:#5b8cff; font-weight:800; }
+  .profit { text-shadow:0 0 10px currentColor; }
+  /* scalp pad */
+  .scalpbtns button { font-size:28px; border-radius:22px; letter-spacing:1px; }
+  .scalpbtns button.green { background:radial-gradient(120% 90% at 30% 20%,#3cf5b0,#0b9a62 70%); }
+  .scalpbtns button.red { background:radial-gradient(120% 90% at 30% 20%,#ff8a8a,#c81e44 70%); }
+  .seg { background:rgba(255,255,255,.06); box-shadow:inset 0 0 0 1px var(--line); border-radius:11px; }
+  .seg button { background:transparent !important; box-shadow:none !important; }
+  .seg button.on { background:linear-gradient(135deg,#5b8cff,#7a5cff) !important; }
+  /* windows */
+  .win { border-radius:8px; padding:0 6px; }
+  .win:nth-child(odd) { background:rgba(255,255,255,.035); }
+  .win .a { font-size:12px; }
+  .win .a.pos { text-shadow:0 0 8px rgba(46,230,160,.7); } .win .a.neg { text-shadow:0 0 8px rgba(255,77,94,.7); }
+  /* settings */
+  .sh { color:#7f8ba3; font-weight:700; }
+  .tg.on { background:linear-gradient(135deg,#22e39a,#0ea66b); box-shadow:0 4px 12px rgba(22,196,127,.3); }
+  .tg.offb { background:rgba(255,255,255,.08); color:#c9d1de; }
+  .ib { border-color:#6f7d96; color:#9fb0cc; }
+  .srow + .srow { border-top:1px solid rgba(255,255,255,.04); }
+  /* 12-03 16:38 the owner: "The up/down contract prices need to stand out ... we're frequently going
+     to be watching them" - two coloured tiles, big numbers (bid / ask) - no flashing (17:36) */
+  .book { display:flex; gap:6px; margin-top:6px; }
+  .bk { flex:1; display:flex; align-items:baseline; justify-content:space-between; padding:5px 10px; border-radius:10px;
+        transition:background .35s, box-shadow .35s; }
+  .bk .bl { font-size:11px; font-weight:800; letter-spacing:1px; opacity:.85; }
+  .bk b { font-size:20px; font-weight:800; letter-spacing:.3px; }
+  .bk.up { background:rgba(22,196,127,.14); box-shadow:inset 0 0 0 1px rgba(46,230,160,.35); color:#2ee6a0; }
+  .bk.dn { background:rgba(255,77,94,.13); box-shadow:inset 0 0 0 1px rgba(255,107,122,.35); color:#ff7b88; }
+  .bk.flash-up { background:rgba(46,230,160,.38); box-shadow:inset 0 0 0 1px #2ee6a0, 0 0 14px rgba(46,230,160,.45); }
+  .bk.flash-dn { background:rgba(255,77,94,.38); box-shadow:inset 0 0 0 1px #ff6b7a, 0 0 14px rgba(255,77,94,.45); }
+  .book.none .bk b { font-size:14px; color:var(--dim); }
+  #upd { display:none; margin-left:8px; padding:2px 10px; font-size:11px; border-radius:999px;
+         background:linear-gradient(135deg,#5b8cff,#7a5cff) !important; box-shadow:0 0 10px rgba(91,124,255,.6) !important; }
+  /* 12-03 17:53 the scalp chart: Coinbase's jumpy 1-second price behind Kalshi's smooth 60-second average */
+  .rng button { padding:4px 9px; font-size:11px; letter-spacing:.5px; }
+  .legend { font-size:10px; color:var(--dim); display:flex; align-items:center; gap:4px; white-space:nowrap; }
+  .legend i { display:inline-block; width:12px; height:3px; border-radius:2px; margin-left:4px; }
+  .legend .lk { background:#ffb84d; box-shadow:0 0 6px #ffb84d; }
+  .legend .lc { background:linear-gradient(90deg,#8b95a7,#2ee6a0 50%,#ff4d5e); }
+  .legend .lm { background:#8fd0ff; box-shadow:0 0 6px #8fd0ff; }
+
+  /* 12-03 21:12 the owner: the highlighted box SLIDES to the tab you pick and the screen slides with
+     it; SETTINGS sits under the three tabs - the highlight slides down to it and the settings menu
+     is pulled down from the top of the screen. */
+  #pages { overflow:hidden; }
+  .page { display:flex !important; visibility:hidden; will-change:transform;
+          transition:transform .36s cubic-bezier(.22,.8,.24,1), visibility 0s linear .36s; }
+  .page.on { visibility:visible; transition:transform .36s cubic-bezier(.22,.8,.24,1), visibility 0s; }
+  #pgSet { position:fixed; left:8px; right:8px; top:0; bottom:var(--tabsH, 120px); z-index:8;
+           padding:calc(env(safe-area-inset-top) + 10px) 10px 10px; border-radius:0 0 20px 20px;
+           transform:translateY(calc(-100% - 40px));
+           background:linear-gradient(180deg, rgba(14,19,32,.98), rgba(10,14,24,.98)); border:1px solid var(--line); border-top:0;
+           box-shadow:0 18px 40px rgba(0,0,0,.6);
+           transition:transform .42s cubic-bezier(.2,.9,.25,1.04) .12s, visibility 0s linear .54s; }
+  #pgSet.on { transform:translateY(0); transition:transform .42s cubic-bezier(.2,.9,.25,1.04) .12s, visibility 0s; }
+  #pgSet::after { content:""; display:block; width:44px; height:5px; border-radius:3px; background:rgba(255,255,255,.25);
+           margin:8px auto 0; flex:none; }
+  #tabs { position:relative; flex-direction:column; gap:4px; }
+  #tabs .trow { display:flex; gap:4px; position:relative; z-index:1; }
+  #tabs .trow button { flex:1; }
+  #tabs button { position:relative; z-index:1; }
+  #tabs button.on { background:transparent !important; box-shadow:none !important; color:#fff; }
+  #hl { position:absolute; left:0; top:0; width:0; height:0; z-index:0; border-radius:13px; pointer-events:none;
+        background:linear-gradient(135deg,rgba(91,124,255,.45),rgba(122,92,255,.32));
+        box-shadow:inset 0 0 0 1px rgba(122,140,255,.55), 0 4px 14px rgba(91,124,255,.25);
+        transition:transform .36s cubic-bezier(.22,.8,.24,1), width .36s cubic-bezier(.22,.8,.24,1), height .36s cubic-bezier(.22,.8,.24,1); }
+  #hl.instant { transition:none; }
+  #tabs button.setrow { flex:none; flex-direction:row !important; justify-content:center; align-items:center; gap:6px !important;
+        padding:6px 0 !important; font-size:11px; letter-spacing:1px; }
+  #tabs button.setrow svg { width:15px !important; height:15px !important; display:block !important; margin:0 !important; }
+  @media (max-height: 760px) {            /* shorter phones: the same tiles, a little tighter */
+    .bk { padding:3px 8px; } .bk b { font-size:17px; } .book { margin-top:4px; }
+    #ring { width:26px; height:26px; } .big { font-size:22px; } .side button { padding:9px 8px; } }
+  @media (max-height: 700px) {            /* small phones (iPhone SE): words-only tabs so everything still fits */
+    #tabs button svg { display:none; } #tabs button { padding:9px 2px; } #tabs button.gear { padding:9px 0; }
+    .card { padding:7px 9px; } #main, .page { gap:5px; } }
+  @media (max-height: 760px) {   /* short phones: the extra SETTINGS row must not push anything off screen */
+    #tabs { padding:3px !important; gap:3px; } #tabs .trow { gap:3px; }
+    #tabs .trow button svg { display:none !important; } #tabs .trow button { padding:7px 2px !important; }
+    #tabs button.setrow { padding:2px 0 !important; font-size:10px; } #tabs button.setrow svg { width:12px !important; height:12px !important; }
+  }
+
+  /* 12-03 21:49 the owner's iPhone (393 x 792 inside the app) had to scroll on CALL. The screen now
+     measures itself: if any page would scroll it steps down one size at a time (fit1 = the short-
+     phone layout, fit2 = the small-phone layout, fit3 = slimmer order rows) until it fits. */
+  html.fit1 .bk { padding:3px 8px; }
+  html.fit1 .bk b { font-size:17px; }
+  html.fit1 .book { margin-top:4px; }
+  html.fit1 #ring { width:26px; height:26px; }
+  html.fit1 .big { font-size:22px; }
+  html.fit1 .side button { padding:9px 8px; }
+  html.fit1 #tabs { padding:3px !important; gap:3px; }
+  html.fit1 #tabs .trow { gap:3px; }
+  html.fit1 #tabs .trow button svg { display:none !important; }
+  html.fit1 #tabs .trow button { padding:7px 2px !important; }
+  html.fit1 #tabs button.setrow { padding:2px 0 !important; font-size:10px; }
+  html.fit1 #tabs button.setrow svg { width:12px !important; height:12px !important; }
+  html.fit2 #tabs button svg { display:none; }
+  html.fit2 #tabs button { padding:9px 2px; }
+  html.fit2 #tabs button.gear { padding:9px 0; }
+  html.fit2 .card { padding:7px 9px; }
+  html.fit2 #main, html.fit2 .page { gap:5px; }
+  html.fit3 table.orders td { padding-top:1px !important; padding-bottom:1px !important; }
+  html.fit3 input { padding-top:5px; padding-bottom:5px; } html.fit3 .card { padding:6px 9px; }
+  html.fit3 #rows tr:has(> td.profit:empty) { display:none; }   /* the empty "profit" line under each order row */
+  html.fit3 #main, html.fit3 .page { gap:4px; } html.fit3 .side button { padding:7px 8px; }
+
+  /* 12-04 the owner: an Apple "Liquid Glass" look for CALL / SCALP / WINDOWS / SETTINGS - a clear glass
+     bar that blurs and brightens what's behind it with a lit rim, and a glass droplet for the selection
+     that stretches toward the tab you tap, squishes, then settles with a little wobble. */
+  #tabs { background:linear-gradient(180deg, rgba(255,255,255,.13), rgba(255,255,255,.04) 55%, rgba(255,255,255,.07)) !important;
+          -webkit-backdrop-filter:blur(22px) saturate(180%) !important; backdrop-filter:blur(22px) saturate(180%) !important;
+          border:1px solid rgba(255,255,255,.16) !important; border-radius:24px !important; overflow:hidden;
+          box-shadow:inset 0 1px 0 rgba(255,255,255,.38), inset 0 -1px 0 rgba(255,255,255,.08),
+                     inset 0 0 22px rgba(255,255,255,.04), 0 12px 32px rgba(0,0,0,.5) !important; }
+  #tabs::before { content:""; position:absolute; inset:0 0 50% 0; pointer-events:none; z-index:0; border-radius:24px 24px 60% 60% / 24px 24px 18px 18px;
+          background:linear-gradient(180deg, rgba(255,255,255,.12), rgba(255,255,255,0)); }
+  #hl { border-radius:18px !important; transition:none !important;
+        background:linear-gradient(180deg, rgba(255,255,255,.24), rgba(255,255,255,.08) 60%, rgba(160,175,255,.12)) !important;
+        -webkit-backdrop-filter:blur(3px) saturate(220%) brightness(1.25); backdrop-filter:blur(3px) saturate(220%) brightness(1.25);
+        border:1px solid rgba(255,255,255,.42);
+        box-shadow:inset 0 1px 1px rgba(255,255,255,.75), inset 0 -3px 8px rgba(0,0,0,.22), inset 0 0 12px rgba(150,170,255,.18),
+                   0 6px 18px rgba(0,0,0,.38), 0 0 18px rgba(120,140,255,.18) !important; }
+  #hl::before { content:""; position:absolute; left:10%; right:10%; top:2px; height:42%; border-radius:999px; pointer-events:none;
+        background:linear-gradient(180deg, rgba(255,255,255,.55), rgba(255,255,255,0)); opacity:.7; }
+  #hl.moving { box-shadow:inset 0 1px 1px rgba(255,255,255,.85), inset 0 -3px 8px rgba(0,0,0,.18), 0 8px 24px rgba(0,0,0,.4),
+                   0 0 26px rgba(140,160,255,.35) !important; }
+  #tabs button.on { text-shadow:0 1px 6px rgba(160,180,255,.6); }
+
+  /* Double Down + Charts (12-05) */
+  /* 12-05 19:20 the owner: Double Down as wide as the Tap/Hold switch, and gold like FLIP (class orange) */
+  #pgScalp .head .seg { width:var(--ddw); box-sizing:border-box; }
+  #pgScalp .head .seg button { flex:1; }
+  .ddb { margin-left:auto; width:var(--ddw); box-sizing:border-box; padding:8px 6px; border-radius:12px; font-weight:800;
+         font-size:12.5px; letter-spacing:.2px; white-space:nowrap; color:#fff; }
+  #pgScalp { --ddw:176px; }
+  #pgScalp .ddb, #pgScalp .head .seg { flex:none; }
+  #pgScalp #sz { flex:0 1 80px; min-width:52px; width:auto !important; }
+  .ddb:disabled { opacity:.5; }
+  .chbtn { padding:6px 11px; border-radius:12px; font-weight:700; font-size:13px; color:#fff;
+           background:linear-gradient(135deg,rgba(91,124,255,.55),rgba(122,92,255,.45)); border:1px solid rgba(255,255,255,.22); }
+  #chartsPg { position:fixed; inset:0; z-index:8; display:flex; flex-direction:column; gap:8px; overflow-y:auto; -webkit-overflow-scrolling:touch;
+              padding:calc(env(safe-area-inset-top) + 10px) 10px calc(env(safe-area-inset-bottom) + 14px);
+              background:#0b0f1b;
+              transform:translateY(100%); visibility:hidden; transition:transform .3s cubic-bezier(.2,.9,.25,1), visibility 0s linear .3s; }
+  #chartsPg.on { transform:none; visibility:visible; transition:transform .3s cubic-bezier(.2,.9,.25,1), visibility 0s; }
+  .chHead { display:flex; align-items:center; gap:10px; } .chHead h2 { margin:0; } .chHead .dim { margin-left:auto; font-variant-numeric:tabular-nums; }
+  .chx { width:34px; height:34px; border-radius:50%; font-size:16px; color:#fff; background:rgba(255,255,255,.1); border:1px solid rgba(255,255,255,.18); }
+  #chRng { align-self:flex-start; }
+  .chCard { background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.09); border-radius:16px; padding:9px 10px 8px; flex:none; }
+  .chTop { display:flex; align-items:baseline; gap:8px; } .chTop b.c { font-size:16px; } .chTop .px { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; font-weight:700; font-variant-numeric:tabular-nums; }
+  .chTop .vs { margin-left:auto; font-size:12px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .chBk { display:flex; gap:6px; margin-top:6px; }
+  .chBk span { flex:1; border-radius:10px; padding:4px 8px; font-weight:800; font-size:13px; display:flex; justify-content:space-between; font-variant-numeric:tabular-nums; }
+  .chBk .u { background:rgba(46,230,160,.12); color:#5cf0a8; border:1px solid rgba(46,230,160,.3); }
+  .chBk .d { background:rgba(255,77,94,.12); color:#ff7a86; border:1px solid rgba(255,77,94,.3); }
+  .chWhy { font-size:11px; color:#ffb84d; margin-top:4px; } .chWhy:empty { display:none; }
+  .chCard canvas { width:100%; height:130px; display:block; margin-top:6px; }
+</style>
+</head>
+<body>
+
+<div id="login" class="card">
+  <h2>CALL Desk</h2>
+  <div class="dim" style="margin-top:6px">Enter the access code from your PC (app_config.json, "token").</div>
+  <div class="row" style="margin-top:10px"><input id="tok" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <button class="blue" onclick="saveTok()">Open</button></div>
+</div>
+
+<!-- 12-09 login: an account per Call desk, the #number from the owner's invite code -->
+<div id="auth" class="card">
+  <h2 id="aTitle">CALL Desk</h2>
+  <div class="dim" id="aSub"></div>
+  <input id="aCode" placeholder="Invite code (paste the whole code)" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <input id="aName" placeholder="Username" maxlength="20" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <input id="aPw" type="password" placeholder="Password" autocomplete="current-password">
+  <input id="aPw2" type="password" placeholder="Password again" autocomplete="new-password">
+  <div class="hint" id="aMsg"></div>
+  <button class="grow blue" id="aGo" onclick="authGo()">LOG IN</button>
+  <button class="grow" id="aAlt" onclick="authAlt()">Forgot password?</button>
+</div>
+
+<div id="banner" onclick="hideBanner()"></div>
+
+<!-- 12-09 13:54 the owner: "when updates are pushed to users let's have it show a what's new when they open the
+app with a picture of the feature and a description ... an arrow button in the bottom right ... the last page
+having a close button" -->
+<div id="wn" role="dialog" aria-modal="true"><div id="wnCard">
+  <div id="wnTag">What's new</div>
+  <img id="wnImg" src="" alt="">
+  <div id="wnTitle"></div><div id="wnText"></div>
+  <div id="wnDots"></div>
+  <button id="wnNext" class="blue" onclick="wnNext()" aria-label="Next">→</button>
+</div></div>
+
+<div id="main">
+  <div id="paperBar" onclick="tab('Set')"></div>
+  <div id="topgap" class="dim"><span id="conn">connecting…</span><span id="bal" onclick="balInfo()"></span>
+    <button id="upd" onclick="location.reload()">⟳ New screen – tap to load</button></div>
+  <div class="card">
+    <div class="head"><div><select id="coin" onchange="setCoin(this.value)" aria-label="Coin"></select>
+      <b id="win">-</b></div><div class="row"><span id="mv" class="pill" onclick="pnlParts()"></span><svg id="ring" viewBox="0 0 36 36"><circle class="bg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2"/><circle class="fg" id="ringfg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="0"/></svg><div class="big" id="left">-</div></div></div>
+    <div class="head"><div><span id="coinLbl">BTC</span> <b id="btc">-</b></div><div id="dist" class="dim">-</div></div>
+    <div id="swing" onclick="swingInfo()"></div>
+    <div id="book" class="book"><div class="bk up" id="bkUp"><span class="bl">UP</span><b id="bkU">-</b></div>
+      <div class="bk dn" id="bkDn"><span class="bl">DOWN</span><b id="bkD">-</b></div></div>
+  </div>
+
+  <div id="pages">
+    <!-- CALL -->
+    <div class="page" id="pgCall">
+      <div class="card">
+        <div class="head"><h2>CALL for the NEXT window</h2><span class="dim" id="limits">-</span></div>
+        <div class="row side" style="margin-top:7px">
+          <button id="bUp" class="grow green" onclick="setSide('UP')">UP</button>
+          <button id="bDown" class="grow off" onclick="setSide('DOWN')">DOWN</button>
+        </div>
+        <table class="orders">
+          <tr><th></th><th>Spend $</th><th>Price ¢</th><th>Cash out ¢</th><th></th></tr>
+          <tbody id="rows"></tbody>
+        </table>
+        <div class="row" style="margin-top:4px">
+          <button class="grow blue" id="sendBtn" onclick="sendCall()">SEND CALL</button>
+          <button class="grow" style="background:#5f6368; white-space:nowrap; font-size:13px" onclick="cashOut()">CANCEL / CASH OUT</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="head"><h2>Working now</h2><b id="today" class="dim">-</b></div>
+        <div id="working" style="margin-top:4px">-</div>
+      </div>
+      <div class="card">
+        <div class="row"><span class="grow">FLIP this window to net $</span>
+          <input id="flip" type="number" inputmode="decimal" style="width:76px">
+          <button class="orange small" onclick="flip()">FLIP</button></div>
+        <div class="row" style="margin-top:7px">
+          <button id="tIns" class="grow small" onclick="toggle('INSURANCE')">INSURANCE: …</button>
+          <button id="tRev" class="grow small" onclick="toggle('REVERSALS')">REVERSALS: …</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- SCALP -->
+    <div class="page" id="pgScalp">
+      <div class="card">
+        <div class="head"><h2>Scalp</h2>
+          <div class="seg"><button id="mTap" onclick="setMode('tap')">Tap</button>
+            <button id="mHold" class="on" onclick="setMode('hold')">Hold</button></div></div>
+        <div class="row" style="margin-top:7px"><span class="dim">Size $</span><input id="sz" type="number"
+          inputmode="decimal" value="5" style="width:80px"><span class="dim" id="szcap"></span>
+          <button id="dd" class="ddb orange" style="display:none" onclick="doubleDown()">⇈ DOUBLE DOWN</button></div>
+        <div id="scalpInfo" style="margin-top:6px; min-height:34px" class="dim">-</div>
+      </div>
+      <div class="card stripbox" style="flex:0 1 170px">
+        <div class="head" style="align-items:center">
+          <div class="seg rng" id="rng"><button data-r="120">LIVE</button><button data-r="300">5M</button><button data-r="900">15M</button><button data-r="3600">1H</button></div>
+          <span class="legend"><i class="lk"></i>Kalshi 60s <i class="lc"></i>Coinbase <i class="lm"></i>20 MA</span></div>
+        <canvas id="strip2"></canvas>
+      </div>
+      <div class="scalpbtns">
+        <button id="sUp" class="green">▲ UP</button>
+        <button id="sDown" class="red">▼ DOWN</button>
+      </div>
+      <div class="hint" id="scalpHint">Hold to buy, let go to sell. If the app loses touch with your PC for a few seconds, the bot sells.</div>
+    </div>
+
+    <!-- SETTINGS -->
+    <div class="page" id="pgSet">
+      <div class="card" id="paperBox"></div>
+      <div class="card" id="mgBox"></div>
+      <div class="card" id="acctBox"></div>
+      <div class="card" id="updBox"></div>
+      <div class="card" id="balBox" style="display:none"></div>
+      <div class="card" id="setBox"></div>
+      <div class="row">
+        <button class="grow blue" id="setSave" onclick="saveSettings()">SAVE</button>
+        <button class="grow" onclick="SETDIRTY = false; fillSettings(true)">UNDO CHANGES</button>
+      </div>
+      <div class="hint">CALL limits apply to your next CALL. The bots pick up the rest at the next window.</div>
+      <button class="grow" id="wnLink" onclick="whatsNew(true)">What's new</button>
+      <div class="card fbcard">
+        <button class="grow fbbtn" id="fbOpen" onclick="fbToggle()">Feedback</button>
+        <div id="fbForm" style="display:none">
+          <div class="seg" id="fbKind"><button data-k="problem" class="on">Problem</button><button data-k="suggestion">Suggestion</button></div>
+          <input id="fbName" placeholder="Your name" maxlength="40" autocomplete="name">
+          <textarea id="fbText" rows="5" maxlength="2500" placeholder="What happened, or what would make the app better?"></textarea>
+          <div class="hint" id="fbHint">Sent with your name, the coin, the screen and the last message you saw.</div>
+          <button class="grow blue" id="fbSend" onclick="fbSend()">SEND FEEDBACK</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- WINDOWS -->
+    <div class="page" id="pgWins">
+      <div class="card wins" style="flex:1 1 auto">
+        <div class="head" style="margin-bottom:2px"><h2>Last 15 windows</h2>
+          <button id="chBtn" class="chbtn" onclick="openCharts()">Charts</button></div>
+        <div id="wins" class="wins"></div>
+      </div>
+      <div class="card stripbox" style="flex:0 1 170px">
+        <div class="head"><span class="dim" id="hiL">24hr High</span><b id="hi" class="pos">-</b></div>
+        <canvas id="strip"></canvas>
+        <div class="head"><span class="dim" id="loL">24hr Low</span><b id="lo" class="neg">-</b></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="tabs"><span id="hl"></span><div class="trow">
+    <button id="tbCall" onclick="tab('Call')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg>CALL<span class="dot" id="dotCall"></span></button>
+    <button id="tbScalp" onclick="tab('Scalp')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>SCALP<span class="dot" id="dotScalp"></span></button>
+    <button id="tbWins" onclick="tab('Wins')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="12" width="4" height="9" rx="1"/><rect x="10" y="7" width="4" height="14" rx="1"/><rect x="17" y="3" width="4" height="18" rx="1"/></svg>WINDOWS</button></div>
+    <button id="tbSet" class="setrow" onclick="tab(TAB === 'Set' ? LASTTAB : 'Set')" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>SETTINGS</span></button>
+  </div>
+</div>
+<!-- 12-05 the owner: a Charts page - every coin's chart with its contract prices, LIVE/5M/15M/1H -->
+<div id="chartsPg" aria-hidden="true">
+  <div class="chHead"><h2>Charts</h2><span class="dim" id="chLeft"></span>
+    <button class="chx" onclick="closeCharts()" aria-label="Close">✕</button></div>
+  <div class="seg rng" id="chRng"><button data-r="120" class="on">LIVE</button><button data-r="300">5M</button><button data-r="900">15M</button><button data-r="3600">1H</button></div>
+  <div id="chList"></div>
+</div>
+
+<script>
+let TOKEN = localStorage.getItem("calldesk_token") || "";
+const q = new URLSearchParams(location.search);
+if (q.get("t")) { TOKEN = cleanTok(q.get("t")); localStorage.setItem("calldesk_token", TOKEN); }
+let side = "UP", mode = localStorage.getItem("calldesk_mode") || "hold", S = null;
+const $ = id => document.getElementById(id);
+const money = v => (v < 0 ? "-$" : "+$") + Math.abs(v).toFixed(2);
+// 12-03 13:20 the owner: every coin - "a dropdown ... DOGE, XRP, ETH, and SOL. Make alphabetical"
+const COINS = ["BTC", "DOGE", "ETH", "SOL", "XRP"];
+const DEC = {BTC: 2, DOGE: 5, ETH: 2, SOL: 3, XRP: 4};      // price decimals for each coin
+let COIN = COINS.includes(localStorage.getItem("calldesk_coin")) ? localStorage.getItem("calldesk_coin") : "BTC";
+const dec = () => DEC[COIN] || 2;
+const fmt = v => "$" + v.toLocaleString("en-US", {minimumFractionDigits: dec(), maximumFractionDigits: dec()});
+const moneyP = v => (v < 0 ? "-$" : "+$") + Math.abs(v).toFixed(dec());   // a price difference, in that coin's decimals
+const hm = ts => { const d = new Date(ts * 1000); let h = d.getHours() % 12 || 12;
+  return h + ":" + String(d.getMinutes()).padStart(2, "0"); };
+
+function kfee(n, p) { return Math.ceil(0.07 * n * p * (1 - p) * 100 - 1e-9) / 100; }
+function contracts(p, d) { if (p <= 0) return 0; let n = Math.floor(d / p);
+  while (n > 0 && n * p + kfee(n, p) > d + 1e-9) n--; return n; }
+function cents(t) { t = String(t || "").trim().replace("¢", ""); if (!t) return null; let v = parseFloat(t);
+  if (isNaN(v)) return null; if (v < 1) v = v * 100; v = Math.round(v); return (v >= 1 && v <= 99) ? v : null; }
+function projected(d, p, t) { d = parseFloat(d); const c = cents(p), x = cents(t);
+  if (!(d > 0) || c == null || x == null || x <= c) return null; const n = contracts(c / 100, d);
+  if (n < 1) return null; return [n, Math.round((n * x / 100 - kfee(n, x / 100) - (n * c / 100 + kfee(n, c / 100))) * 100) / 100]; }
+
+function cleanTok(v) {               // a pasted line like  "token": "Ab3x-_9",  -> Ab3x-_9
+  v = String(v || "").replace(/[\u2018\u2019\u201c\u201d]/g, '"');
+  const m = v.match(/token"?\s*:\s*"([^"]+)"/i); if (m) v = m[1];
+  return v.replace(/[^A-Za-z0-9_-]/g, ""); }
+function saveTok() { TOKEN = cleanTok($("tok").value); localStorage.setItem("calldesk_token", TOKEN); start(); }
+function setSide(s) { if (s !== side) disarm(); side = s; $("bUp").className = "grow " + (s === "UP" ? "green" : "off");
+  $("bDown").className = "grow " + (s === "DOWN" ? "red" : "off"); }
+let DDBUSY = false;
+async function doubleDown() {
+  if (DDBUSY) return; DDBUSY = true; $("dd").disabled = true;
+  banner("sending", "DOUBLE DOWN…");
+  try { const r = await api("/api/scalp", {action: "double"});
+    banner(r.status, r.status === "confirmed" ? "DOUBLED DOWN" : "NOT DOUBLED", [r.msg]);
+  } catch (e) { banner("refused", "NOT DOUBLED", ["couldn't reach your PC"]); }
+  DDBUSY = false; $("dd").disabled = false;
+}
+function setMode(m) { mode = m; localStorage.setItem("calldesk_mode", m); if (S) setTimeout(() => render(S), 0);
+  $("mHold").className = m === "hold" ? "on" : ""; $("mTap").className = m === "tap" ? "on" : "";
+  $("scalpHint").textContent = m === "hold" ? "Hold to buy, let go to sell. If the app loses touch with your PC for a few seconds, the bot sells."
+    : "Tap to buy, tap again to sell. Keep the app open: if it closes or loses touch for a few seconds, the bot sells."; }
+
+// the live CALL's orders go into the empty rows once (per CALL), so Upd only needs the new cash out
+let FILLED_FOR = null, LAST_FILL = null;
+function rowVals() { return [0, 1, 2].map(i => ["d", "p", "x"].map(k => $(k + i).value.trim()).join("|")).join("/"); }
+function fillFromCall(c) {
+  const rows = [0, 1, 2], now = rowVals();
+  if (rows.some(i => ["d", "p", "x"].some(k => $(k + i) === document.activeElement))) return;   // never while typing
+  if (!c || c.cancelled || c.cashed || !c.legs || !c.legs.length) {      // no CALL here: take back only what WE filled in
+    if (LAST_FILL && now === LAST_FILL) { rows.forEach(i => ["d", "p", "x"].forEach(k => $(k + i).value = "")); rows.forEach(showProfit); }
+    FILLED_FOR = LAST_FILL = null; return;
+  }
+  const key = (c.coin || "BTC") + c.close + ":" + c.legs.map(l => l.price + "," + l.dollars + "," + l.tp).join(";");
+  if (FILLED_FOR === key) return;
+  FILLED_FOR = key;
+  if (now.replace(/[|/]/g, "") && now !== LAST_FILL) return;             // what you typed stays
+  rows.forEach(i => { const l = c.legs[i];
+    $("d" + i).value = l ? String(+l.dollars) : ""; $("p" + i).value = l ? String(Math.round(l.price * 100)) : "";
+    $("x" + i).value = l && l.tp ? String(Math.round(l.tp * 100)) : ""; showProfit(i); });
+  LAST_FILL = rowVals();
+}
+function buildRows() {
+  const tb = $("rows"); tb.innerHTML = "";
+  for (let i = 0; i < 3; i++) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td class="n">${i + 1}</td><td><input id="d${i}" inputmode="decimal"></td>
+      <td><input id="p${i}" inputmode="decimal"></td><td><input id="x${i}" inputmode="decimal"></td>
+      <td><button class="small" id="u${i}" onclick="updateTp(${i})">Upd</button></td>`;
+    tb.appendChild(tr);
+    const pr = document.createElement("tr");
+    pr.innerHTML = `<td></td><td colspan="4" class="profit" id="pr${i}"></td>`;
+    tb.appendChild(pr);
+    ["d", "p", "x"].forEach(k => $(k + i).addEventListener("input", () => showProfit(i)));
+  }
+}
+function showProfit(i) { const r = projected($("d" + i).value, $("p" + i).value, $("x" + i).value);
+  const el = $("pr" + i); el.textContent = r ? `Profit at cash out ${money(r[1])} (${r[0]})` : "";
+  el.style.color = r && r[1] < 0 ? "#ea4335" : "#34a853"; }
+
+async function api(path, body) {
+  const r = await fetch(path, {method: body ? "POST" : "GET", headers: {"X-Token": TOKEN, "X-Session": SESSION,
+    "Content-Type": "application/json"}, body: body ? JSON.stringify(body) : undefined});
+  if (r.status === 401) { let j = {}; try { j = await r.json(); } catch (e) {}
+    if (j.login) showAuth(); else showLogin("That access code didn't work."); throw new Error("401"); }
+  return r.json();
+}
+let bTimer = null;
+function hideBanner() { const b = $("banner"); b.classList.remove("show", "dragging"); b.style.removeProperty("--drag"); }
+(() => {                                                 // swipe the notification up to dismiss it
+  let y0 = null;
+  const b = () => $("banner");
+  addEventListener("touchstart", e => { if (e.target.closest && e.target.closest("#banner")) { y0 = e.touches[0].clientY; b().classList.add("dragging"); } }, {passive: true});
+  addEventListener("touchmove", e => { if (y0 == null) return; const dy = e.touches[0].clientY - y0;
+    b().style.setProperty("--drag", (dy < 0 ? dy : dy / 6) + "px"); }, {passive: true});
+  addEventListener("touchend", e => { if (y0 == null) return; const dy = (e.changedTouches[0] || {}).clientY - y0; y0 = null;
+    b().classList.remove("dragging");
+    if (dy < -25) hideBanner(); else b().style.setProperty("--drag", "0px"); }, {passive: true});
+})();
+// 12-03 22:28 the owner: Kalshi balances in the app. The PC reads /portfolio/balance every 10 s
+// while a phone is watching; the cash is on the top line (tap it for the breakdown) and in Settings.
+let BAL = null;
+const usd = v => "$" + Number(v).toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+function showBal(b) {
+  BAL = b || null;
+  $("bal").innerHTML = b ? `<i>Kalshi</i> ${usd(b.cash)}` : "";
+  const box = $("balBox");
+  if (!b) { box.style.display = "none"; return; }
+  const sh = Object.entries(b.shards || {});
+  box.style.display = "block";
+  box.innerHTML = `<h2 style="margin-bottom:4px">Kalshi balance</h2>
+    <div class="bx big"><span class="dim">Cash</span><b>${usd(b.cash)}</b></div>` +
+    (b.positions != null ? `<div class="bx"><span class="dim">In open positions</span><b>${usd(b.positions)}</b></div>
+    <div class="bx"><span class="dim">Total</span><b>${usd(b.cash + b.positions)}</b></div>` : "") +
+    (sh.length > 1 ? sh.map(([k, v]) => `<div class="bx"><span class="dim">Shard ${k}</span><span>${usd(v)}</span></div>`).join("") : "");
+}
+function balInfo() {
+  const b = BAL; if (!b) return;
+  const sh = Object.entries(b.shards || {});
+  banner("info", "Kalshi balance: " + usd(b.cash) + " cash",
+    (b.positions != null ? ["In open positions " + usd(b.positions), "Total " + usd(b.cash + b.positions)] : [])
+      .concat(sh.length > 1 ? sh.map(([k, v]) => "Shard " + k + " " + usd(v)) : []));
+}
+let LASTBAN = "";
+function banner(status, head, msgs) {
+  LASTBAN = (head + " " + (msgs || []).join(" ")).slice(0, 180);
+  const c = {confirmed: "linear-gradient(135deg,rgba(22,196,127,.92),rgba(11,140,90,.92))",
+             not_sold: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
+             partly_sold: "linear-gradient(135deg,rgba(255,159,28,.92),rgba(220,110,10,.92))",
+             selling: "linear-gradient(135deg,rgba(255,159,28,.92),rgba(220,110,10,.92))",
+             refused: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
+             expired: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
+             no_answer: "linear-gradient(135deg,rgba(255,77,94,.92),rgba(190,24,60,.92))",
+             sending: "rgba(40,48,68,.92)", info: "linear-gradient(135deg,rgba(45,58,92,.95),rgba(40,34,80,.95))"}[status] || "rgba(40,48,68,.92)";
+  const b = $("banner"); b.style.background = c; b.style.setProperty("--drag", "0px");
+  if (!b.classList.contains("show")) { void b.offsetWidth; b.classList.add("show"); }   // drops down from the top
+  b.innerHTML = head + (msgs && msgs.length ? `<small>${msgs.join(" | ").replace(/</g, "&lt;")}</small>` : "");
+  clearTimeout(bTimer);                 // good news fades quickly, problems stay longer; tap to close
+  if (status !== "sending") bTimer = setTimeout(hideBanner, status === "confirmed" ? 4000 : 12000);
+}
+const TABS = ["Call", "Scalp", "Wins", "Set"];
+let TAB = "Call", LASTTAB = "Call";
+const STRIPTABS = ["Call", "Scalp", "Wins"];
+function tab(t) {
+  if (!TABS.includes(t)) t = "Call";
+  TAB = t; if (t !== "Set") LASTTAB = t;
+  localStorage.setItem("calldesk_tab", t);
+  const under = t === "Set" ? LASTTAB : t, ai = STRIPTABS.indexOf(under);
+  STRIPTABS.forEach((x, i) => { const p = $("pg" + x);       // the three pages sit side by side and slide to `under`
+    p.style.transform = `translateX(${(i - ai) * 104}%)`; p.classList.toggle("on", x === under); });
+  $("pgSet").classList.toggle("on", t === "Set");            // settings is pulled down from the top
+  TABS.forEach(x => $("tb" + x).classList.toggle("on", x === t));
+  moveHL();
+  if (S) render(S);
+  if (t === "Set") { fillPaper(); fillMg(); fillAccount(); fillUpdates(); }
+}
+let HLAT = null, HLANIM = null;
+function moveHL(instant) {                                   // the glass droplet moves to the chosen button
+  const tb = $("tabs"), b = $("tb" + TAB), h = $("hl"), r = tb.getBoundingClientRect(), q = b.getBoundingClientRect();
+  if (!q.width) return;
+  const to = {x: q.left - r.left - tb.clientLeft, y: q.top - r.top - tb.clientTop, w: q.width, h: q.height};
+  document.documentElement.style.setProperty("--tabsH", Math.max(0, innerHeight - r.top + 4) + "px");
+  const from = HLAT, same = from && Math.abs(from.x - to.x) < 1 && Math.abs(from.y - to.y) < 1 && Math.abs(from.w - to.w) < 1;
+  HLAT = to;
+  const put = o => { h.style.width = o.w + "px"; h.style.height = o.h + "px"; h.style.transform = `translate(${o.x}px, ${o.y}px)`; };
+  if (instant || !from || same) { if (HLANIM && !same) HLANIM.stop(); if (!HLANIM || !same) put(to); return; }
+  // 12-04 21:11 the owner: no jiggle. The edge on the side you're heading goes all the way to where it
+  // ends while the other edge lags behind - the bubble stretches a little - then the back edge catches
+  // up and it rests in place. No overshoot, no squash.
+  const cur = HLANIM ? HLANIM.now() : from;
+  if (HLANIM) HLANIM.stop();
+  const E = {l: cur.x, r: cur.x + cur.w, t: cur.y, b: cur.y + cur.h};
+  const T = {l: to.x, r: to.x + to.w, t: to.y, b: to.y + to.h};
+  const right = T.l + T.r > E.l + E.r, down = T.t + T.b > E.t + E.b + 2;
+  const LEAD = 150, TRAIL = 260;                       // ms: quick - the front edge lands first, the back edge a beat later (21:11 "quick and intuitive")
+  const out = q => 1 - Math.pow(1 - q, 3), inout = q => q < .5 ? 4 * q * q * q : 1 - Math.pow(-2 * q + 2, 3) / 2;
+  const lead = k => (e) => out(Math.min(1, e / LEAD)), trail = k => (e) => out(Math.min(1, e / TRAIL));
+  const ease = {l: right ? trail() : lead(), r: right ? lead() : trail(), t: down ? trail() : lead(), b: down ? lead() : trail()};
+  const t0 = performance.now(); let raf = 0, live = Object.assign({}, E);
+  const step = () => {
+    const e = performance.now() - t0;
+    for (const s of ["l", "r", "t", "b"]) live[s] = E[s] + (T[s] - E[s]) * ease[s](e);
+    put({x: live.l, y: live.t, w: live.r - live.l, h: live.b - live.t});
+    if (e < TRAIL) raf = requestAnimationFrame(step); else { put(to); h.classList.remove("moving"); HLANIM = null; }
+  };
+  h.classList.add("moving");
+  HLANIM = {now: () => ({x: live.l, y: live.t, w: live.r - live.l, h: live.b - live.t}),
+            stop: () => { cancelAnimationFrame(raf); h.classList.remove("moving"); HLANIM = null; }};
+  step();
+}
+addEventListener("resize", () => { FIT = 0; fit(); moveHL(true); });
+let FIT = 0;
+function overflow() {                                        // the most any of the three pages would scroll
+  return Math.max(...STRIPTABS.map(x => { const p = $("pg" + x); return p.scrollHeight - p.clientHeight; }),
+                  document.scrollingElement.scrollHeight - innerHeight);
+}
+function fit() {                                             // step down a size until nothing has to scroll
+  const h = document.documentElement;
+  if (!FIT) { h.classList.remove("fit1", "fit2", "fit3"); }
+  while (FIT < 3 && overflow() > 0) { FIT++; h.classList.add("fit" + FIT); }
+  moveHL(true);
+}
+setInterval(() => { if (overflow() > 0) fit(); }, 1000);   // new text (a long message, a 2nd line) - fit again
+const HEAD = {confirmed: "CONFIRMED", not_sold: "NOT SOLD – still holding, riding to settlement",
+  partly_sold: "PARTLY SOLD – the rest rides to settlement", refused: "REFUSED",
+  expired: "NOT ACTED ON – too old", no_answer: "NO ANSWER – is the bot running?"};
+async function cmd(text, what) {
+  banner("sending", "SENT – " + what + "…");
+  try { const r = await api("/api/cmd", {text}); banner(r.status, (HEAD[r.status] || r.status) +
+    (r.status === "confirmed" ? " – " + what.toUpperCase() : ""), r.msgs); }
+  catch (e) { if (e.message !== "401") banner("no_answer", "NO CONNECTION to your PC"); }
+}
+function sendCall() {
+  const legs = []; let err = null, tot = 0;
+  for (let i = 0; i < 3; i++) {
+    const d = $("d" + i).value.trim(), p = $("p" + i).value.trim(), x = $("x" + i).value.trim();
+    if (!d && !p) { if (x) err = `row ${i + 1}: a cash out needs a $ amount and a price`; continue; }
+    const dv = parseFloat(d), c = cents(p);
+    if (!(dv > 0)) { err = `row ${i + 1}: spend $ must be a number over 0`; continue; }
+    if (c == null) { err = `row ${i + 1}: price must be 1-99c`; continue; }
+    let s = `${(c / 100).toFixed(2)} $${dv.toFixed(2)}`;
+    if (x) { const xc = cents(x); if (xc == null || xc <= c) { err = `row ${i + 1}: cash out must be over the ${c}c price`; continue; }
+      s += ` TP${(xc / 100).toFixed(2)}`; }
+    legs.push(s); tot += dv;
+    const per = S && S.limits.order; if (per && dv > per + 1e-9) err = `row ${i + 1}: $${dv} is over the $${per} per-order limit`;
+  }
+  if (!legs.length && !err) err = "fill in at least one order";
+  const cap = S && S.limits.window; if (!err && cap && tot > cap + 1e-9) err = `$${tot} is over the $${cap} limit`;
+  if (err) { banner("refused", "NOT SENT", [err]); return; }
+  // 12-05 20:32 the owner: a $75 CALL he says he never placed. A CALL now takes TWO taps: the first shows
+  // exactly what would be sent, the second (within 4 s, same CALL) sends it. Anything else cancels it.
+  const text = `CALL ${COIN === "BTC" ? "" : COIN + " "}${side} ${legs.join(" ")}`, b = $("sendBtn");
+  if (!ARMED || ARMED.text !== text || Date.now() - ARMED.at > 4000) {
+    ARMED = {text, at: Date.now()}; clearTimeout(ARMED_T);
+    b.textContent = `TAP AGAIN: ${COIN === "BTC" ? "" : COIN + " "}${side} $${tot % 1 ? tot.toFixed(2) : tot}`;
+    b.classList.add("armed");
+    ARMED_T = setTimeout(disarm, 4000);
+    return;
+  }
+  disarm();
+  cmd(text, (COIN === "BTC" ? "" : COIN + " ") + "call");
+}
+let ARMED = null, ARMED_T = null;
+function disarm() { ARMED = null; clearTimeout(ARMED_T); const b = $("sendBtn"); if (b) { b.textContent = "SEND CALL"; b.classList.remove("armed"); } }
+// 12-05 14:38 a CALL per coin: CASH OUT / SET / TP name the coin you're on (none = BTC, as before)
+const cw = () => COIN === "BTC" ? "" : COIN + " ";
+function cashOut() { disarm(); cmd(`CALL ${cw()}CASHOUT`, cw().toLowerCase() + "cashout"); }
+function updateTp(i) {
+  const d = $("d" + i).value.trim(), p = $("p" + i).value.trim(), x = $("x" + i).value.trim();
+  // 12-05 16:20 the owner: Update must re-set the cash out of a live bet - a cash out alone (spend and
+  // price left empty) changes that order's cash out; the rows are also filled in from the live CALL
+  const cl0 = S && S.call, L0 = (cl0 && !cl0.cancelled && !cl0.cashed && cl0.legs) || [];
+  if (!d && !p) {
+    if (!L0[i]) { banner("refused", "NOT SENT", [L0.length ? `the CALL has no order ${i + 1}` : `no ${cw()}CALL working - row ${i + 1} is empty`]); return; }
+    if (!x) return cmd(`CALL ${cw()}TP ${i + 1} OFF`, `update order ${i + 1}`);
+    const c0 = cents(x); if (c0 == null) { banner("refused", "NOT SENT", ["cash out must be 1-99c"]); return; }
+    return cmd(`CALL ${cw()}TP ${i + 1} ${(c0 / 100).toFixed(2)}`, `update order ${i + 1}`);
+  }
+  let k = 0; for (let j = 0; j <= i; j++) if ($("d" + j).value.trim() || $("p" + j).value.trim()) k++;
+  // 12-03 16:17: a changed price or $ changes the working order itself (CALL SET) - the bid is moved
+  const cl = S && S.call, L = (cl && !cl.cancelled && !cl.cashed && !cl.settled && cl.legs) || [];
+  const leg = L[k - 1], dv = parseFloat(d), pc = cents(p);
+  const changed = !leg || Math.abs(dv - leg.dollars) > 1e-9 || pc == null || Math.abs(pc / 100 - leg.price) > 1e-9;
+  if (changed) {
+    if (!cl || !L.length) { banner("refused", "NOT SENT", ["no CALL working - use SEND CALL"]); return; }
+    if (k > L.length + 1) { banner("refused", "NOT SENT", [`the CALL has ${L.length} order${L.length > 1 ? "s" : ""} - fill row ${L.length + 1} first`]); return; }
+    if (!(dv > 0)) { banner("refused", "NOT SENT", [`row ${i + 1}: spend $ must be a number over 0`]); return; }
+    if (pc == null) { banner("refused", "NOT SENT", [`row ${i + 1}: price must be 1-99c`]); return; }
+    const per = S.limits.order; if (per && dv > per + 1e-9) { banner("refused", "NOT SENT", [`$${dv} is over the $${per} per-order limit`]); return; }
+    let tp = " TP OFF";
+    if (x) { const xc = cents(x); if (xc == null || xc <= pc) { banner("refused", "NOT SENT", [`row ${i + 1}: cash out must be over the ${pc}c price`]); return; }
+      tp = ` TP${(xc / 100).toFixed(2)}`; }
+    return cmd(`CALL ${cw()}SET ${k} ${(pc / 100).toFixed(2)} $${dv.toFixed(2)}${tp}`, `change order ${k}`);
+  }
+  if (!x) return cmd(`CALL ${cw()}TP ${k} OFF`, `update order ${k}`);
+  const c = cents(x); if (c == null) { banner("refused", "NOT SENT", ["cash out must be 1-99c"]); return; }
+  cmd(`CALL ${cw()}TP ${k} ${(c / 100).toFixed(2)}`, `update order ${k}`);
+}
+function flip() { const v = parseFloat($("flip").value);
+  if (COIN !== "BTC") { banner("refused", "NOT SENT", ["FLIP works on BTC only - switch to BTC"]); return; }
+  if (!(v > 0)) { banner("refused", "NOT SENT", ["enter the $ to net"]); return; }
+  if (confirm(`FLIP this window so the other side nets +$${v.toFixed(2)}? This buys now.`)) cmd(`FLIP $${v.toFixed(2)}`, "flip"); }
+function toggle(what) {
+  if (!S) return;
+  const on = what === "INSURANCE" ? S.insurance : S.reversals;
+  if (on == null) { banner("refused", "NOT SENT", ["can't read that switch"]); return; }
+  if (what === "REVERSALS") {          // 12-03 13:45: the reversal bet after Insurance sells, nothing else
+    if (!on && !confirm("Turn the reversal bet back on? When Insurance sells a winner, part of the profit buys the other side - real money.")) return;
+    banner("sending", "SENT – reversal bet…");
+    api("/api/reversal", {on: !on}).then(r => banner(r.status, r.status === "confirmed" ? "CONFIRMED – REVERSAL BET" : "REFUSED", r.msgs))
+      .catch(e => { if (e.message !== "401") banner("refused", "NOT SENT", ["This PC's app server is too old for the reversal bet button - it needs OU.029"]); });
+    return;
+  }
+  cmd(`${what} ${on ? "OFF" : "ON"}`, what.toLowerCase());
+}
+
+// ---- scalp
+let beat = null, held = false, starting = null;
+function beats(on) { if (on && !beat) beat = setInterval(() => api("/api/scalp", {action: "beat"}).catch(() => {}), 500);
+  if (!on && beat) { clearInterval(beat); beat = null; } }
+async function scalpStart(s) {
+  const d = parseFloat($("sz").value);
+  banner("sending", `SCALP – buying ${s}…`);
+  beats(true);
+  starting = api("/api/scalp", {action: "start", side: s, dollars: d, coin: COIN}).then(r => {
+    banner(r.status, r.status === "confirmed" ? "BOUGHT" : "REFUSED", [r.msg]);
+    if (r.status !== "confirmed") beats(false); return r.status; })
+    .catch(() => { banner("no_answer", "NO CONNECTION to your PC"); beats(false); return "x"; });
+  return starting;
+}
+async function scalpStop() {
+  banner("sending", "SCALP – selling…");
+  if (starting) { const st = await starting; starting = null; if (st !== "confirmed") return; }
+  // 12-04: the phone says when it sent the sell, so the PC can log how long the trip took
+  const r = await api("/api/scalp", {action: "stop", sent: Date.now() / 1000 + CLK}).catch(() => null);
+  beats(false);
+  if (r) banner(r.status, r.status === "confirmed" ? "SOLD" : r.status === "selling" ? "SELLING – trying again every second"
+    : r.status === "partly_sold" && /still selling/.test(r.msg || "") ? "PARTLY SOLD – still selling the rest"
+    : (HEAD[r.status] || r.status), [r.msg]);
+  else banner("no_answer", "NO CONNECTION – the bot sells by itself in a few seconds");
+}
+function wireScalp(btn, s) {
+  const down = e => { e.preventDefault();
+    if (mode === "hold" && !held && S && S.scalp && S.scalp.open && !starting) { scalpStop(); return; }   // held while away: a tap sells it
+    if (mode === "hold") { if (held) return; held = true; scalpStart(s); }
+    else { if (S && S.scalp && S.scalp.open) scalpStop(); else scalpStart(s); } };
+  const up = e => { if (mode === "hold" && held) { e.preventDefault(); held = false; scalpStop(); } };
+  btn.addEventListener("pointerdown", down);
+  ["pointerup", "pointercancel", "pointerleave"].forEach(t => btn.addEventListener(t, up));
+  btn.addEventListener("contextmenu", e => e.preventDefault());
+}
+
+// ---- state
+// the 24-hour high / low straight from Coinbase in the app, for a server that doesn't supply it
+// (anything new that the screen can do on its own reaches everyone live, with no server update)
+let H24web = null;
+async function h24web() {
+  if (S && S.h24) return;
+  try {
+    const r = await fetch(`https://api.exchange.coinbase.com/products/${COIN}-USD/stats`, {cache: "no-store"});
+    const j = await r.json(); const hi = parseFloat(j.high), lo = parseFloat(j.low), la = parseFloat(j.last);
+    if (lo > 0 && hi >= lo) H24web = {high: hi, low: lo, last: la || null, at: Date.now() / 1000};
+  } catch (e) { /* no luck: the Day numbers stay */ }
+}
+setInterval(h24web, 5000); setTimeout(h24web, 500);
+// 12-03 22:11 the owner: the 24hr card "looks ridiculous" - a 10-minute squiggle in a 24-hour box.
+// Now it draws the whole 24 hours: Coinbase's 5-minute candles (straight from the phone), plus the
+// live price at the end.
+let CANDLES = null, CANDLES_COIN = null, DRAWIN = 0;
+async function candles() {
+  const coin = COIN;
+  try {
+    const r = await fetch(`https://api.exchange.coinbase.com/products/${coin}-USD/candles?granularity=300`, {cache: "no-store"});
+    const j = await r.json();
+    if (!Array.isArray(j) || j.length < 12 || coin !== COIN) return;
+    const c = j.map(x => [+x[0], +x[1], +x[2], +x[3], +x[4]]).filter(x => x[4] > 0).sort((a, b) => a[0] - b[0]);
+    const end = c[c.length - 1][0];
+    if (CANDLES_COIN !== coin || !CANDLES) DRAWIN = performance.now();   // draw it in, left to right
+    CANDLES = c.filter(x => x[0] >= end - 86400 + 300); CANDLES_COIN = coin;
+  } catch (e) { /* no candles: the card falls back to the live trail */ }
+}
+setInterval(candles, 60000); setTimeout(candles, 600);
+let UI0 = null;
+function maybeReload(s) {           // a new shared screen: reload, but never mid-scalp or while typing
+  if (!s.ui) return;
+  if (UI0 === null) { UI0 = s.ui; return; }
+  if (s.ui === UI0) return;
+  const typing = document.activeElement && document.activeElement.tagName === "INPUT";
+  const open = s.scalp && s.scalp.open;
+  if (held && !open && !starting) { HELDX = (HELDX || 0) + 1; if (HELDX > 5) { held = false; HELDX = 0; } } else HELDX = 0;
+  if (held || beat || starting || open || typing || SETDIRTY) {
+    // 12-03 17:14 the owner didn't get the new price tiles: something kept the reload waiting.
+    // Now it says so up top, and one tap loads the new screen.
+    $("upd").style.display = "inline-block"; return; }
+  location.reload();
+}
+let HELDX = 0;
+// the countdown runs on the phone, second by second, set against the PC's clock on every update
+// (updates from the PC can be 1-3 s apart while it asks Kalshi for the book)
+let CLK = 0;
+// profit in the window that's running, like Kalshi's bubble: an open scalp, else the CALL's filled
+// contracts valued at the bid you'd sell into now (less Kalshi's taker fee), plus anything already
+// sold at its take profit, minus what they cost. Trades made on Kalshi's own site aren't in it.
+// 12-09 13:59 the owner: "if I'm in a bet and decide to scalp as well it will replace the profit and loss with
+// only the scalps profit and loss. Instead it needs to reflect the combined total" - the CALL and the scalp
+// are added up; tap the pill for each one.
+function livePnl(s) {
+  const parts = [], o = s.scalp && s.scalp.open;
+  if (o && o.now_pnl != null && (o.coin || "BTC") === COIN) parts.push({k: "Scalp", pnl: o.now_pnl, value: o.bid != null ? o.n * o.bid : 0});
+  const c = callPnl(s);
+  if (c) parts.push(Object.assign({k: "Call"}, c));
+  if (!parts.length) return null;
+  return {pnl: Math.round(parts.reduce((a, x) => a + x.pnl, 0) * 100) / 100,
+          value: parts.reduce((a, x) => a + x.value, 0), parts: parts};
+}
+// 12-09 12:53 the owner: "Paper trading option in settings that also allows you to put in whatever budget you want"
+let PAPER = null;
+function paperTop(p) {
+  const on = !!(p && p.on), was = PAPER && PAPER.on;
+  PAPER = p || (PAPER && !on ? Object.assign({}, PAPER, {on: false}) : PAPER);
+  $("paperBar").classList.toggle("show", on);
+  if (on) { $("paperBar").textContent = `PAPER TRADING · ${usd(p.cash + p.in_trades)} · ${money(p.pnl)} since start`;
+    $("bal").innerHTML = `<i>Paper</i> ${usd(p.cash)}`; }
+  if (TAB === "Set" && on !== !!was) fillPaper();
+}
+async function fillPaper() {
+  const box = $("paperBox");
+  let p; try { p = await api("/api/paper"); } catch (e) { return; }
+  if (!p || p.error) { box.style.display = "none"; return; }
+  PAPER = p;
+  const tr = (p.last || []).filter(h => h.what !== "start").slice(0, 8).map(h => {
+    const t = hm(h.at), x = h.pnl != null ? ` <b class="${h.pnl >= 0 ? "pos" : "neg"}">${money(h.pnl)}</b>` : "";
+    const what = esc(h.what) + (h.side ? " " + (h.side === "YES" ? "UP" : "DOWN") : "") + (h.n ? " " + h.n : "")
+      + (h.px ? " @ " + Math.round(h.px * 100) + "¢" : "");
+    return `${t} ${what}${x}`; }).join("<br>");
+  box.innerHTML = `<h2 style="margin-bottom:2px">Paper trading</h2>
+    <div class="dim">Practice with play money on Kalshi's live prices and fees. Nothing goes to Kalshi while it's on.</div>
+    <div class="srow" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+      <span>Paper trading</span>
+      <button class="${p.on ? "orange" : "off"}" style="min-width:76px" onclick="paperSet({on: ${!p.on}})">${p.on ? "ON" : "OFF"}</button></div>
+    <div class="row"><span style="align-self:center;white-space:nowrap">Budget $</span>
+      <input id="pBudget" inputmode="decimal" value="${p.budget}" style="text-align:right">
+      <button onclick="paperSet({budget: $('pBudget').value, reset: ${p.on}})">${p.on ? "Reset" : "Set"}</button></div>
+    ${p.on || p.trades ? `<div>Balance <b>${usd(p.cash)}</b>${p.in_trades ? ` + ${usd(p.in_trades)} in trades` : ""} ·
+      <b class="${p.pnl >= 0 ? "pos" : "neg"}">${money(p.pnl)}</b> since the start</div>
+      <div class="dim">${p.trades} trade${p.trades === 1 ? "" : "s"} closed · ${p.won} won</div>` : ""}
+    ${tr ? `<div class="ptrades">${tr}</div>` : ""}`;
+  box.style.display = "flex";
+}
+// 12-09 16:18 the owner: "Paper trade martingales with a $15k balance starting with a $5 bet. No cutoff"
+let MGARM = 0;
+async function fillMg() {
+  const box = $("mgBox");
+  let m; try { m = await api("/api/mg15k"); } catch (e) { return; }
+  if (!m || m.error) { box.style.display = "none"; return; }
+  const st = m.stats, r = m.run, lr = m.last_run;
+  box.innerHTML = `<h2 style="margin-bottom:2px">Paper Martingale · $${Math.round(m.start_bank).toLocaleString()}</h2>
+    <div class="dim">Paper only. After 3 windows end the same way it bets against the streak: $5 first, then each bet is sized
+      to win back everything lost plus what the first $5 bet would have made. No cutoff.</div>
+    <div>Bank <b>${usd(m.bank)}</b> · <b class="${st.pnl >= 0 ? "pos" : "neg"}">${money(st.pnl)}</b> ·
+      ${st.runs} run${st.runs === 1 ? "" : "s"} · longest ${st.longest} bet${st.longest === 1 ? "" : "s"}</div>
+    <div class="dim">Biggest bet ${usd(st.max_bet)} · lowest bank ${usd(st.low_bank)}${st.busts ? ` · <b class="neg">${st.busts} bust</b>` : ""}</div>
+    ${r ? `<div><b>Run on:</b> ${r.side}, bet ${r.bets}${r.bet_cost ? ` ($${r.bet_cost.toFixed(2)} at ${Math.round(r.bet_price * 100)}¢)` : ""}${r.lost ? `, down ${usd(r.lost)} so far` : ""}</div>`
+      : `<div class="dim">Waiting for 3 windows in a row the same way${lr ? ` · last run: ${lr.outcome} after ${lr.bets} bet${lr.bets === 1 ? "" : "s"}, ${money(lr.pnl)}` : ""}</div>`}
+    ${m.busted ? `<div class="neg"><b>BUST</b> - bet ${m.busted.bets + 1} needed ${usd(m.busted.needed)} with ${usd(m.busted.bank)} left. Stopped.</div>` : ""}
+    <button class="grow" onclick="mgReset()">Reset to $15,000</button>`;
+  box.style.display = "flex";
+}
+async function mgReset() {
+  if (Date.now() - MGARM > 4000) { MGARM = Date.now(); banner("refused", "TAP RESET AGAIN", ["Clears the paper Martingale's bank and stats"]); return; }
+  MGARM = 0; let j; try { j = await api("/api/mg15k", {reset: true}); } catch (e) { return; }
+  banner(j.status, j.msg); fillMg();
+}
+let PRARM = 0;
+async function paperSet(b) {
+  if (b.reset && Date.now() - PRARM > 4000) { PRARM = Date.now(); banner("refused", "TAP RESET AGAIN", ["Starts paper trading over with this budget"]); return; }
+  PRARM = 0;
+  let j; try { j = await api("/api/paper", b); } catch (e) { return; }
+  banner(j.status === "confirmed" ? "confirmed" : "refused", j.msg || "");
+  if (j.paper) paperTop(j.paper); fillPaper();
+}
+// 12-09 11:16 the owner: "Median Swing ... how much bitcoin is swinging over the course of 60 seconds"
+let SW = null;
+function showSwing(w) {
+  SW = w || null; const el = $("swing");
+  if (!w) { el.style.display = "none"; return; }
+  el.className = w.level; el.style.display = "block";
+  el.innerHTML = `Swing ${moneyP(w.med60).slice(1)}/min · <b>${w.away.toFixed(1)} away · reach ${w.reach.toFixed(1)}</b>`;
+}
+function swingInfo() {
+  if (!SW) return;
+  banner("confirmed", "MEDIAN SWING", [`${COIN}'s typical 60-second move over the last ${SW.mins} min is ${moneyP(SW.med60).slice(1)}.`
+    + ` The strike is ${SW.away.toFixed(1)} of those away; with the time left, price typically reaches about ${SW.reach.toFixed(1)}.`
+    + ` Green: out of reach · yellow: close · red: a cross is very plausible. A guide, not a signal.`]);
+}
+let WN = null, WNI = 0;
+async function whatsNew(force) {
+  let w; try { w = await api("/api/whatsnew"); } catch (e) { return; }
+  if (!w || !w.version || !(w.items || []).length) return;
+  if (!force && localStorage.getItem("calldesk_wn_seen") === w.version) return;
+  WN = w; WNI = 0; wnShow(); $("wn").classList.add("show");
+}
+function wnShow() {
+  const it = WN.items[WNI], last = WNI === WN.items.length - 1;
+  $("wnTag").textContent = `What's new in ${WN.version}` + (WN.items.length > 1 ? ` · ${WNI + 1} of ${WN.items.length}` : "");
+  $("wnImg").src = it.image ? it.image + "?v=" + encodeURIComponent(WN.version) : ""; $("wnImg").alt = it.title || "";
+  $("wnTitle").textContent = it.title || ""; $("wnText").textContent = it.text || "";
+  $("wnDots").innerHTML = WN.items.length > 1 ? WN.items.map((x, i) => `<i class="${i === WNI ? "on" : ""}"></i>`).join("") : "";
+  const b = $("wnNext"); b.textContent = last ? "Close" : "→"; b.classList.toggle("close", last);
+  b.setAttribute("aria-label", last ? "Close" : "Next");
+}
+function wnNext() {
+  if (WNI < WN.items.length - 1) { WNI++; return wnShow(); }
+  $("wn").classList.remove("show"); localStorage.setItem("calldesk_wn_seen", WN.version);
+}
+let LASTP = null, HELDTOLD = null;
+function heldAway(s) {                     // 12-09 Hold While Away: say so once when you come back
+  const o = s.scalp && s.scalp.open;
+  if (!o || !o.held_away || HELDTOLD === o.held_away) return;
+  HELDTOLD = o.held_away;
+  banner("confirmed", `HELD WHILE YOU WERE AWAY - ${o.n} ${o.side === "YES" ? "UP" : "DOWN"}`,
+    [`Now ${o.now_pnl != null ? money(o.now_pnl) : "-"}. Tap UP or DOWN on the Scalp page to sell.`]);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden" && S && S.scalp && S.scalp.open && TOKEN)
+    fetch("/api/scalp", {method: "POST", keepalive: true, headers: {"X-Token": TOKEN, "X-Session": SESSION,
+      "Content-Type": "application/json"}, body: JSON.stringify({action: "away"})}).catch(() => {});
+});
+function pnlParts() {
+  if (!LASTP) return;
+  const t = LASTP.parts.map(x => `${x.k} ${money(x.pnl)}`).join(" · ");
+  banner("confirmed", LASTP.parts.length > 1 ? `${t} · Total ${money(LASTP.pnl)}` : `${t} - cash out now: $${LASTP.value.toFixed(2)}`);
+}
+function callPnl(s) {
+  const c = s.call;
+  if (!c || !c.open_now || c.cashed || !s.yes_bid || !s.yes_ask || (c.coin || "BTC") !== COIN) return null;
+  const bid = c.side === "YES" ? s.yes_bid : 1 - s.yes_ask;
+  let cost = 0, held = 0, got = 0, fees = 0, filled = 0;
+  (c.legs || []).forEach(l => { const n = l.n || 0, sold = Math.min(n, l.tp_sold || 0);
+    filled += n; cost += n * (l.price || 0); held += n - sold;
+    if (sold) { got += sold * (l.tp || bid); fees += kfee(sold, l.tp || bid); } });
+  if (!filled) return null;
+  const value = held * bid - (held ? kfee(held, bid) : 0);
+  return {pnl: Math.round((value + got - fees - cost) * 100) / 100, value: value};
+}
+function tick() {
+  if (!S) return;
+  const l = Math.max(0, Math.floor(S.close - (Date.now() / 1000 + CLK)));
+  const t = `${Math.floor(l / 60)}:${String(l % 60).padStart(2, "0")}`;
+  if ($("left").textContent !== t) $("left").textContent = t;
+  const fr = Math.max(0, Math.min(1, (S.close - (Date.now() / 1000 + CLK)) / 900));    // the ring: time left
+  $("ringfg").setAttribute("stroke-dashoffset", String(Math.round((1 - fr) * 1000) / 10));
+  $("ring").classList.toggle("late", l < 60);
+}
+setInterval(tick, 200);
+// ---- Charts page (12-05 08:30 the owner): "display all the charts for each coin we have in the app with
+// their contract prices listed as well ... switch between live, 5m, 15m, and 1hr". The PC sends every
+// coin at once (/api/multi, once a second while this page is open); the hour before it started watching
+// a coin comes from Coinbase's 1-minute candles, fetched by the phone.
+let CH = {sc: {}, open: false, timer: null, ctimer: null, data: {}, cand: {}, range: +(localStorage.getItem("calldesk_chr") || 120), first: true};
+function openCharts() {
+  CH.open = true; CH.first = true; $("chartsPg").classList.add("on"); $("chartsPg").setAttribute("aria-hidden", "false");
+  chRangeUI(); buildCharts(); chPoll(); chCandles(); clearInterval(CH.timer); clearInterval(CH.ctimer);
+  CH.timer = setInterval(chPoll, 1000); CH.ctimer = setInterval(chCandles, 60000);
+}
+function closeCharts() {
+  CH.open = false; $("chartsPg").classList.remove("on"); $("chartsPg").setAttribute("aria-hidden", "true");
+  clearInterval(CH.timer); clearInterval(CH.ctimer);
+}
+function chRangeUI() { [...$("chRng").children].forEach(b => b.classList.toggle("on", +b.dataset.r === CH.range)); }
+$("chRng").addEventListener("click", e => { const r = e.target.dataset && +e.target.dataset.r; if (!r) return;
+  CH.range = r; localStorage.setItem("calldesk_chr", String(r)); chRangeUI(); CH.sc = {}; drawCharts(); });
+function buildCharts() {
+  const coins = (S && S.coins) || ["BTC", "DOGE", "ETH", "SOL", "XRP"];
+  if ($("chList").dataset.k === coins.join()) return;
+  $("chList").dataset.k = coins.join();
+  $("chList").innerHTML = coins.map(c => `<div class="chCard" id="chc_${c}"><div class="chTop"><b class="c">${c}</b>
+    <span class="px" id="chp_${c}">-</span><span class="vs dim" id="chv_${c}"></span></div>
+    <div class="chBk"><span class="u">UP <b id="chu_${c}">-</b></span><span class="d">DOWN <b id="chd_${c}">-</b></span></div>
+    <div class="chWhy" id="chw_${c}"></div>
+    <canvas id="chg_${c}"></canvas></div>`).join("");
+}
+async function chPoll() {
+  if (!CH.open || CH.busy) return;               // never two asks in flight
+  CH.busy = true; let r;
+  try { r = await api("/api/multi" + (CH.first ? "?full=1" : "")); CH.err = r && r.coins ? null : "the PC's app server needs a restart"; }
+  catch (e) { CH.err = "the PC isn't answering"; drawCharts(); return; } finally { CH.busy = false; }
+  if (!r || !r.coins) return;
+  const full = CH.first; CH.first = false; CH.close = r.close;
+  r.coins.forEach(c => {
+    const d = CH.data[c.coin] || (CH.data[c.coin] = {pts: []});
+    const tr = (c.trail || []).map(x => [x[0], x[1]]);
+    if (full || !d.pts.length) d.pts = tr;
+    else { const last = d.pts.length ? d.pts[d.pts.length - 1][0] : 0; tr.forEach(x => { if (x[0] > last) { d.pts.push(x); d.tipAt = performance.now(); } }); }
+    const cut = Date.now() / 1000 + CLK - 3700; while (d.pts.length && d.pts[0][0] < cut) d.pts.shift();
+    Object.assign(d, {px: c.px, strike: c.strike, yb: c.yes_bid, ya: c.yes_ask, ticker: c.ticker, why: c.why});
+  });
+  drawCharts();
+}
+async function chCandles() {
+  const coins = (S && S.coins) || ["BTC", "DOGE", "ETH", "SOL", "XRP"];
+  await Promise.all(coins.map(async c => { try {
+    const j = await (await fetch(`https://api.exchange.coinbase.com/products/${c}-USD/candles?granularity=60`, {cache: "no-store"})).json();
+    if (Array.isArray(j)) CH.cand[c] = j.map(x => [+x[0] + 60, +x[4]]).filter(x => x[1] > 0).sort((a, b) => a[0] - b[0]);
+  } catch (e) {} }));
+  drawCharts();
+}
+function chSeries(c, from) {                     // Coinbase minutes before the PC's 1-second prices, then those
+  const d = CH.data[c] || {pts: []}, live = d.pts.filter(p => p[0] >= from);
+  const t0 = live.length ? live[0][0] : Infinity;
+  const older = (CH.cand[c] || []).filter(p => p[0] >= from && p[0] < t0);
+  return older.concat(live);
+}
+function chMoney(v, dp) { return v == null ? "-" : "$" + Number(v).toLocaleString("en-US", {minimumFractionDigits: dp, maximumFractionDigits: dp}); }
+function drawCharts() {
+  if (!CH.open) return;
+  const now = Date.now() / 1000 + CLK, from = now - CH.range;
+  const cl = CH.close || Math.ceil(now / 900) * 900;
+  { const l = Math.max(0, Math.floor(cl - now)); $("chLeft").textContent = `${Math.floor(l / 60)}:${String(l % 60).padStart(2, "0")} left`; }
+  ((S && S.coins) || ["BTC", "DOGE", "ETH", "SOL", "XRP"]).forEach(c => {     // every card, even before the PC answers
+    if (!$("chp_" + c)) return;
+    const d = CH.data[c] || {pts: []}, dp = DEC[c] != null ? DEC[c] : 2, pts = chSeries(c, from);
+    const px = d.px != null ? d.px : (pts.length ? pts[pts.length - 1][1] : null);
+    $("chp_" + c).textContent = chMoney(px, dp);
+    const diff = px != null && d.strike ? px - d.strike : null;
+    $("chv_" + c).innerHTML = diff == null ? "" :
+      `<span class="${diff >= 0 ? "pos" : "neg"}">${diff >= 0 ? "+" : "-"}${chMoney(Math.abs(diff), dp)}</span> vs ${chMoney(d.strike, dp)}`;
+    const ok = !CH.err && d.yb != null && d.ya != null && d.yb <= d.ya;    // 0/1¢ near the close is a real price
+    $("chu_" + c).textContent = ok ? `${Math.round(d.yb * 100)}/${Math.round(d.ya * 100)}¢` : "-";
+    $("chd_" + c).textContent = ok ? `${Math.round((1 - d.ya) * 100)}/${Math.round((1 - d.yb) * 100)}¢` : "-";
+    $("chw_" + c).textContent = ok ? "" : (d.why ? "No contract prices: " + d.why : CH.err ? "No contract prices: " + CH.err : "");
+    CH.sc[c] = CH.sc[c] || {lo: null, hi: null, r: null};
+    drawPriceChart($("chg_" + c), {hist: chSeries(c, now - 3700), range: CH.range, coin: c, strike: d.strike, tipAt: d.tipAt || 0,
+      sc: CH.sc[c], pnl: c === COIN ? G.pnl.v : null, cand: CH.cand[c] || null, pulse: false});
+  });
+}
+function drawMini(cv, pts, strike, t0, t1, px) {
+  const dpr = window.devicePixelRatio || 1, W = Math.round(cv.clientWidth * dpr), H = Math.round(cv.clientHeight * dpr);
+  if (W < 10 || H < 10) return;
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  const g = cv.getContext("2d"), k = dpr; g.clearRect(0, 0, W, H);
+  if (px != null) pts = pts.concat([[t1, px]]);
+  if (pts.length < 2) { g.fillStyle = "rgba(255,255,255,.35)"; g.font = `${11 * k}px -apple-system, sans-serif`;
+    g.fillText("waiting for prices…", 8 * k, H / 2); return; }
+  let lo = Math.min(...pts.map(p => p[1])), hi = Math.max(...pts.map(p => p[1]));
+  if (strike && strike > lo - (hi - lo) * 1.5 && strike < hi + (hi - lo) * 1.5) { lo = Math.min(lo, strike); hi = Math.max(hi, strike); }
+  if (hi - lo < 1e-9) { hi += Math.abs(hi) * 1e-4 + 1e-9; lo -= Math.abs(lo) * 1e-4 + 1e-9; }
+  const pad = (hi - lo) * 0.1; lo -= pad; hi += pad;
+  const endX = W - 10 * k, x = t => Math.max(0, (t - t0) / (t1 - t0)) * endX, y = v => 4 * k + (hi - v) / (hi - lo) * (H - 8 * k);
+  const ys = strike ? Math.min(H, Math.max(0, y(strike))) : H, fr = Math.max(0.001, Math.min(.999, ys / H));
+  const grad = g.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "#5cf08c"); grad.addColorStop(fr, "#5cf08c"); grad.addColorStop(fr, "#ff6b5e"); grad.addColorStop(1, "#ff6b5e");
+  if (strike && ys > 0 && ys < H) { g.setLineDash([4 * k, 4 * k]); g.strokeStyle = "rgba(255,255,255,.3)"; g.lineWidth = k;
+    g.beginPath(); g.moveTo(0, ys); g.lineTo(W, ys); g.stroke(); g.setLineDash([]); }
+  g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(x(p[0]), y(p[1])) : g.moveTo(x(p[0]), y(p[1])));
+  g.strokeStyle = grad; g.lineWidth = 2 * k; g.lineJoin = "round"; g.stroke();
+  const lp = pts[pts.length - 1], up = !strike || lp[1] >= strike;
+  g.fillStyle = up ? "#5cf08c" : "#ff6b5e"; g.beginPath(); g.arc(x(lp[0]), y(lp[1]), 3.5 * k, 0, 7); g.fill();
+}
+// ---- Feedback (12-05 16:32 the owner): suggestions or problems from anyone's app, collected on the owner's PC
+let FBKIND = "problem", FBLAST = "";
+function fbToggle(force) {
+  const f = $("fbForm"), on = force != null ? force : f.style.display === "none";
+  f.style.display = on ? "" : "none"; $("fbOpen").textContent = on ? "Close feedback" : "Feedback";
+  if (on) { FBLAST = LASTBAN;                // the last message before the form opened
+    $("fbName").value = localStorage.getItem("calldesk_fbname") || ""; setTimeout(() => $("fbText").focus(), 50); }
+}
+$("fbKind").addEventListener("click", e => { const k = e.target.dataset && e.target.dataset.k; if (!k) return;
+  FBKIND = k; [...$("fbKind").children].forEach(b => b.classList.toggle("on", b.dataset.k === k)); });
+async function fbSend() {
+  const text = $("fbText").value.trim(), name = $("fbName").value.trim();
+  if (!text) { banner("refused", "NOT SENT", ["type your feedback first"]); return; }
+  localStorage.setItem("calldesk_fbname", name);
+  $("fbSend").disabled = true; banner("sending", "SENDING FEEDBACK…", []);
+  const ctx = {coin: COIN, tab: LASTTAB || TAB, last: FBLAST, mode: typeof mode !== "undefined" ? mode : "",
+               screen: innerWidth + "x" + innerHeight, app: (navigator.userAgent.match(/(iPhone|Android|iPad|Windows|Mac)/) || ["?"])[0]};
+  try {
+    const r = await api("/api/feedback", {text, name, kind: FBKIND, ctx});
+    if (r && r.status === "confirmed") { banner("confirmed", "FEEDBACK SENT", [r.msg]); $("fbText").value = ""; fbToggle(false); }
+    else banner("refused", "NOT SENT", [(r && r.msg) || "the PC's app server needs the newest update for Feedback"]);
+  } catch (e) { banner("refused", "NOT SENT", ["the PC's app server needs the newest update for Feedback"]); }
+  $("fbSend").disabled = false;
+}
+
+// ---- settings (12-03): limits, insurance, reversals, scalping - straight into config.json on your PC
+const SETUI = [
+  ["CALL limits"], ["CALL_MAX_ORDER_DOLLARS", "$"], ["CALL_MAX_DOLLARS", "$"],
+  ["Insurance"], ["TP_ENABLED"], ["TP_PRICE", "¢"], ["TP_TRAIL", "¢"],
+  ["Reversal bet (after Insurance)"], ["TP_REVERSE_PCT", "%"], ["TP_REVERSE_MAX", "$"], ["TP_LADDER_PCT", "%"],
+  ["Scalping"], ["SCALP_ENABLED"], ["SCALP_MAX_DOLLARS", "$"], ["SCALP_DD_REPEAT"], ["SCALP_HOLD_AWAY"],
+];
+let SETDIRTY = false, SETBUILT = "";
+// 12-03 13:38 the owner: 'the little "i" ... so users can have an explanation of each function'
+const INFO = {
+  CALL_MAX_ORDER_DOLLARS: "The most one order (one row on the CALL tab) can spend, Kalshi's fee included. A CALL with a row over this is refused before anything is bought.",
+  CALL_MAX_DOLLARS: "The most one CALL can spend in a window, all of its rows together (up to 3). A CALL over this is refused.",
+  TP_ENABLED: "Insurance watches your open positions and sells a winner to lock it in if its price turns against you. OFF: nothing is sold for you and every position rides to the end of its window.",
+  TP_PRICE: "Insurance starts watching a position once your side is worth this much. 92 means once a contract is at 92¢ or more.",
+  TP_TRAIL: "Once Insurance is watching, it sells if the price falls this far from the highest it reached. 7 means 7¢ below the peak.",
+  TP_REVERSE_PCT: "When Insurance sells a winner, this share of that sale's profit immediately buys the OTHER side, to catch a reversal. 20 = 20% of the profit. 0 = off. The REVERSALS button on the CALL tab turns it off and back on to the same %.",
+  TP_REVERSE_MAX: "The most one reversal bet can spend, however big Insurance's profit was.",
+  TP_LADDER_PCT: "Another share of the same profit rests small buy orders on the other side, one every 1¢ from just under the reversal bet's price down to 1¢ - so a bigger reversal fills more. 0 = no ladder.",
+  SCALP_ENABLED: "Lets the SCALP tab trade. Hold (or tap) UP or DOWN to buy, let go (or tap again) to sell. If the app loses touch with your PC for a few seconds, the bot sells for you. OFF: the scalp buttons can't buy anything.",
+  SCALP_HOLD_AWAY: "ON: if you leave the app (or it loses touch with your PC) with a scalp open, the bot does NOT sell it - it rides until you come back and tap UP or DOWN to sell, or settles at Kalshi when the window ends. OFF: the bot sells a few seconds after the app goes away, and cashes out 20 s before the window ends.",
+  SCALP_DD_REPEAT: "Double Down (Tap mode, while a scalp is open) buys the same side again for the scalp's current $, so the bet doubles - never past Max $ per window. OFF: once per scalp. ON: it can double again ($5 → $10 → $20 …) until the window budget is reached.",
+  SCALP_MAX_DOLLARS: "The most one scalp can spend. The Size $ on the SCALP tab can't go over this.",
+};
+function info(k) { const m = S && S.settings && S.settings[k];
+  banner("info", (m ? m.label : k) + " ⓘ", [INFO[k] || "No description yet."]); }
+const shown = (k, v) => v == null ? "" : k.endsWith("_PCT") || k === "TP_PRICE" || k === "TP_TRAIL"
+  ? String(Math.round(v * 10000) / 100) : String(v);
+const stored = (k, t) => { const x = parseFloat(String(t).replace(/[$¢%]/g, ""));
+  return isNaN(x) ? NaN : (k.endsWith("_PCT") || k === "TP_PRICE" || k === "TP_TRAIL") ? Math.round(x * 100) / 10000 : x; };
+function fillSettings(force) {
+  const st = S && S.settings;
+  if (!st) { if (S && SETBUILT !== "old") { SETBUILT = "old"; $("setBox").innerHTML =
+    `<div class="dim" style="font-size:14px">This PC's app server is too old for settings. Ask for the latest app server update (OU.029) and restart it.</div>`; } return; }
+  const keys = SETUI.filter(r => r.length === 2 || r[0] in st).map(r => r[0]).join();
+  if (keys !== SETBUILT) {                       // build the rows this bot has
+    SETBUILT = keys; let h = "", head = null;
+    SETUI.forEach(r => {
+      if (!/^[A-Z_]+$/.test(r[0])) { head = r[0]; return; }
+      const k = r[0], m = st[k]; if (!m) return;
+      if (head) { h += `<div class="sh">${head}</div>`; head = null; }
+      const lab = `<span class="l">${m.label}<button class="ib" aria-label="What is this?" onclick="info('${k}')">i</button></span>`;
+      h += m.kind === "bool"
+        ? `<div class="srow" id="r_${k}">${lab}<button class="tg" id="s_${k}" onclick="flipSet('${k}')"></button><span class="u"></span></div>`
+        : `<div class="srow" id="r_${k}">${lab}<input id="s_${k}" inputmode="decimal" oninput="markSet()"><span class="u">${r[1] || ""}</span></div>`;
+    });
+    $("setBox").innerHTML = h; force = true;
+  }
+  if (SETDIRTY && !force) return;                // don't overwrite what you're typing
+  Object.keys(st).forEach(k => { const el = $("s_" + k); if (!el) return;
+    if (st[k].kind === "bool") setTg(el, !!st[k].v); else el.value = shown(k, st[k].v); });
+  markSet();
+}
+function setTg(el, on) { el.dataset.on = on ? "1" : "0"; el.textContent = on ? "ON" : "OFF"; el.className = "tg " + (on ? "on" : "offb"); }
+function flipSet(k) { const el = $("s_" + k); setTg(el, el.dataset.on !== "1"); markSet(); }
+function setChanges() {
+  const st = (S && S.settings) || {}, ch = {};
+  Object.keys(st).forEach(k => { const el = $("s_" + k); if (!el) return;
+    if (st[k].kind === "bool") { const v = el.dataset.on === "1"; if (v !== !!st[k].v) ch[k] = v; }
+    else { const v = stored(k, el.value); if (el.value.trim() !== shown(k, st[k].v)) ch[k] = isNaN(v) ? el.value : v; } });
+  return ch;
+}
+function markSet() {
+  const ch = setChanges(); SETDIRTY = Object.keys(ch).length > 0;
+  Object.keys((S && S.settings) || {}).forEach(k => { const r = $("r_" + k); if (r) r.classList.toggle("dirty", k in ch); });
+  $("setSave").textContent = SETDIRTY ? `SAVE ${Object.keys(ch).length} CHANGE${Object.keys(ch).length > 1 ? "S" : ""}` : "SAVE";
+}
+async function saveSettings() {
+  const ch = setChanges();
+  if (!Object.keys(ch).length) { banner("refused", "NOTHING TO SAVE", ["change a setting first"]); return; }
+  const live = Object.keys(ch).filter(k => (ch[k] === true && k === "SCALP_ENABLED")
+    || (k === "TP_REVERSE_PCT" && ch[k] > 0 && !(S.settings[k].v > 0)));
+  if (live.length && !confirm("Turn on " + live.map(k => S.settings[k].label).join(", ") + "? They trade with real money.")) return;
+  banner("sending", "SAVING SETTINGS…");
+  try { const r = await api("/api/settings", {changes: ch});
+    banner(r.status, r.status === "confirmed" ? "SAVED" : "NOT SAVED", r.msgs);
+    if (r.status === "confirmed") { SETDIRTY = false; const st = await api("/api/state?coin=" + COIN); render(st); fillSettings(true); } }
+  catch (e) { if (e.message !== "401") banner("no_answer", "NO CONNECTION to your PC"); }
+}
+
+// ---- numbers glide from one update to the next instead of jumping (12-03 the owner's idea):
+// each new value is reached just as the next update is due, so the count never stops moving
+const GAP = {last: 0, avg: 1.0};                         // seconds between updates, smoothed
+function noteGap() { const t = performance.now() / 1000;
+  if (GAP.last) { const g = t - GAP.last; if (g > 0.2 && g < 6) GAP.avg = GAP.avg * 0.7 + g * 0.3; }
+  GAP.last = t; }
+class Glide {
+  constructor(draw) { this.draw = draw; this.v = this.from = this.to = null; this.t0 = 0; this.dur = 1; }
+  set(target, startFrom) {
+    if (target == null) { if (this.to !== null || this.v !== null) { this.v = this.to = null; this.draw(null); } return; }
+    if (target === this.to) return;
+    this.from = this.v == null ? (startFrom == null ? target : startFrom) : this.v;
+    this.to = target; this.t0 = performance.now() / 1000; this.dur = Math.max(0.3, Math.min(4, GAP.avg));
+    this.step(); }
+  step() { if (this.to == null) return;
+    const p = Math.min(1, (performance.now() / 1000 - this.t0) / this.dur);
+    const v = this.from + (this.to - this.from) * p;
+    if (v !== this.v) { this.v = v; this.draw(v); } }
+}
+const G = {
+  btc: new Glide(v => { $("btc").textContent = v == null ? "-" : fmt(v);
+    const k = S && S.strike; if (v == null || !k) { $("dist").textContent = "-"; return; }
+    const dd = v - k; $("dist").innerHTML = `<span class="${dd >= 0 ? "pos" : "neg"}">${moneyP(dd)}</span> vs strike ${fmt(k)}`; }),
+  pnl: new Glide(v => { const mv = $("mv");
+    if (v == null) { mv.style.display = "none"; return; }
+    const f = Math.abs(v) < 0.005, u = v > 0;
+    mv.style.display = "inline-block"; mv.className = "pill" + (f ? "" : u ? " up" : " dn");
+    mv.innerHTML = (f ? "" : `<i>${u ? "▲" : "▼"}</i>`) + "$" + Math.abs(v).toFixed(2); }),
+};
+let STRIP = null, stripAt = 0;
+function strips() {                                       // the chart: ball and bubble glide too
+  stripAt = performance.now();
+  if (!STRIP) return;
+  const R = Object.assign({}, STRIP.R, {delta: G.pnl.v});
+  if (G.btc.v != null) R.last = G.btc.v;
+  if (TAB === "Wins") drawStrip($("strip"), R, STRIP.now, STRIP.strike);
+  if (TAB === "Scalp") drawScalp($("strip2"));
+}
+
+// ---- the scalp chart (12-03 17:53 the owner): "Coinbase's chart jumps up and down where Kalshi's
+// chart is taking a 60 second average and looks smoother. Let's overlay them with the Coinbase
+// version behind the smoother Kalshi version. When the Coinbase version goes up: a streak of green
+// that fades to gray, and when it goes down a streak of red that fades to gray. Live, 5m, 15m, 1hr"
+let RANGE = [120, 300, 900, 3600].includes(+localStorage.getItem("calldesk_rng")) ? +localStorage.getItem("calldesk_rng") : 120;
+let HIST = [], HISTCOIN = null;                          // [[t, price]] - Coinbase, 1 s apart, up to an hour
+let TIPAT = 0;                                           // when the newest price arrived (performance.now)
+function liveAdd(pts) {
+  const last = HIST.length ? HIST[HIST.length - 1][0] : 0;
+  // 12-08 17:55 the owner: "1 hour chart looks weird" - a straight line across the time the phone had
+  // the app in the background (no prices came in). The PC kept them: fetch the hour again.
+  if (last && pts.length && pts[0][0] - last > GAPFILL) refillHistory();
+  let added = false;
+  pts.forEach(p => { if (p[0] > last + 0.01) { HIST.push(p); added = true; } });
+  if (added) TIPAT = performance.now();
+  const cut = (Date.now() / 1000 + CLK) - 3700;
+  if (HIST.length && HIST[0][0] < cut) HIST = HIST.filter(p => p[0] >= cut);
+}
+const GAPFILL = 8, GAPDRAW = 20;                       // refetch after an 8 s hole; never draw across 20 s
+let REFILL_AT = 0;
+function mergeHist(a, b) {                               // both [[t, price]], one per second, sorted
+  const m = new Map(); a.concat(b).forEach(p => m.set(Math.round(p[0]), p));
+  return [...m.values()].sort((x, y) => x[0] - y[0]);
+}
+function refillHistory() {
+  if (Date.now() - REFILL_AT < 10000) return;            // at most every 10 s
+  REFILL_AT = Date.now(); const c = COIN;
+  api("/api/history?coin=" + c).then(r => { if (c !== COIN || !r || !r.trail) return;
+    HIST = mergeHist(r.trail, HIST); }).catch(() => {});
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { REFILL_AT = 0; refillHistory(); } });
+function segs(pts, gap = GAPDRAW) {                      // split where prices are missing for over `gap` s
+  const out = []; let cur = [];
+  pts.forEach(p => { if (cur.length && p[0] - cur[cur.length - 1][0] > gap) { out.push(cur); cur = []; } cur.push(p); });
+  if (cur.length) out.push(cur); return out;
+}
+function loadHistory() {
+  const c = COIN; HIST = []; HISTCOIN = c;
+  api("/api/history?coin=" + c).then(r => { if (c !== COIN || !r || !r.trail) return;
+    const have = HIST; HIST = r.trail.slice(); liveAdd(have); }).catch(() => {});
+}
+function setRange(r) {
+  RANGE = r; localStorage.setItem("calldesk_rng", String(r));
+  document.querySelectorAll("#rng button").forEach(b => b.classList.toggle("on", +b.dataset.r === r));
+  stripAt = 0;
+}
+// 12-04 the owner's buddy: a 20 MA on the scalp chart - the simple average of the last 20 one-minute
+// closes. The phone fetches Coinbase's 1-minute candles for the coin (every 30 s); if it can't, it
+// builds the minutes from the live prices it already has (needs 20 minutes of them).
+let MCAND = null, MCAND_COIN = null;
+async function minuteCandles() {
+  const coin = COIN;
+  try {
+    const r = await fetch(`https://api.exchange.coinbase.com/products/${coin}-USD/candles?granularity=60`, {cache: "no-store"});
+    const j = await r.json();
+    if (!Array.isArray(j) || j.length < 25 || coin !== COIN) return;
+    MCAND = j.map(x => [+x[0] + 60, +x[4]]).filter(x => x[1] > 0).sort((a, b) => a[0] - b[0]);   // [minute's end, close]
+    MCAND_COIN = coin;
+  } catch (e) { /* fall back to the live prices */ }
+}
+setInterval(minuteCandles, 30000); setTimeout(minuteCandles, 800);
+function minuteCloses(now, cand = MCAND && MCAND_COIN === COIN ? MCAND : null, hist = HIST) {   // [[minute end, close]] up to the last full minute
+  const end = Math.floor(now / 60) * 60;
+  let m = [];
+  if (cand) m = cand.filter(c => c[0] <= end);
+  const byMin = new Map();
+  hist.forEach(p => { const e = Math.floor(p[0] / 60) * 60 + 60; if (e <= end) byMin.set(e, p[1]); });   // last price of each minute
+  const last = m.length ? m[m.length - 1][0] : -Infinity;
+  [...byMin.keys()].sort((a, b) => a - b).forEach(e => { if (e > last) m.push([e, byMin.get(e)]); });
+  if (!m.length) m = [...byMin.entries()].sort((a, b) => a[0] - b[0]);
+  return m;
+}
+function ma20(now, live, from, cand, hist) {             // [[t, 20 MA]] from `from` to now; the minute in progress uses the live price
+  const m = cand === undefined ? minuteCloses(now) : minuteCloses(now, cand, hist || []), out = [];
+  for (let i = 19; i < m.length; i++) {
+    if (m[i][0] - m[i - 19][0] > 25 * 60) continue;     // a hole in the data: no average across it
+    if (m[i][0] < from - 60) continue;
+    let sum = 0; for (let j = i - 19; j <= i; j++) sum += m[j][1];
+    out.push([m[i][0], sum / 20]);
+  }
+  if (live != null && m.length >= 19) {
+    const tail = m.slice(-19); let sum = live; tail.forEach(c => sum += c[1]);
+    if (now - tail[0][0] < 25 * 60) out.push([now, sum / 20]);
+  }
+  return out;
+}
+function avg60(pts) {                                    // Kalshi's way: the mean of the last 60 s
+  const out = []; let sum = 0, j = 0;
+  for (let i = 0; i < pts.length; i++) {
+    sum += pts[i][1];
+    while (pts[j][0] < pts[i][0] - 60) { sum -= pts[j][1]; j++; }
+    out.push([pts[i][0], sum / (i - j + 1)]);
+  }
+  return out;
+}
+function mixRGB(a, b, f) { return a.map((v, i) => Math.round(v + (b[i] - v) * f)); }
+// 12-03 20:51 "Is there a way to make the charts smoother? Also the one hour chart looks weird":
+// curves instead of corners, the newest step grows in over the second instead of appearing at once,
+// the price scale eases instead of jumping, 30 frames a second, and a chart with less history than
+// its range (just after a restart) spreads what it has across the width and says how much it is.
+const SC = {lo: null, hi: null, r: null};
+function curve(g, pts, x, y) {                           // a smooth line through the points
+  if (pts.length < 2) return;
+  g.moveTo(x(pts[0][0]), y(pts[0][1]));
+  for (let i = 1; i < pts.length - 1; i++) {
+    const mx = (x(pts[i][0]) + x(pts[i + 1][0])) / 2, my = (y(pts[i][1]) + y(pts[i + 1][1])) / 2;
+    g.quadraticCurveTo(x(pts[i][0]), y(pts[i][1]), mx, my);
+  }
+  const e = pts[pts.length - 1]; g.lineTo(x(e[0]), y(e[1]));
+}
+function grow(pts, f) {                                  // the last step drawn only part-way (f: 0-1)
+  if (pts.length < 2 || f >= 1) return pts;
+  const a = pts[pts.length - 2], b = pts[pts.length - 1];
+  return pts.slice(0, -1).concat([[a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]]);
+}
+function drawScalp(cv) {
+  drawPriceChart(cv, {hist: HIST, range: RANGE, coin: COIN, strike: S && S.strike, tipAt: TIPAT, sc: SC, pnl: G.pnl.v});
+}
+// 12-05 10:08 the owner: the Charts page "need[s] to include all this data" - so every coin's card is
+// drawn by the same code as the scalp chart (o: hist, range, coin, strike, tipAt, sc = its scale memory,
+// pnl = profit bubble or null, cand = 1-minute closes for the 20 MA when it isn't the scalp chart's coin).
+function drawPriceChart(cv, o) {
+  const RANGE = o.range, COIN = o.coin, HIST = o.hist, TIPAT = o.tipAt, SC = o.sc;
+  const dpr = window.devicePixelRatio || 1, cw = Math.round(cv.clientWidth * dpr), ch = Math.round(cv.clientHeight * dpr);
+  if (cw < 10 || ch < 10) return;
+  if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+  const g = cv.getContext("2d"), W = cw, H = ch, k = dpr;
+  g.clearRect(0, 0, W, H);
+  const now = Date.now() / 1000 + CLK;
+  let t0 = now - RANGE;
+  const all = HIST.filter(p => p[0] >= t0 - 61);
+  let raw = all.filter(p => p[0] >= t0);
+  let partial = "";
+  if (raw.length > 1 && raw[0][0] > t0 + RANGE * 0.1) {  // not a full range yet: use what there is
+    t0 = raw[0][0]; const m = Math.max(1, Math.round((now - t0) / 60));
+    partial = `last ${m} min - fills in as it runs`; }
+  const span = now - t0;
+  const step = RANGE / 600;                              // at most ~600 steps drawn (15M / 1H)
+  if (step > 1.01 && raw.length > 600) { const r2 = []; let nb = -1;
+    raw.forEach(p => { const b = Math.floor(p[0] / step); if (b !== nb) { r2.push(p); nb = b; } else r2[r2.length - 1] = p; });
+    raw = r2; }
+  if (raw.length < 2) { g.fillStyle = "#8b95a7"; g.font = `${12 * k}px -apple-system, sans-serif`;
+    g.fillText(HIST.length ? "collecting prices…" : "waiting for prices…", 10 * k, H / 2); return; }
+  let smooth = [].concat(...segs(all, Math.max(GAPDRAW, step * 2.5)).map(avg60)).filter(p => p[0] >= t0);
+  const f = Math.min(1, (performance.now() - TIPAT) / 1000 / Math.max(0.5, Math.min(2, GAP.avg)));
+  raw = grow(raw, f); smooth = grow(smooth, f);
+  let lo = Infinity, hi = -Infinity;
+  raw.concat(smooth).forEach(p => { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); });
+  const MA = o.cand === undefined ? ma20(now, raw[raw.length - 1][1], t0) : ma20(now, raw[raw.length - 1][1], t0, o.cand, HIST);
+  if (MA.length) {                                       // keep the 20 MA in view unless it's far off (then an edge tag)
+    const band = Math.max(hi - lo, 1e-9) * 1.5, mlo = Math.min(...MA.map(p => p[1])), mhi = Math.max(...MA.map(p => p[1]));
+    if (mlo > lo - band) lo = Math.min(lo, mlo);
+    if (mhi < hi + band) hi = Math.max(hi, mhi);
+  }
+  const strike = o.strike;
+  if (strike && strike > lo - (hi - lo) * 0.6 && strike < hi + (hi - lo) * 0.6) { lo = Math.min(lo, strike); hi = Math.max(hi, strike); }
+  if (hi - lo < 1e-9) { hi += 0.5; lo -= 0.5; }
+  const m = (hi - lo) * 0.08; lo -= m; hi += m;          // a little air above and below
+  if (SC.r !== RANGE + COIN || SC.lo == null) { SC.lo = lo; SC.hi = hi; SC.r = RANGE + COIN; }
+  else { SC.lo += (lo - SC.lo) * 0.12; SC.hi += (hi - SC.hi) * 0.12; }   // the scale eases, never jumps
+  lo = Math.min(SC.lo, lo); hi = Math.max(SC.hi, hi);
+  const padT = 10 * k, padB = 10 * k, endX = W - 26 * k, padL = 2 * k;
+  const x = t => padL + (t - t0) / span * (endX - padL);
+  const y = v => padT + (hi - v) / (hi - lo) * (H - padT - padB);
+  // the strike: a dashed TARGET line
+  if (strike && strike >= lo && strike <= hi) {
+    g.setLineDash([5 * k, 5 * k]); g.strokeStyle = "rgba(200,210,230,.35)"; g.lineWidth = 1 * k;
+    g.beginPath(); g.moveTo(0, y(strike)); g.lineTo(W, y(strike)); g.stroke(); g.setLineDash([]);
+    g.fillStyle = "rgba(200,210,230,.55)"; g.font = `700 ${9 * k}px -apple-system, sans-serif`; g.fillText("TARGET", 4 * k, y(strike) - 3 * k);
+  }
+  // Coinbase, behind: each 1-second step green (up) or red (down), fading to gray as it ages
+  const fade = RANGE * 0.3, GR = [46, 230, 160], RD = [255, 77, 94], GY = [107, 114, 128];
+  g.lineCap = "round"; g.lineWidth = 1.6 * k;
+  const mid = (a, b) => [(x(a[0]) + x(b[0])) / 2, (y(a[1]) + y(b[1])) / 2];
+  for (let i = 1; i < raw.length; i++) {                 // midpoint to midpoint, curving through each price
+    const a = raw[i - 1], b = raw[i], d = b[1] - a[1];
+    if (b[0] - a[0] > Math.max(GAPDRAW, step * 2.5)) continue;   // a hole in the prices: leave it empty
+    const fa = Math.min(1, Math.max(0, (now - b[0]) / fade));
+    const c = d > 0 ? mixRGB(GR, GY, fa) : d < 0 ? mixRGB(RD, GY, fa) : GY;
+    g.strokeStyle = `rgba(${c[0]},${c[1]},${c[2]},${(0.95 - 0.55 * fa).toFixed(2)})`;
+    const p0 = i > 1 ? mid(raw[i - 2], a) : [x(a[0]), y(a[1])];
+    const p1 = i < raw.length - 1 ? mid(a, b) : [x(b[0]), y(b[1])];
+    g.beginPath(); g.moveTo(p0[0], p0[1]);
+    if (i < raw.length - 1) g.quadraticCurveTo(x(a[0]), y(a[1]), p1[0], p1[1]);
+    else { const q = mid(a, b); g.quadraticCurveTo(x(a[0]), y(a[1]), q[0], q[1]); g.lineTo(p1[0], p1[1]); }
+    g.stroke();
+  }
+  // the 20 MA: a light-blue line (or a tag at the edge when it's off the chart)
+  if (MA.length) {
+    const inside = MA.filter(p => p[1] >= lo && p[1] <= hi && p[0] >= t0 - 60);
+    g.save(); g.strokeStyle = "#8fd0ff"; g.lineWidth = 1.8 * k; g.shadowColor = "rgba(143,208,255,.6)"; g.shadowBlur = 5 * k;
+    g.setLineDash([]); g.lineJoin = "round";
+    if (inside.length > 1) { g.beginPath(); const pts = inside.map(p => [Math.max(p[0], t0), p[1]]); curve(g, pts, x, y); g.stroke(); }
+    g.restore();
+    const mv = MA[MA.length - 1][1], dp = DEC[COIN] != null ? DEC[COIN] : 2;
+    const lbl = "20 MA " + (mv > hi ? "▲ " : mv < lo ? "▼ " : "") + mv.toLocaleString("en-US", {minimumFractionDigits: dp, maximumFractionDigits: dp});
+    g.font = `700 ${9 * k}px -apple-system, sans-serif`; g.fillStyle = "rgba(143,208,255,.9)"; g.textAlign = "right";
+    const ly = mv > hi ? padT + 8 * k : mv < lo ? H - padB : Math.min(H - padB, Math.max(padT + 8 * k, y(mv) - 4 * k));
+    g.fillText(lbl, endX - 8 * k, ly); g.textAlign = "left";
+  }
+  // Kalshi's 60-second average, in front: smooth, glowing, with the ball at its end
+  g.save(); g.shadowColor = "rgba(255,184,77,.65)"; g.shadowBlur = 8 * k;
+  g.strokeStyle = "#ffb84d"; g.lineWidth = 3 * k; g.lineJoin = "round";
+  g.beginPath(); segs(smooth, Math.max(GAPDRAW, step * 2.5)).forEach(sg => curve(g, sg, x, y)); g.stroke();
+  g.restore();
+  if (partial) { g.fillStyle = "rgba(139,149,167,.85)"; g.font = `${10 * k}px -apple-system, sans-serif`;
+    g.fillText(partial, padL + 4 * k, H - 4 * k); }
+  const e = smooth[smooth.length - 1], bx = x(e[0]), by = y(e[1]);
+  if (o.pulse !== false) pulse = (pulse + 1) % 60;
+  g.fillStyle = "rgba(255,184,77,.25)"; g.beginPath(); g.arc(bx, by, (9 + 2 * Math.sin(pulse / 60 * 6.283)) * k, 0, 7); g.fill();
+  g.fillStyle = "#ffb84d"; g.beginPath(); g.arc(bx, by, 5 * k, 0, 7); g.fill();
+  // the profit bubble, while you hold something in this window
+  const pv = o.pnl;
+  if (pv != null) {
+    const up = pv > 0.004, dn = pv < -0.004, col = up ? "46,230,160" : dn ? "255,77,94" : "154,160,166";
+    const txt = (up ? "▲ " : dn ? "▼ " : "") + "$" + Math.abs(pv).toFixed(2);
+    g.font = `800 ${13 * k}px -apple-system, sans-serif`;
+    const tw = g.measureText(txt).width, ph = 24 * k, pw = tw + 18 * k;
+    const px = Math.max(2 * k, bx - 12 * k - pw), py = Math.min(H - ph - 2 * k, Math.max(2 * k, by - ph - 6 * k));
+    g.beginPath(); g.roundRect ? g.roundRect(px, py, pw, ph, ph / 2) : g.rect(px, py, pw, ph);
+    g.fillStyle = "rgba(8,12,22,.9)"; g.fill(); g.lineWidth = 2 * k; g.strokeStyle = `rgb(${col})`; g.stroke();
+    g.fillStyle = "#fff"; g.textBaseline = "middle"; g.fillText(txt, px + 9 * k, py + ph / 2 + k); g.textBaseline = "alphabetic";
+  }
+}
+function frame() {                                       // the scalp chart ~30 frames a second (15M / 1H: 20)
+  G.btc.step(); G.pnl.step();
+  if (CH.open && performance.now() - (CH.drawAt || 0) > 100) { CH.drawAt = performance.now(); drawCharts(); }   // the Charts page, 10 frames a second
+  const every = TAB === "Scalp" ? (RANGE > 300 ? 50 : 33) : 100;
+  if (performance.now() - stripAt > every) strips();
+  requestAnimationFrame(frame); }
+requestAnimationFrame(frame);
+function setCoin(c) {
+  disarm();
+  FILLED_FOR = null; LAST_FILL = rowVals();     // the rows follow the coin: its CALL's orders, or empty
+  if (!COINS.includes(c)) c = "BTC";
+  if (c === COIN && S && (S.coin || "BTC") === c) return;
+  COIN = c; localStorage.setItem("calldesk_coin", c); $("coin").value = c;
+  $("coinLbl").textContent = c;
+  H24web = null; S = null; STRIP = null; CANDLES = null; candles(); MCAND = null; minuteCandles();   // nothing of the last coin carries over
+  G.btc.v = G.btc.to = null; G.pnl.v = G.pnl.to = null; G.btc.draw(null); G.pnl.draw(null);
+  $("wins").innerHTML = ""; setBook(null, null, true);
+  if (TOKEN) start();
+}
+let OLDWARN = false;
+const BK = {u: null};
+function setBook(yb, ya, reset) {                 // UP bid/ask and DOWN bid/ask in cents; the tiles flash when they move
+  const ok = yb && ya;
+  $("book").classList.toggle("none", !ok);
+  if (!ok) { $("bkU").textContent = reset ? "-" : "no market"; $("bkD").textContent = reset ? "-" : ""; BK.u = null; return; }
+  const ub = Math.round(yb * 100), ua = Math.round(ya * 100);
+  $("bkU").textContent = `${ub}/${ua}¢`; $("bkD").textContent = `${100 - ua}/${100 - ub}¢`;
+  // 12-03 17:36 the owner: "I like the tiles, but can you turn off the flashing please"
+  BK.u = ua;
+}
+function render(s) {
+  if (COIN !== "BTC" && !s.coin) {                       // an app server from before coins
+    if (!OLDWARN) { OLDWARN = true; banner("refused", "BTC ONLY ON THIS PC",
+      ["This PC's app server is too old for other coins - ask for the latest app server update (OU.029)."]); }
+    COIN = "BTC"; localStorage.setItem("calldesk_coin", "BTC"); $("coin").value = "BTC"; $("coinLbl").textContent = "BTC";
+  }
+  if (s.coin && s.coin !== COIN) return;                 // a late update for the coin you just left
+  S = s;
+  maybeReload(s);
+  $("conn").textContent = "live · " + new Date().toLocaleTimeString();
+  showBal(s.balance); paperTop(s.paper); showSwing(s.swing);
+  $("win").textContent = `${hm(s.close - 900)}–${hm(s.close)}`;
+  CLK = s.now - Date.now() / 1000; tick();
+  noteGap(); G.btc.set(s.btc || null);
+  setBook(s.yes_bid, s.yes_ask);
+  const L = s.limits || {}; $("limits").textContent = `max $${L.window ?? "?"} · $${L.order ?? "?"}/order`;
+  $("szcap").textContent = L.scalp_on ? `max $${L.scalp}` : "scalping is OFF in config";
+  const t = s.today; $("today").textContent = !t ? "Today: reading Kalshi…" : !t.n ? "Today: no CALLs settled yet"
+    : `Today ${money(t.pnl)} · Won ${t.won} of ${t.n} (${Math.round(100 * t.won / t.n)}%)`;
+  $("today").className = !t || !t.n ? "dim" : (t.pnl >= 0 ? "pos" : "neg");
+  fillFromCall(s.call);
+  const c = s.call, oth = (s.calls_other || []).length ? ` <span class="dim">· also working: ${s.calls_other.join(", ")}</span>` : "";
+  if (!c) $("working").innerHTML = `<span class="dim">no ${COIN === "BTC" ? "" : COIN + " "}CALL working</span>` + oth;
+  else { const sw = ((c.coin && c.coin !== "BTC") ? c.coin + " " : "") + (c.side === "YES" ? "UP" : "DOWN");
+    const legs = c.legs.map(x => `${Math.round(x.price * 100)}¢ $${x.dollars}${x.tp ? " TP" + Math.round(x.tp * 100) : ""}`).join(" / ");
+    const sold = c.legs.reduce((a, x) => a + (x.tp_sold || 0), 0);
+    $("working").innerHTML = `<b>${sw}</b> ${legs} — ${c.n}/${c.n_want} filled, ${hm(c.close - 900)}–${hm(c.close)}` +
+      (c.cancelled ? " · cancelled" : "") + (sold ? ` · ${sold} sold at TP` : "") + (c.open_now ? "" : " · waiting for its window") + oth; }
+  $("tIns").textContent = "INSURANCE: " + (s.insurance == null ? "?" : s.insurance ? "ON" : "OFF");
+  $("tIns").className = "grow " + (s.insurance ? "green" : s.insurance === false ? "red" : "");
+  $("tRev").textContent = "REVERSALS: " + (s.reversals == null ? "?" : s.reversals ? "ON" : "OFF");
+  $("tRev").className = "grow " + (s.reversals ? "green" : s.reversals === false ? "red" : "");
+  const sc = s.scalp || {}, o = sc.open;
+  if (o) { const sw = o.side === "YES" ? "UP" : "DOWN";
+    $("scalpInfo").innerHTML = (o.selling ? `<b style="color:#ffb84d">SELLING ${o.n} ${sw}…</b> trying every second · ` : "") +
+      `<b>Holding ${o.n} ${sw}</b> @ ${Math.round(o.buy_px * 100)}¢ · bid ${o.bid != null ? Math.round(o.bid * 100) + "¢" : "-"}` +
+      ` · break-even ${o.break_even ? Math.round(o.break_even * 100) + "¢" : "-"} · now <b class="${o.now_pnl >= 0 ? "pos" : "neg"}">${o.now_pnl != null ? money(o.now_pnl) : "-"}</b>`;
+    if (mode === "tap") { const b = o.side === "YES" ? $("sUp") : $("sDown"); b.textContent = "SELL"; }
+    // 12-05 the owner: Double Down - Tap mode only, while a scalp is open and there's room in the window budget
+    const dd = $("dd"), canDD = mode === "tap" && !o.selling && o.dd_add > 0 && (o.coin || "BTC") === COIN;
+    dd.style.display = canDD ? "" : "none";
+    if (canDD) { const a = Number(o.dd_add); dd.textContent = `⇈ DOUBLE DOWN +$${a % 1 ? a.toFixed(2) : a.toFixed(0)}`; }
+  } else { $("sUp").textContent = "▲ UP"; $("sDown").textContent = "▼ DOWN"; $("dd").style.display = "none";
+    const la = sc.last; $("scalpInfo").innerHTML = la ? `Last scalp: ${la.sold} of ${la.n} sold` + (la.pnl != null ? ` · <b class="${la.pnl >= 0 ? "pos" : "neg"}">${money(la.pnl)}</b>` : "") +
+      (la.left ? ` · ${la.left} riding` : "") + (la.how === "dead-man" ? " · sold by the safety cut-off" : la.how === "auto-close" ? " · cashed out before the window closed"
+      : la.how === "closed" ? " · window closed before it sold – settles at Kalshi" : "") : "no scalp yet"; }
+  $("wins").innerHTML = (s.windows || []).map(w => `<div class="win"><span class="t">${hm(w.close - 900)}–${hm(w.close)}</span>
+    <span class="a ${w.result === "yes" ? "pos" : "neg"}">${w.result === "yes" ? "▲" : "▼"}</span>
+    <span class="v ${w.result === "yes" ? "pos" : "neg"}">${w.diff == null ? "" : moneyP(w.diff)}</span></div>`).join("");
+  // the ACTUAL 24-hour high / low (Coinbase, every 5 s by the server); without it, today's from the bot's log
+  const h = s.h24 || H24web, d = s.day;
+  const R = h ? {high: h.high, low: h.low, last: (d && d.last) || h.last, trail: d ? d.trail : []}
+              : (d ? {high: d.high, low: d.low, last: d.last, trail: d.trail} : null);
+  const P = livePnl(s); LASTP = P; heldAway(s);                        // what this window makes if you cash out now
+  G.pnl.set(P ? P.pnl : null, 0);                         // a new position counts up from $0
+  $("mv").title = P ? `cash out now: $${P.value.toFixed(2)}` : "";
+  $("hi").textContent = R ? fmt(R.high) : "-"; $("lo").textContent = R ? fmt(R.low) : "-";
+  $("hiL").textContent = h ? "24hr High" : "Day High"; $("loL").textContent = h ? "24hr Low" : "Day Low";
+  if (s.live) liveAdd(s.live); else if (s.day && s.day.trail) liveAdd(s.day.trail);   // an older PC server
+  STRIP = R ? {R: R, now: s.now, strike: s.strike} : null; strips();
+  $("dotCall").style.display = c && !c.cancelled && !c.settled ? "block" : "none";
+  fillSettings(false);
+  $("dotScalp").style.display = o ? "block" : "none";
+  if (overflow() > 0) fit();                             // new text pushed something off screen: fit again now
+}
+// Kalshi-style: a smooth line that fades in from the left, a soft gradient glow under it, and a soft
+// glowing ball at its end on the current price. Top = 24hr high (green line), bottom = 24hr low (red).
+let pulse = 0;
+function drawStrip(cv, d, now, strike) {
+  const C = CANDLES && CANDLES_COIN === COIN ? CANDLES : null;
+  if (!C) return drawStripOld(cv, d, now, strike);
+  const dpr = window.devicePixelRatio || 1, cw = Math.round(cv.clientWidth * dpr), ch = Math.round(cv.clientHeight * dpr);
+  if (cw < 10 || ch < 10) return;
+  if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+  const g = cv.getContext("2d"), W = cv.width, H = cv.height, u = dpr;
+  g.clearRect(0, 0, W, H);
+  if (!d || d.last == null) return;
+  const t1 = now, t0 = now - 86400, endX = W - 16 * u, top = 9 * u, bot = H - 15 * u;
+  // the range: Coinbase's 24hr high/low, widened to whatever the candles show
+  let hi = d.high, lo = d.low, hiT = null, loT = null, ch_ = -Infinity, cl_ = Infinity;
+  for (const [t, l, h] of C) { if (t < t0 - 300) continue; if (h > ch_) { ch_ = h; hiT = t; } if (l < cl_) { cl_ = l; loT = t; } }
+  hi = Math.max(hi || ch_, ch_, d.last); lo = Math.min(lo || cl_, cl_, d.last);
+  if (!(hi > lo)) { hi = d.last * 1.001; lo = d.last * 0.999; }
+  const X = t => Math.max(0, Math.min(endX, (t - t0) / 86400 * endX));
+  const Y = p => top + (hi - p) / (hi - lo) * (bot - top);
+  // the reveal: the line draws itself in over ~1 s when the card first gets its candles
+  const rv = Math.min(1, (performance.now() - DRAWIN) / 1100), ease = 1 - Math.pow(1 - rv, 3), clipX = ease * W;
+  // background: quarter lines and the clock every 6 hours
+  g.lineWidth = u; g.setLineDash([2 * u, 5 * u]); g.strokeStyle = "rgba(255,255,255,.07)";
+  for (const f of [.25, .5, .75]) { const yy = top + f * (bot - top); g.beginPath(); g.moveTo(0, yy); g.lineTo(W, yy); g.stroke(); }
+  g.setLineDash([]);
+  g.font = `600 ${Math.round(9.5 * u)}px -apple-system, "Segoe UI", Roboto, sans-serif`; g.textBaseline = "alphabetic";
+  const d0 = new Date(t0 * 1000); d0.setMinutes(0, 0, 0);
+  for (let t = d0.getTime() / 1000; t < t1; t += 3600) {
+    const hr = new Date(t * 1000).getHours(); if (t < t0 || hr % 6) continue;
+    const xx = X(t); g.strokeStyle = "rgba(255,255,255,.06)"; g.beginPath(); g.moveTo(xx, top - 4 * u); g.lineTo(xx, bot); g.stroke();
+    const lab = hr === 0 ? "12a" : hr === 12 ? "12p" : hr > 12 ? (hr - 12) + "p" : hr + "a";
+    g.fillStyle = "rgba(255,255,255,.32)"; g.textAlign = "center"; g.fillText(lab, Math.min(W - 12 * u, Math.max(10 * u, xx)), H - 3 * u);
+  }
+  // the 24h path: candle closes, then the live trail, ending on the price now
+  let pts = C.filter(c => c[0] >= t0 - 300).map(c => [X(c[0] + 300), Y(c[4])]);
+  const tail = (d.trail || []).filter(q => q[0] > C[C.length - 1][0] + 300).map(([t, p]) => [X(t), Y(p)]);
+  pts = pts.concat(tail); pts.push([endX, Y(d.last)]);
+  const open = C[0][3], chg = (d.last - open) / open * 100, up = d.last >= open;
+  const rgb = up ? "52,199,89" : "255,69,58";
+  g.save(); g.beginPath(); g.rect(0, 0, clipX, H); g.clip();
+  const path = () => { g.beginPath(); g.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length - 1; i++) { const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+      g.quadraticCurveTo(pts[i][0], pts[i][1], mx, my); }
+    g.lineTo(pts[pts.length - 1][0], pts[pts.length - 1][1]); };
+  // where it opened 24 hours ago: a dashed line, the area between the line and it shaded green above / red below
+  const yo = Y(open);
+  g.setLineDash([4 * u, 4 * u]); g.strokeStyle = "rgba(255,255,255,.22)"; g.lineWidth = u;
+  g.beginPath(); g.moveTo(0, yo); g.lineTo(endX, yo); g.stroke(); g.setLineDash([]);
+  for (const [above, col] of [[true, "52,199,89"], [false, "255,69,58"]]) {
+    g.save(); g.beginPath(); above ? g.rect(0, 0, W, yo) : g.rect(0, yo, W, H); g.clip();
+    path(); g.lineTo(endX, yo); g.lineTo(pts[0][0], yo); g.closePath();
+    const f = g.createLinearGradient(0, above ? top : bot, 0, yo);
+    f.addColorStop(0, `rgba(${col},.30)`); f.addColorStop(1, `rgba(${col},.02)`);
+    g.fillStyle = f; g.fill(); g.restore();
+  }
+  // the line: green where it is above the open, red below - with a soft glow
+  const sg = g.createLinearGradient(0, top, 0, bot), fo = Math.max(0.001, Math.min(.999, (yo - top) / (bot - top)));
+  sg.addColorStop(0, "#5cf08c"); sg.addColorStop(fo, "#5cf08c"); sg.addColorStop(fo, "#ff6b5e"); sg.addColorStop(1, "#ff6b5e");
+  g.shadowColor = `rgba(${rgb},.55)`; g.shadowBlur = 8 * u; g.lineWidth = 2.2 * u; g.lineJoin = "round"; g.lineCap = "round";
+  g.strokeStyle = sg; path(); g.stroke(); g.shadowBlur = 0;
+  // the day's high and low, marked where they happened
+  const open_ = C[0][3], up_ = d.last >= open_;
+  g.font = `700 ${Math.round(11 * u)}px -apple-system, "Segoe UI", Roboto, sans-serif`;
+  const PILL = {w: g.measureText((up_ ? "▲ " : "▼ ") + Math.abs((d.last - open_) / open_ * 100).toFixed(2) + "% 24h").width + 14 * u + 2 * u, h: 18 * u};
+  const mark = (t, p, col, lbl, below) => {
+    if (t == null) return; const mx = X(t + 150), my = Y(p);
+    g.fillStyle = `rgba(${col},1)`; g.beginPath(); g.arc(mx, my, 3.2 * u, 0, 7); g.fill();
+    g.strokeStyle = "rgba(10,14,24,.9)"; g.lineWidth = 1.5 * u; g.stroke();
+    g.font = `700 ${Math.round(9.5 * u)}px -apple-system, "Segoe UI", Roboto, sans-serif`;
+    const tw = g.measureText(lbl).width; let lx = mx + 6 * u; if (lx + tw > endX - 30 * u) lx = mx - 6 * u - tw;
+    let ly = below ? my + 12 * u : my + 3.5 * u;
+    if (ly - 10 * u < PILL.h + 2 * u && lx < PILL.w + 4 * u) lx = PILL.w + 6 * u;   // never under the 24h pill
+    if (lx + tw > W - 70 * u && ly < 22 * u) ly = Math.max(ly, 30 * u);           // nor under "% of range"
+    g.fillStyle = `rgba(${col},.95)`; g.textAlign = "left"; g.fillText(lbl, lx, ly);
+  };
+  const hm12 = t => { const z = new Date(t * 1000), h = z.getHours(); return (h % 12 || 12) + ":" + String(z.getMinutes()).padStart(2, "0") + (h < 12 ? "a" : "p"); };
+  mark(hiT, ch_, "92,240,140", "▲ " + hm12(hiT), true);
+  mark(loT, cl_, "255,107,94", "▼ " + hm12(loT), false);
+  g.restore();
+  // 24h change, top left
+  const txt = (up ? "▲ " : "▼ ") + Math.abs(chg).toFixed(2) + "% 24h";
+  g.font = `700 ${Math.round(11 * u)}px -apple-system, "Segoe UI", Roboto, sans-serif`;
+  const pw = g.measureText(txt).width + 14 * u, ph = 18 * u, px = 2 * u, py = top - 6 * u < 0 ? 0 : 0;
+  g.beginPath(); g.roundRect ? g.roundRect(px, py, pw, ph, ph / 2) : g.rect(px, py, pw, ph);
+  g.fillStyle = `rgba(${rgb},.16)`; g.fill(); g.strokeStyle = `rgba(${rgb},.6)`; g.lineWidth = u; g.stroke();
+  g.fillStyle = `rgba(${rgb},1)`; g.textAlign = "left"; g.textBaseline = "middle"; g.fillText(txt, px + 7 * u, py + ph / 2 + .5 * u);
+  g.textBaseline = "alphabetic";
+  if (rv < 1) return;
+  // the price now: a dotted guide to the edge and the glowing ball
+  const by = Y(d.last), r = 5.5 * u;
+  g.setLineDash([1.5 * u, 3 * u]); g.strokeStyle = `rgba(${rgb},.5)`; g.lineWidth = u;
+  g.beginPath(); g.moveTo(endX, by); g.lineTo(W, by); g.stroke(); g.setLineDash([]);
+  pulse = (pulse + 1) % 60; const halo = (13 + 4 * Math.sin(pulse / 60 * Math.PI * 2)) * u;
+  const glow = g.createRadialGradient(endX, by, r * .5, endX, by, halo);
+  glow.addColorStop(0, `rgba(${rgb},.5)`); glow.addColorStop(1, `rgba(${rgb},0)`);
+  g.fillStyle = glow; g.beginPath(); g.arc(endX, by, halo, 0, 7); g.fill();
+  const body = g.createRadialGradient(endX - r * .35, by - r * .35, 1, endX, by, r);
+  body.addColorStop(0, "#ffffff"); body.addColorStop(.35, `rgba(${rgb},1)`); body.addColorStop(1, `rgba(${rgb},.8)`);
+  g.fillStyle = body; g.beginPath(); g.arc(endX, by, r, 0, 7); g.fill();
+  // where the price sits in the 24h range, as a %
+  const pos = Math.round((d.last - lo) / (hi - lo) * 100);
+  const t2 = pos + "% of range";
+  g.font = `600 ${Math.round(9.5 * u)}px -apple-system, "Segoe UI", Roboto, sans-serif`;
+  g.fillStyle = "rgba(255,255,255,.55)"; g.textAlign = "right";
+  g.textBaseline = "middle"; g.fillText(t2, W - 2 * u, 9 * u + .5 * u); g.textBaseline = "alphabetic";   // top right, beside the 24h pill
+  g.textAlign = "left";
+}
+function drawStripOld(cv, d, now, strike) {   // no candles yet: the last 10 minutes
+  const dpr = window.devicePixelRatio || 1, cw = Math.round(cv.clientWidth * dpr), ch = Math.round(cv.clientHeight * dpr);
+  if (cw < 10 || ch < 10) return;
+  if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+  const k = dpr / 2;                    // the sizes below were drawn for a 2x screen
+  const g = cv.getContext("2d"), W = cv.width, H = cv.height, pad = 22 * k, endX = W - 30 * k;
+  g.clearRect(0, 0, W, H);
+  g.lineCap = "round"; g.lineWidth = 3 * k;
+  g.strokeStyle = "rgba(52,168,83,.85)"; g.beginPath(); g.moveTo(0, 2 * k); g.lineTo(W, 2 * k); g.stroke();
+  g.strokeStyle = "rgba(234,67,53,.85)"; g.beginPath(); g.moveTo(0, H - 2 * k); g.lineTo(W, H - 2 * k); g.stroke();
+  if (!d || d.last == null) return;
+  const y = p => d.high <= d.low ? H / 2 : pad + Math.max(0, Math.min(1, (d.high - p) / (d.high - d.low))) * (H - 2 * pad);
+  const up = strike == null || d.last >= strike;
+  const rgb = up ? "52,199,89" : "255,69,58";
+  // the path: the last 10 minutes across the strip, ending at the ball
+  let pts = (d.trail || []).map(([t, p]) => [endX - (now - t) / 600 * endX, y(p)]).filter(q => q[0] >= 0);
+  pts.push([endX, y(d.last)]);
+  if (pts.length > 1) {
+    const path = () => { g.beginPath(); g.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length - 1; i++) { const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+        g.quadraticCurveTo(pts[i][0], pts[i][1], mx, my); }
+      g.lineTo(pts[pts.length - 1][0], pts[pts.length - 1][1]); };
+    path(); g.lineTo(endX, H - 4 * k); g.lineTo(pts[0][0], H - 4 * k); g.closePath();
+    const fill = g.createLinearGradient(0, Math.min(...pts.map(q => q[1])), 0, H);
+    fill.addColorStop(0, `rgba(${rgb},.22)`); fill.addColorStop(1, `rgba(${rgb},0)`);
+    g.fillStyle = fill; g.fill();
+    const stroke = g.createLinearGradient(pts[0][0], 0, endX, 0);
+    stroke.addColorStop(0, `rgba(${rgb},0)`); stroke.addColorStop(.6, `rgba(${rgb},.7)`); stroke.addColorStop(1, `rgba(${rgb},1)`);
+    g.strokeStyle = stroke; g.lineWidth = 4 * k; path(); g.stroke();
+  }
+  // the ball: a soft glow that breathes, a radial-gradient body, a small highlight
+  const by = y(d.last), r = 11 * k;
+  pulse = (pulse + 1) % 60; const halo = (26 + 6 * Math.sin(pulse / 60 * Math.PI * 2)) * k;
+  const glow = g.createRadialGradient(endX, by, r * .5, endX, by, halo);
+  glow.addColorStop(0, `rgba(${rgb},.45)`); glow.addColorStop(1, `rgba(${rgb},0)`);
+  g.fillStyle = glow; g.beginPath(); g.arc(endX, by, halo, 0, 7); g.fill();
+  const body = g.createRadialGradient(endX - r * .35, by - r * .35, 1, endX, by, r);
+  body.addColorStop(0, "#ffffff"); body.addColorStop(.35, `rgba(${rgb},1)`); body.addColorStop(1, `rgba(${rgb},.75)`);
+  g.fillStyle = body; g.beginPath(); g.arc(endX, by, r, 0, 7); g.fill();
+  // the pill: how far the last move went, outlined green (up) or red (down), just left of the ball
+  if (d.delta != null) {
+    const upm = d.delta > 0, flat = Math.abs(d.delta) < 0.005;
+    const col = flat ? "154,160,166" : upm ? "52,199,89" : "255,69,58";
+    const txt = (flat ? "" : upm ? "▲ " : "▼ ") + "$" + Math.abs(d.delta).toFixed(2);
+    g.font = `700 ${Math.round(14 * dpr)}px -apple-system, "Segoe UI", Roboto, sans-serif`;
+    const tw = g.measureText(txt).width, ph = 26 * dpr, pw = tw + 22 * dpr;
+    const px = Math.max(2 * dpr, endX - r - 10 * dpr - pw);
+    const py = Math.min(H - ph - 6 * dpr, Math.max(6 * dpr, by - ph / 2));
+    g.beginPath(); g.roundRect ? g.roundRect(px, py, pw, ph, ph / 2) : g.rect(px, py, pw, ph);
+    g.fillStyle = "rgba(20,21,24,.92)"; g.fill();
+    g.lineWidth = 2 * dpr; g.strokeStyle = `rgba(${col},1)`; g.stroke();
+    g.fillStyle = flat ? "#c8ccd0" : "#ffffff"; g.textBaseline = "middle";
+    if (!flat) { g.fillStyle = `rgba(${col},1)`; g.fillText(upm ? "▲" : "▼", px + 11 * dpr, py + ph / 2 + dpr);
+      g.fillStyle = "#ffffff"; g.fillText(txt.slice(2), px + 11 * dpr + g.measureText("▲ ").width, py + ph / 2 + dpr); }
+    else g.fillText(txt, px + 11 * dpr, py + ph / 2 + dpr);
+  }
+}
+function showLogin(msg) { $("main").style.display = "none"; $("auth").style.display = "none"; $("login").style.display = "block";
+  if (msg) $("login").querySelector(".dim").textContent = msg; }
+
+// 12-09 20:25 the owner: "When the users beta testing the app open it next I want them to log in. They can choose
+// whatever username they want, but a hashtag with a number will be what identifies them."
+let SESSION = localStorage.getItem("calldesk_session") || "", AUTH = null, AMODE = "login", ME = null;
+function setSession(s) { SESSION = s || ""; if (SESSION) localStorage.setItem("calldesk_session", SESSION);
+  else localStorage.removeItem("calldesk_session"); }
+async function authStatus() {             // null: the PC isn't answering; {login:false}: an older PC, no login
+  try { const r = await fetch("/api/auth/status", {headers: {"X-Token": TOKEN, "X-Session": SESSION}, cache: "no-store"});
+    if (r.status === 401) return {bad_token: true};
+    if (r.status === 404) return {login: false};
+    return r.ok ? await r.json() : null; } catch (e) { return null; } }
+function showAuth(mode, msg) {
+  if (es) { es.close(); es = null; }
+  AMODE = mode || (AUTH && AUTH.set_up === false ? "setup" : "login");
+  $("main").style.display = "none"; $("login").style.display = "none"; $("auth").style.display = "flex";
+  const a = AUTH || {}, setup = AMODE === "setup", reset = AMODE === "reset";
+  $("aTitle").textContent = setup ? "Set up your account" : reset ? "Reset your password" : "Log in";
+  $("aSub").textContent = setup ? (a.owner_pc ? `You are #${a.id}. Pick a username and password.`
+      : "Paste the invite code you were sent, then pick a username and password. The #number in your code is yours.")
+    : reset ? `Paste your invite code${a.id ? " for #" + a.id : ""} and pick a new password. Every other device gets signed out.`
+    : (a.name ? `${a.name}#${a.id}` : "");
+  $("aCode").style.display = (setup && !a.owner_pc) || reset ? "" : "none";
+  $("aName").style.display = reset ? "none" : "";
+  $("aPw2").style.display = setup || reset ? "" : "none";
+  $("aPw").placeholder = reset ? "New password (8+ characters)" : setup ? "Password (8+ characters)" : "Password";
+  $("aPw").autocomplete = setup || reset ? "new-password" : "current-password";
+  if (!setup && !reset && a.name && !$("aName").value) $("aName").value = a.name;
+  $("aGo").textContent = setup ? "CREATE ACCOUNT" : reset ? "CHANGE PASSWORD" : "LOG IN";
+  $("aAlt").style.display = setup ? "none" : "";
+  $("aAlt").textContent = reset ? "Back to log in" : "Forgot password?";
+  $("aMsg").className = "hint"; $("aMsg").textContent = msg || "";
+  $("aPw").value = ""; $("aPw2").value = "";
+}
+function authAlt() { showAuth(AMODE === "reset" ? "login" : "reset"); }
+let ABUSY = false;
+async function authGo() {
+  if (ABUSY) return;
+  const m = AMODE, pw = $("aPw").value, say = t => { $("aMsg").className = "hint"; $("aMsg").textContent = t; };
+  if ((m === "setup" || m === "reset") && pw !== $("aPw2").value) return say("The two passwords don't match");
+  const body = {name: $("aName").value, pw: pw, code: $("aCode").value};
+  ABUSY = true; $("aGo").disabled = true; say("");
+  try {
+    const r = await fetch("/api/auth/" + m, {method: "POST", headers: {"X-Token": TOKEN, "Content-Type": "application/json"},
+      body: JSON.stringify(body)});
+    if (r.status === 401) return showLogin("That access code didn't work.");
+    const j = await r.json();
+    if (j.status !== "confirmed") return say(j.msg || "That didn't work");
+    setSession(j.session); ME = j.me; $("aCode").value = ""; $("aPw").value = ""; $("aPw2").value = "";
+    AUTH = Object.assign({}, AUTH, {set_up: true, signed_in: true, name: j.me.name, id: j.me.id});
+    banner("confirmed", j.msg); start();
+  } catch (e) { say("Can't reach your PC - is the Call desk running?"); }
+  finally { ABUSY = false; $("aGo").disabled = false; }
+}
+["aCode", "aName", "aPw", "aPw2"].forEach(id => $(id).addEventListener("keydown", e => { if (e.key === "Enter") authGo(); }));
+let ACHK = 0;
+async function authRecheck() {           // the live stream dropped: if it was the sign-in that ran out, say so
+  if (Date.now() - ACHK < 5000) return; ACHK = Date.now();
+  const a = await authStatus();
+  if (a && a.bad_token) return showLogin("That access code didn't work.");
+  if (a && a.login && !a.signed_in) { AUTH = a; setSession(""); showAuth("login", "Your sign-in ran out - log in again"); }
+}
+const esc = t => String(t).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
+async function fillAccount() {
+  const box = $("acctBox");
+  if (!AUTH || !AUTH.login) { box.style.display = "none"; return; }
+  try { ME = await api("/api/auth/me"); } catch (e) { return; }
+  let h = `<h2 style="margin-bottom:2px">Account</h2>
+    <div>Signed in as <b>${esc(ME.tag)}</b></div>
+    <div class="dim">${ME.devices} device${ME.devices === 1 ? "" : "s"} signed in</div>
+    <div class="row"><button class="grow" onclick="logout(false)">Log out</button>
+      <button class="grow" onclick="logout(true)">Log out all devices</button></div>`;
+  if (ME.owner) {
+    let inv = {made: []}; try { inv = await api("/api/auth/invites"); } catch (e) {}
+    h += `<h2 style="margin:8px 0 2px">Invite codes</h2>
+      <div class="dim">Each code gives the next #number. Send it to the tester privately - it is also how they reset their password.</div>
+      <div class="row"><input id="invNote" placeholder="Who it's for (e.g. Dom)" maxlength="40">
+        <button class="blue" onclick="makeInvite()">MAKE CODE</button></div>
+      <input id="invOut" readonly placeholder="The code shows here" onclick="this.select()">
+      <button class="grow" id="invCopy" onclick="copyInvite()" style="display:none">Copy code</button>
+      <div class="invList">${(inv.made || []).map(m => `#${esc(m.id)} ${esc(m.note || "")}
+        <button onclick="makeInvite('${esc(m.id)}')" style="padding:2px 8px;font-size:12px">New code</button>`).join("<br>")
+        || '<span class="dim">None made yet</span>'}</div>`;
+  }
+  box.innerHTML = h; box.style.display = "flex";
+}
+// 12-09 20:42 the owner: updates without emailing the testers - Settings -> Updates (a tester's desk only)
+let UPD = null, RBARM = 0;
+async function fillUpdates() {
+  const box = $("updBox");
+  let u; try { u = await api("/api/update"); } catch (e) { return; }
+  if (!u || u.error === "no updater" || !u.version) { box.style.display = "none"; return; }
+  UPD = u;
+  const ago = u.checked ? hm(u.checked) : "", ju = u.just_updated;
+  let h = `<h2 style="margin-bottom:2px">Updates</h2><div>Version <b>${esc(u.version)}</b></div>`;
+  if (ju && ju.to === u.version && Date.now() / 1000 - ju.at < 86400)
+    h += `<div class="dim">${ju.from === "rollback" ? "Went back to" : "Updated to"} ${esc(ju.to)} at ${hm(ju.at)}</div>`;
+  if (u.available) {
+    h += `<div><b style="color:#34a853">Version ${esc(u.latest)} is available</b></div>`;
+    if ((u.notes || []).length) h += `<ul>${u.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>`;
+    h += u.request === "install" ? `<div class="dim">Installing as soon as nothing is open - the desk restarts by itself.</div>`
+      : `<button class="grow blue" onclick="updDo('install')">INSTALL NOW</button>
+         <div class="dim">Waits until no CALL or scalp is open. Takes a few seconds; the app reconnects.</div>`;
+  } else h += `<div class="dim">Up to date${ago ? " - checked " + ago : ""}</div>`;
+  if (u.error) h += `<div class="updErr">${esc(u.error)}</div>`;
+  h += `<div class="srow" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+      <span>Auto-update<div class="dim" style="font-size:12px">Installs new versions by itself when nothing is open</div></span>
+      <button class="${u.auto ? "green" : "off"}" style="min-width:76px" onclick="updDo('auto', ${!u.auto})">${u.auto ? "ON" : "OFF"}</button></div>
+    <div class="row"><button class="grow" onclick="updDo('check')">Check now</button>
+      ${u.rollback_to ? `<button class="grow" id="rbBtn" onclick="updRollback()">Go back to ${esc(u.rollback_to)}</button>` : ""}</div>`;
+  box.innerHTML = h; box.style.display = "flex";
+}
+function updRollback() {
+  if (Date.now() - RBARM > 4000) { RBARM = Date.now(); $("rbBtn").textContent = "Tap again to go back"; return; }
+  RBARM = 0; updDo("rollback");
+}
+async function updDo(action, on) {
+  let j; try { j = await api("/api/update", {action: action, on: !!on}); } catch (e) { return; }
+  banner(j.status === "confirmed" ? "confirmed" : "refused", j.msg || "");
+  await fillUpdates();
+  if (action === "check") setTimeout(fillUpdates, 25000);
+}
+async function makeInvite(num) {
+  const note = num ? "" : ($("invNote") ? $("invNote").value : "");
+  let j; try { j = await api("/api/auth/invite", num ? {num: num, note: ""} : {note: note}); } catch (e) { return; }
+  if (j.status !== "confirmed") return banner("refused", "NO CODE", [j.msg]);
+  await fillAccount();
+  $("invOut").value = j.code; $("invCopy").style.display = ""; banner("confirmed", "Invite code for " + j.msg);
+}
+async function copyInvite() {
+  const v = $("invOut").value; if (!v) return;
+  try { await navigator.clipboard.writeText(v); banner("confirmed", "Copied"); }
+  catch (e) { $("invOut").select(); document.execCommand && document.execCommand("copy"); banner("confirmed", "Copied"); }
+}
+async function logout(all) {
+  try { await api("/api/auth/logout", {all: !!all}); } catch (e) {}
+  setSession(""); ME = null; AUTH = Object.assign({}, AUTH, {signed_in: false});
+  showAuth("login", all ? "Signed out of every device" : "Signed out");
+}
+let es = null, PXAT = 0;
+async function start() {
+  if (!TOKEN) return showLogin();
+  const a = await authStatus();
+  if (a && a.bad_token) return showLogin("That access code didn't work.");
+  if (a) AUTH = a;
+  if (AUTH && AUTH.login && !AUTH.signed_in) { if (SESSION) setSession(""); return showAuth(); }
+  $("login").style.display = "none"; $("auth").style.display = "none"; $("main").style.display = "flex";
+  if (!WN) setTimeout(() => whatsNew(false), 700);
+  api("/api/state?coin=" + COIN).then(render).catch(() => {});
+  loadHistory();
+  if (es) es.close();
+  es = new EventSource("/api/stream?t=" + encodeURIComponent(TOKEN) + "&s=" + encodeURIComponent(SESSION) + "&coin=" + COIN);
+  es.onmessage = e => { try { render(JSON.parse(e.data)); } catch (x) {} };
+  // 12-05 19:24 the owner: faster contract prices - between the full updates the PC sends the prices (from
+  // Kalshi's live WebSocket) and the open scalp every 0.25 s; they go straight onto the screen
+  es.addEventListener("px", e => { try { const q = JSON.parse(e.data);
+    if (!S || (q.coin || "BTC") !== COIN || (S.coin || "BTC") !== COIN) return;
+    render(Object.assign({}, S, {yes_bid: q.yes_bid, yes_ask: q.yes_ask, book_src: q.src, scalp: q.scalp || S.scalp, now: q.now}));
+    PXAT = Date.now(); } catch (x) {} });
+  es.onerror = () => { $("conn").textContent = "reconnecting…"; REFILL_AT = 0; if (AUTH && AUTH.login) authRecheck(); };
+  es.onopen = () => refillHistory();
+}
+$("coin").innerHTML = COINS.map(c => `<option value="${c}">${c}</option>`).join(""); $("coin").value = COIN;
+$("coinLbl").textContent = COIN;
+buildRows(); setSide("UP"); setMode(mode); tab(localStorage.getItem("calldesk_tab") || "Call"); fit(); moveHL(true); addEventListener("load", () => moveHL(true)); setTimeout(() => moveHL(true), 400);
+wireScalp($("sUp"), "UP"); wireScalp($("sDown"), "DOWN");
+document.querySelectorAll("#rng button").forEach(b => b.onclick = () => setRange(+b.dataset.r)); setRange(RANGE);
+start();
+</script>
+</body>
+</html>
