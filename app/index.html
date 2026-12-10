@@ -112,6 +112,8 @@
   #auth .grow, #acctBox .grow { width:100%; }
   #aMsg { color:#ff7a86; min-height:1em; } #aMsg.ok { color:#34a853; }
   #acctBox { display:none; flex-direction:column; gap:6px; } #acctBox .row { gap:6px; }
+  #updBox { display:none; flex-direction:column; gap:6px; } #updBox .row { gap:6px; } #updBox ul { margin:2px 0 0 18px; padding:0; }
+  #updBox .grow { width:100%; } .updErr { color:#ffb84d; font-size:13px; }
   #invOut { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:13px; }
   .invList { font-size:13px; line-height:1.5; }
   .hint { font-size:11px; color:var(--dim); }
@@ -433,6 +435,7 @@
     <!-- SETTINGS -->
     <div class="page" id="pgSet">
       <div class="card" id="acctBox"></div>
+      <div class="card" id="updBox"></div>
       <div class="card" id="balBox" style="display:none"></div>
       <div class="card" id="setBox"></div>
       <div class="row">
@@ -640,7 +643,7 @@ function tab(t) {
   TABS.forEach(x => $("tb" + x).classList.toggle("on", x === t));
   moveHL();
   if (S) render(S);
-  if (t === "Set") fillAccount();
+  if (t === "Set") { fillAccount(); fillUpdates(); }
 }
 let HLAT = null, HLANIM = null;
 function moveHL(instant) {                                   // the glass droplet moves to the chosen button
@@ -1708,6 +1711,42 @@ async function fillAccount() {
         || '<span class="dim">None made yet</span>'}</div>`;
   }
   box.innerHTML = h; box.style.display = "flex";
+}
+// 12-09 20:42 the owner: updates without emailing the testers - Settings -> Updates (a tester's desk only)
+let UPD = null, RBARM = 0;
+async function fillUpdates() {
+  const box = $("updBox");
+  let u; try { u = await api("/api/update"); } catch (e) { return; }
+  if (!u || u.error === "no updater" || !u.version) { box.style.display = "none"; return; }
+  UPD = u;
+  const ago = u.checked ? hm(u.checked) : "", ju = u.just_updated;
+  let h = `<h2 style="margin-bottom:2px">Updates</h2><div>Version <b>${esc(u.version)}</b></div>`;
+  if (ju && ju.to === u.version && Date.now() / 1000 - ju.at < 86400)
+    h += `<div class="dim">${ju.from === "rollback" ? "Went back to" : "Updated to"} ${esc(ju.to)} at ${hm(ju.at)}</div>`;
+  if (u.available) {
+    h += `<div><b style="color:#34a853">Version ${esc(u.latest)} is available</b></div>`;
+    if ((u.notes || []).length) h += `<ul>${u.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>`;
+    h += u.request === "install" ? `<div class="dim">Installing as soon as nothing is open - the desk restarts by itself.</div>`
+      : `<button class="grow blue" onclick="updDo('install')">INSTALL NOW</button>
+         <div class="dim">Waits until no CALL or scalp is open. Takes a few seconds; the app reconnects.</div>`;
+  } else h += `<div class="dim">Up to date${ago ? " - checked " + ago : ""}</div>`;
+  if (u.error) h += `<div class="updErr">${esc(u.error)}</div>`;
+  h += `<div class="srow" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+      <span>Auto-update<div class="dim" style="font-size:12px">Installs new versions by itself when nothing is open</div></span>
+      <button class="${u.auto ? "green" : "off"}" style="min-width:76px" onclick="updDo('auto', ${!u.auto})">${u.auto ? "ON" : "OFF"}</button></div>
+    <div class="row"><button class="grow" onclick="updDo('check')">Check now</button>
+      ${u.rollback_to ? `<button class="grow" id="rbBtn" onclick="updRollback()">Go back to ${esc(u.rollback_to)}</button>` : ""}</div>`;
+  box.innerHTML = h; box.style.display = "flex";
+}
+function updRollback() {
+  if (Date.now() - RBARM > 4000) { RBARM = Date.now(); $("rbBtn").textContent = "Tap again to go back"; return; }
+  RBARM = 0; updDo("rollback");
+}
+async function updDo(action, on) {
+  let j; try { j = await api("/api/update", {action: action, on: !!on}); } catch (e) { return; }
+  banner(j.status === "confirmed" ? "confirmed" : "refused", j.msg || "");
+  await fillUpdates();
+  if (action === "check") setTimeout(fillUpdates, 25000);
 }
 async function makeInvite(num) {
   const note = num ? "" : ($("invNote") ? $("invNote").value : "");
