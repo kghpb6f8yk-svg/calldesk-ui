@@ -1,0 +1,504 @@
+"""updater.py - Call desk updates without an email (12-09 20:41 the owner: "So how are they going to get
+automatic updates without me having to email it to them?" - 20:42 "build the updater now please").
+
+How an update travels:
+  * the owner runs publish_update.bat on his PC: calldesk_publish.py signs a list of every file of the
+    new version (name + SHA-256) with his key (owner_signing_key.pem - the same key that signs invite
+    codes) and puts the list and the files in his GitHub repo (SOURCE, folder updates/)
+  * every Call desk checks that list on start and every CHECK_SECS. A list not signed by the owner's
+    key (owner_pub.txt, shipped with the desk) is ignored; every file must match its SHA-256
+  * Settings -> Updates: Auto-update ON installs as soon as nothing is open; OFF shows
+    "Update available" and installs when you tap Install. Never while a CALL or a scalp is open
+  * installing: the files are checked, the old ones copied to _backup/<old version>/, the new ones put
+    in place, then the desk restarts itself (Start Call Desk.bat starts it again). One tap rolls back
+  * never touched: your account and key, settings, login, logs (NEVER) - an update can only
+    replace program files (OK_EXT), only inside this folder
+
+    python updater.py --test      self-test (no network)
+"""
+import hashlib
+import json
+import os
+import shutil
+import threading
+import time
+
+SOURCE = "kghpb6f8yk-svg/calldesk-ui"           # the owner's public repo (the shared screen lives there too)
+FOLDER = "updates"
+VERSION = "version.json"                         # this desk's signed list: {"version", "notes", "files"}
+STATE = "update_state.json"                      # what Settings shows
+REQUEST = "update_request.json"                  # "install" / "rollback" from the app
+BACKUP = "_backup"
+STAGE = "_update"
+CHECK_SECS = 6 * 3600
+LOOP_SECS = 20
+RESTART_CODE = 3                                 # Start Call Desk.bat starts the desk again on this
+OK_EXT = (".py", ".html", ".webmanifest", ".png", ".txt", ".bat", ".ico", ".svg", ".css", ".js")
+NEVER = {"account.json", "config.json", "app_config.json", "users.json", "owner.json", "owner_pub.txt",
+         "owner_signing_key.pem", "owner_reset_code.txt", "owner_invites.json", VERSION, STATE, REQUEST}
+
+
+def read_json(p, d=None):
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return d
+
+
+def write_json(p, v):
+    with open(p + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(v, f, indent=1)
+    os.replace(p + ".tmp", p)
+
+
+def sha256(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def vt(v):
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except ValueError:
+        return (0,)
+
+
+def safe_name(rel):
+    """A file an update may write: relative, inside this folder, a program file, never your data."""
+    r = str(rel).replace("\\", "/")
+    parts = r.split("/")
+    return (bool(r) and not r.startswith("/") and ":" not in r and ".." not in parts and "" not in parts
+            and not parts[0].startswith((".", "_")) and parts[-1] not in NEVER and r not in NEVER
+            and r.lower().endswith(OK_EXT))
+
+
+def verify(here, blob):
+    """The signed list -> the manifest dict, or None if it isn't the owner's."""
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    try:
+        pub = open(os.path.join(here, "owner_pub.txt")).read().strip()
+        k = Ed25519PublicKey.from_public_bytes(base64.urlsafe_b64decode(pub + "=" * (-len(pub) % 4)))
+        d = json.loads(blob) if isinstance(blob, (bytes, str)) else blob
+        m = d["manifest"]
+        s = d["sig"]
+        k.verify(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)), m.encode())
+        man = json.loads(m)
+        if not isinstance(man.get("files"), dict) or not man.get("version"):
+            return None
+        if not all(safe_name(f) and isinstance(h, str) and len(h) == 64 for f, h in man["files"].items()):
+            return None
+        return man
+    except Exception:
+        return None
+
+
+def get(url, opener=None):
+    import urllib.request
+    import urllib.error
+    import ssl
+    rq = urllib.request.Request(url, headers={"User-Agent": "calldesk-updater", "Cache-Control": "no-cache"})
+    try:
+        if opener:
+            r = opener(rq, timeout=30)
+        else:
+            try:
+                import certifi
+                ctx = ssl.create_default_context(cafile=certifi.where())
+            except Exception:
+                ctx = ssl.create_default_context()
+            r = urllib.request.urlopen(rq, timeout=30, context=ctx)
+        with r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception:
+        return 0, None
+
+
+def head(source, opener=None):
+    """The repo's newest commit (git's ref list - no API limit), so GitHub's cache can't serve an old list."""
+    st, refs = get("https://github.com/%s.git/info/refs?service=git-upload-pack" % source, opener)
+    if st != 200 or not refs:
+        return None
+    txt = refs.decode("latin-1")
+    for name in ("HEAD", "refs/heads/main", "refs/heads/master"):
+        for line in txt.split("\n"):
+            line = line.split("\x00")[0]
+            if line.endswith(" " + name) and len(line) >= 45:
+                sha = line[-(len(name) + 41):-(len(name) + 1)]
+                if all(c in "0123456789abcdef" for c in sha):
+                    return sha
+    return None
+
+
+def raw_url(source, ref, path):
+    return "https://raw.githubusercontent.com/%s/%s/%s/%s" % (source, ref, FOLDER, path)
+
+
+class Updater:
+    def __init__(self, here, opener=None, clock=time.time, source=SOURCE, say=print):
+        self.here, self.opener, self.clock, self.source, self.say = here, opener, clock, source, say
+        self.lock = threading.Lock()
+        self.latest = None
+
+    def p(self, *a):
+        return os.path.join(self.here, *a)
+
+    def mine(self):
+        return read_json(self.p(VERSION), None) or {}
+
+    def version(self):
+        return self.mine().get("version") or "0"
+
+    def auto(self):
+        return bool((read_json(self.p("config.json"), {}) or {}).get("AUTO_UPDATE", False))
+
+    def set_auto(self, on):
+        c = read_json(self.p("config.json"), {}) or {}
+        c["AUTO_UPDATE"] = bool(on)
+        write_json(self.p("config.json"), c)
+        self.note()
+        return "confirmed", "Auto-update %s" % ("ON - installs when nothing is open" if on else "OFF - you tap Install")
+
+    def backups(self):
+        b = self.p(BACKUP)
+        try:
+            return sorted((d for d in os.listdir(b) if os.path.isfile(os.path.join(b, d, VERSION))), key=vt)
+        except OSError:
+            return []
+
+    def note(self, **kw):
+        st = read_json(self.p(STATE), {}) or {}
+        st.update(kw)
+        lt = self.latest or st.get("latest_man") or {}
+        st.update(version=self.version(), auto=self.auto(), rollback_to=(self.backups() or [None])[-1],
+                  latest=lt.get("version"), notes=lt.get("notes") or [],
+                  available=bool(lt.get("version")) and vt(lt.get("version")) > vt(self.version()))
+        if self.latest:
+            st["latest_man"] = self.latest
+        write_json(self.p(STATE), st)
+        return st
+
+    def status(self):
+        st = read_json(self.p(STATE), None)
+        if not st:
+            st = self.note()
+        st = dict(st)
+        lt = st.pop("latest_man", None) or {}
+        st.update(version=self.version(), auto=self.auto(), rollback_to=(self.backups() or [None])[-1],
+                  request=(read_json(self.p(REQUEST), {}) or {}).get("action"),
+                  latest=lt.get("version"), notes=lt.get("notes") or [],
+                  available=bool(lt.get("version")) and vt(lt.get("version")) > vt(self.version()))
+        return st
+
+    def check(self):
+        """Read the owner's newest signed list. Returns the manifest or None."""
+        ref = head(self.source, self.opener)
+        if not ref:
+            self.note(checked=int(self.clock()), error="Can't reach GitHub - will try again")
+            return None
+        st, b = get(raw_url(self.source, ref, "latest.json"), self.opener)
+        if st == 404:
+            self.note(checked=int(self.clock()), error=None)
+            return None
+        man = verify(self.here, b) if st == 200 else None
+        if not man:
+            self.note(checked=int(self.clock()), error="The update list isn't signed by the owner - ignored"
+                      if st == 200 else "GitHub answered %s - will try again" % st)
+            return None
+        self.latest, self.ref = man, ref
+        self.note(checked=int(self.clock()), error=None)
+        return man
+
+    def flat(self):
+        """Nothing open: no CALL position, no scalp."""
+        c = read_json(self.p("call_state.json"), {}) or {}
+        s = read_json(self.p("scalp_app_state.json"), {}) or {}
+        return not c.get("pos") and not s.get("pos")
+
+    def request(self, action):
+        if action not in ("install", "rollback", "check"):
+            return "refused", "unknown"
+        if action == "check":
+            write_json(self.p(REQUEST), {"action": "check", "at": int(self.clock())})
+            return "confirmed", "Checking for updates..."
+        if action == "install" and not self.status().get("available"):
+            return "refused", "You're up to date"
+        if action == "rollback" and not self.backups():
+            return "refused", "No earlier version kept"
+        write_json(self.p(REQUEST), {"action": action, "at": int(self.clock())})
+        return "confirmed", ("Installing as soon as nothing is open - the desk restarts by itself"
+                             if action == "install" else "Going back as soon as nothing is open")
+
+    def install(self, man=None):
+        """Put the new version in place. Returns the files changed (the caller restarts the desk)."""
+        man = man or self.latest
+        with self.lock:
+            if not man or vt(man["version"]) <= vt(self.version()):
+                return []
+            ref = getattr(self, "ref", None) or "main"
+            stage = self.p(STAGE, man["version"])
+            shutil.rmtree(stage, ignore_errors=True)
+            todo = []
+            for rel, h in man["files"].items():
+                if not safe_name(rel):
+                    raise ValueError("unsafe file in the update: %s" % rel)
+                try:
+                    with open(self.p(*rel.split("/")), "rb") as f:
+                        if sha256(f.read()) == h:
+                            continue
+                except OSError:
+                    pass
+                st, b = get(raw_url(self.source, ref, "files/" + h), self.opener)
+                if st != 200 or b is None or sha256(b) != h:
+                    raise ValueError("%s didn't download intact (HTTP %s) - nothing changed" % (rel, st))
+                dst = os.path.join(stage, *rel.split("/"))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst, "wb") as f:
+                    f.write(b)
+                todo.append(rel)
+            old = self.version()
+            bk = self.p(BACKUP, old)
+            shutil.rmtree(bk, ignore_errors=True)
+            os.makedirs(bk, exist_ok=True)
+            for rel in todo:
+                src = self.p(*rel.split("/"))
+                if os.path.exists(src):
+                    d = os.path.join(bk, *rel.split("/"))
+                    os.makedirs(os.path.dirname(d), exist_ok=True)
+                    shutil.copy2(src, d)
+            mine = self.mine()
+            write_json(os.path.join(bk, VERSION), dict(mine, version=old, added=[r for r in todo if not os.path.exists(self.p(*r.split("/")))]))
+            for rel in todo:
+                dst = self.p(*rel.split("/"))
+                os.makedirs(os.path.dirname(dst) or self.here, exist_ok=True)
+                os.replace(os.path.join(stage, *rel.split("/")), dst)
+            write_json(self.p(VERSION), man)
+            shutil.rmtree(self.p(STAGE), ignore_errors=True)
+            for v in self.backups()[:-3]:                  # keep the last 3 versions
+                shutil.rmtree(self.p(BACKUP, v), ignore_errors=True)
+            self.note(just_updated={"from": old, "to": man["version"], "at": int(self.clock()), "files": todo})
+            return todo
+
+    def rollback(self):
+        with self.lock:
+            bs = self.backups()
+            if not bs:
+                return []
+            v = bs[-1]
+            bk = self.p(BACKUP, v)
+            meta = read_json(os.path.join(bk, VERSION), {}) or {}
+            done = []
+            for root, _, files in os.walk(bk):
+                for fn in files:
+                    rel = os.path.relpath(os.path.join(root, fn), bk).replace("\\", "/")
+                    if rel == VERSION or not safe_name(rel):
+                        continue
+                    dst = self.p(*rel.split("/"))
+                    os.makedirs(os.path.dirname(dst) or self.here, exist_ok=True)
+                    shutil.copy2(os.path.join(root, fn), dst)
+                    done.append(rel)
+            for rel in meta.get("added") or []:            # files the newer version added: set aside, not deleted
+                if safe_name(rel) and os.path.exists(self.p(*rel.split("/"))):
+                    os.makedirs(self.p("_to_delete"), exist_ok=True)
+                    os.replace(self.p(*rel.split("/")), self.p("_to_delete", rel.replace("/", "_")))
+            meta.pop("added", None)
+            write_json(self.p(VERSION), meta)
+            shutil.rmtree(bk, ignore_errors=True)
+            self.note(just_updated={"from": "rollback", "to": v, "at": int(self.clock()), "files": done})
+            return done
+
+    def step(self, now=None):
+        """One pass of the loop. Returns "restart" when the desk must restart."""
+        now = now or self.clock()
+        st = read_json(self.p(STATE), {}) or {}
+        req = (read_json(self.p(REQUEST), {}) or {}).get("action")
+        if req == "check" or now - st.get("checked", 0) >= CHECK_SECS:
+            if req == "check":
+                os.remove(self.p(REQUEST))
+            self.check()
+            req = None if req == "check" else req
+        if not self.flat():
+            return None
+        if req == "rollback":
+            os.remove(self.p(REQUEST))
+            return "restart" if self.rollback() else None
+        if self.latest is None:
+            self.latest = (read_json(self.p(STATE), {}) or {}).get("latest_man")
+        avail = self.latest and vt(self.latest.get("version")) > vt(self.version())
+        if avail and (req == "install" or self.auto()):
+            if req:
+                os.remove(self.p(REQUEST))
+            try:
+                changed = self.install()
+            except Exception as e:
+                self.note(error=str(e)[:160])
+                self.say("  update failed: %s" % str(e)[:160])
+                return None
+            self.say("  updated to %s (%d files) - restarting" % (self.version(), len(changed)))
+            return "restart"
+        return None
+
+
+def loop(here, say=print, restart=None):
+    """calldesk.py runs this in a thread: check, install when allowed, restart the desk."""
+    u = Updater(here, say=say)
+    while True:
+        try:
+            if u.step() == "restart":
+                time.sleep(1)
+                (restart or (lambda: os._exit(RESTART_CODE)))()
+        except Exception as e:
+            say("  updater error: %s" % str(e)[:120])
+        time.sleep(LOOP_SECS)
+
+
+# ---------------------------------------------------------------- self-test
+def selftest():
+    import base64
+    import tempfile
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    ok = [0, 0]
+
+    def check(name, cond):
+        ok[0 if cond else 1] += 1
+        print("  %s %s" % ("PASS" if cond else "FAIL", name))
+
+    key = Ed25519PrivateKey.generate()
+    pub = base64.urlsafe_b64encode(key.public_key().public_bytes(serialization.Encoding.Raw,
+                                                                 serialization.PublicFormat.Raw)).decode().rstrip("=")
+    d = tempfile.mkdtemp()
+    with open(os.path.join(d, "owner_pub.txt"), "w") as f:
+        f.write(pub)
+
+    def put(rel, b):
+        p = os.path.join(d, *rel.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b)
+    v1 = {"app_server.py": b"v1 server", "app/index.html": b"<!doctype html>v1", "call.py": b"call v1"}
+    for k, b in v1.items():
+        put(k, b)
+    put("account.json", b'{"secret": 1}')
+    put("config.json", b'{"CALL_MAX_DOLLARS": 25}')
+    write_json(os.path.join(d, VERSION), {"version": "1.0.0", "files": {k: sha256(b) for k, b in v1.items()}})
+
+    REPO = {}                                       # what GitHub holds: path -> bytes
+
+    def sign(man, k=key):
+        m = json.dumps(man)
+        return json.dumps({"manifest": m, "sig": base64.urlsafe_b64encode(k.sign(m.encode())).decode()}).encode()
+
+    def publish(files, version, notes=("New things",), k=key):
+        for rel, b in files.items():
+            REPO["files/" + sha256(b)] = b
+        REPO["latest.json"] = sign({"version": version, "notes": list(notes),
+                                    "files": {rel: sha256(b) for rel, b in files.items()}}, k)
+
+    class R:
+        def __init__(s, st, b):
+            s.status, s.b = st, b
+
+        def read(s):
+            return s.b
+
+        def __enter__(s):
+            return s
+
+        def __exit__(s, *a):
+            return False
+    import urllib.error
+    NET = {"up": True}
+
+    def opener(rq, timeout=30):
+        u = rq.full_url
+        if not NET["up"]:
+            raise OSError("offline")
+        if u.endswith("info/refs?service=git-upload-pack"):
+            return R(200, b"001e# service=git-upload-pack\n" + ("a" * 40 + " HEAD\x00x\n").encode())
+        path = u.split("/" + FOLDER + "/", 1)[1]
+        if path in REPO:
+            return R(200, REPO[path])
+        raise urllib.error.HTTPError(u, 404, "nf", None, None)
+    T = [1796900000.0]
+    say = []
+    u = Updater(d, opener=opener, clock=lambda: T[0], source="o/r", say=say.append)
+    check("no update published -> nothing available, no error", u.check() is None and not u.status()["available"]
+          and u.status()["error"] is None)
+    v2 = dict(v1, **{"app_server.py": b"v2 server", "updater_new.py": b"new file"})
+    publish(v2, "1.0.1", ["Login", "Updates"])
+    man = u.check()
+    st = u.status()
+    check("signed list read -> 1.0.1 available with its notes", man and st["available"] and st["latest"] == "1.0.1"
+          and st["notes"] == ["Login", "Updates"] and st["version"] == "1.0.0")
+    check("auto-update is OFF by default -> the loop does not install", u.step() is None and u.version() == "1.0.0")
+    other = Ed25519PrivateKey.generate()
+    good = REPO["latest.json"]
+    REPO["latest.json"] = sign({"version": "9.9.9", "files": {"call.py": sha256(b"evil")}}, other)
+    u2 = Updater(d, opener=opener, clock=lambda: T[0], source="o/r", say=say.append)
+    check("a list signed by another key -> ignored", u2.check() is None and "isn't signed" in u2.status()["error"])
+    REPO["latest.json"] = sign({"version": "9.9.9", "files": {"account.json": sha256(b"x")}})
+    check("a signed list that names your account/config -> refused", u2.check() is None)
+    REPO["latest.json"] = sign({"version": "9.9.9", "files": {"../outside.py": sha256(b"x")}})
+    check("a signed list that reaches outside the folder -> refused", u2.check() is None)
+    REPO["latest.json"] = good
+    u.check()
+    write_json(os.path.join(d, "call_state.json"), {"pos": {"side": "YES"}})
+    check("tap Install with a CALL open -> waits", u.request("install")[0] == "confirmed" and u.step() is None
+          and u.version() == "1.0.0" and os.path.exists(os.path.join(d, REQUEST)))
+    write_json(os.path.join(d, "call_state.json"), {"pos": None})
+    write_json(os.path.join(d, "scalp_app_state.json"), {"pos": {"side": "NO"}})
+    check("... a scalp open -> still waits", u.step() is None and u.version() == "1.0.0")
+    write_json(os.path.join(d, "scalp_app_state.json"), {"pos": None})
+    bad = REPO.pop("files/" + sha256(b"v2 server"))
+    REPO["files/" + sha256(b"v2 server")] = b"tampered"
+    check("a file that doesn't match its hash -> nothing changed, error shown", u.step() is None
+          and open(os.path.join(d, "app_server.py"), "rb").read() == b"v1 server" and "intact" in u.status()["error"])
+    REPO["files/" + sha256(b"v2 server")] = bad
+    u.request("install")
+    check("nothing open -> installs and asks for a restart", u.step() == "restart" and u.version() == "1.0.1"
+          and open(os.path.join(d, "app_server.py"), "rb").read() == b"v2 server"
+          and open(os.path.join(d, "updater_new.py"), "rb").read() == b"new file")
+    check("unchanged files not downloaded again; your account and settings untouched",
+          u.status()["just_updated"]["files"] == ["app_server.py", "updater_new.py"]
+          and open(os.path.join(d, "account.json"), "rb").read() == b'{"secret": 1}'
+          and open(os.path.join(d, "config.json"), "rb").read() == b'{"CALL_MAX_DOLLARS": 25}')
+    check("the old version kept for a rollback", u.status()["rollback_to"] == "1.0.0"
+          and open(os.path.join(d, BACKUP, "1.0.0", "app_server.py"), "rb").read() == b"v1 server")
+    check("up to date -> nothing more", not u.status()["available"] and u.step() is None)
+    u.set_auto(True)
+    v3 = dict(v2, **{"call.py": b"call v3"})
+    publish(v3, "1.0.2")
+    T[0] += CHECK_SECS + 1
+    check("auto-update ON: a new version is found on the next check and installed", u.step() == "restart"
+          and u.version() == "1.0.2" and open(os.path.join(d, "call.py"), "rb").read() == b"call v3")
+    check("auto-update ON is kept in config.json beside the user's settings",
+          read_json(os.path.join(d, "config.json"))["AUTO_UPDATE"] is True
+          and read_json(os.path.join(d, "config.json"))["CALL_MAX_DOLLARS"] == 25)
+    check("roll back: one tap, then back to 1.0.1", u.request("rollback")[0] == "confirmed" and u.step() == "restart"
+          and u.version() == "1.0.1" and open(os.path.join(d, "call.py"), "rb").read() == b"call v1")
+    u.set_auto(False)
+    check("after a rollback the newer version shows as available again", u.status()["available"]
+          and u.status()["latest"] == "1.0.2")
+    u.rollback()
+    check("rolling back past a file the newer version added: set aside, not deleted",
+          not os.path.exists(os.path.join(d, "updater_new.py"))
+          and os.path.exists(os.path.join(d, "_to_delete", "updater_new.py")) and u.version() == "1.0.0")
+    NET["up"] = False
+    T[0] += CHECK_SECS + 1
+    check("offline -> no crash, says it will try again", u.step() is None and "GitHub" in u.status()["error"])
+    NET["up"] = True
+    check("safe names", safe_name("app/index.html") and not safe_name("../x.py") and not safe_name("C:/x.py")
+          and not safe_name("account.json") and not safe_name("_backup/x.py") and not safe_name("x.exe")
+          and not safe_name("owner_pub.txt"))
+    shutil.rmtree(d, ignore_errors=True)
+    print("updater self-test: %d passed, %d failed" % tuple(ok))
+    return ok[1] == 0
+
+
+if __name__ == "__main__":
+    import sys
+    if "--test" in sys.argv:
+        sys.exit(0 if selftest() else 1)
