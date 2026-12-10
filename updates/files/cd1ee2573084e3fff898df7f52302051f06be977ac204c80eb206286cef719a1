@@ -1,0 +1,41 @@
+CALL DESK - START HERE
+
+What you need
+  * A Windows PC that stays on while you trade, with Python installed
+  * A phone on the same Wi-Fi as the PC
+  * A Kalshi account - start with a free DEMO account at https://demo.kalshi.co (fake money)
+
+Setup (about 5 minutes, one time)
+  1. Put this CallDesk folder anywhere on your PC (Desktop is fine).
+  2. Double-click "Start Call Desk.bat". A setup page opens in your browser.
+  3. Pick Demo or Live, then follow the page to create a Kalshi API key and paste it in.
+     Press "Check key", then "Save and start".
+  4. Scan the QR code with your phone and add the page to your home screen.
+     If Windows asks whether Python may use the network, choose Allow (private networks).
+  5. The app asks you to set up an account. Paste the invite code you were sent, then pick a
+     username and password. The #number in your code is yours (it shows as Name#0000002).
+
+Every day
+  * Double-click "Start Call Desk.bat" and leave its window open while you trade.
+    Closing that window stops the Call Desk.
+
+Your login
+  * Each phone and the PC stay signed in for 30 days. Settings > Account has Log out and
+    Log out all devices (use that one if you lose your phone).
+  * Forgot your password: tap "Forgot password?" and paste your invite code again.
+    Keep the code somewhere private - it is also your password reset.
+  * 5 wrong passwords in a row locks the app for a minute (longer each time).
+
+Your key
+  * Stays in this folder on this PC (account.json), encrypted for your Windows login.
+  * Is sent only to Kalshi - never to your phone, never to anyone else.
+  * To use a different key: close the Call Desk, delete account.json, start again.
+
+Updates
+  * The Call Desk checks for new versions by itself. Settings > Updates in the app shows your
+    version, what's new, and an Install button. Turn on Auto-update to install new versions
+    automatically - only ever when no CALL or scalp is open. "Go back" undoes the last update.
+  * Updates come only from Ryan, signed with his key - anything else is refused. Your key,
+    settings and login are never touched by an update.
+
+Something not working? Use Settings > Feedback in the app.
