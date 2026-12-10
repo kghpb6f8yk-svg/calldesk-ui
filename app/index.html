@@ -132,8 +132,13 @@
   #paperBar { display:none; text-align:center; font-weight:800; font-size:13px; letter-spacing:.06em; color:#1a1200;
     background:linear-gradient(135deg,#ffcf5c,#ff9f1c); border-radius:10px; padding:5px 8px; box-shadow:0 4px 16px rgba(255,159,28,.35); }
   #paperBar.show { display:block; }
+  #mgBox { display:none; flex-direction:column; gap:4px; }
   #paperBox { display:none; flex-direction:column; gap:6px; } #paperBox .row { gap:6px; } #paperBox .grow { width:100%; }
   .ptrades { font-size:13px; line-height:1.55; } .ptrades .pos { color:#34c759; } .ptrades .neg { color:#ff453a; }
+  #swing { display:none; font-size:12.5px; margin-top:2px; text-align:right; }
+  #swing b { padding:1px 7px; border-radius:999px; font-weight:800; }
+  #swing.green b { background:rgba(52,199,89,.18); color:#4fe07a; } #swing.yellow b { background:rgba(255,184,77,.18); color:#ffc266; }
+  #swing.red b { background:rgba(255,77,94,.2); color:#ff7a86; }
   #invOut { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:13px; }
   .invList { font-size:13px; line-height:1.5; }
   .hint { font-size:11px; color:var(--dim); }
@@ -403,6 +408,7 @@ having a close button" -->
     <div class="head"><div><select id="coin" onchange="setCoin(this.value)" aria-label="Coin"></select>
       <b id="win">-</b></div><div class="row"><span id="mv" class="pill" onclick="pnlParts()"></span><svg id="ring" viewBox="0 0 36 36"><circle class="bg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2"/><circle class="fg" id="ringfg" cx="18" cy="18" r="15.9" fill="none" stroke-width="3.2" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="0"/></svg><div class="big" id="left">-</div></div></div>
     <div class="head"><div><span id="coinLbl">BTC</span> <b id="btc">-</b></div><div id="dist" class="dim">-</div></div>
+    <div id="swing" onclick="swingInfo()"></div>
     <div id="book" class="book"><div class="bk up" id="bkUp"><span class="bl">UP</span><b id="bkU">-</b></div>
       <div class="bk dn" id="bkDn"><span class="bl">DOWN</span><b id="bkD">-</b></div></div>
   </div>
@@ -467,6 +473,7 @@ having a close button" -->
     <!-- SETTINGS -->
     <div class="page" id="pgSet">
       <div class="card" id="paperBox"></div>
+      <div class="card" id="mgBox"></div>
       <div class="card" id="acctBox"></div>
       <div class="card" id="updBox"></div>
       <div class="card" id="balBox" style="display:none"></div>
@@ -677,7 +684,7 @@ function tab(t) {
   TABS.forEach(x => $("tb" + x).classList.toggle("on", x === t));
   moveHL();
   if (S) render(S);
-  if (t === "Set") { fillPaper(); fillAccount(); fillUpdates(); }
+  if (t === "Set") { fillPaper(); fillMg(); fillAccount(); fillUpdates(); }
 }
 let HLAT = null, HLANIM = null;
 function moveHL(instant) {                                   // the glass droplet moves to the chosen button
@@ -952,6 +959,30 @@ async function fillPaper() {
     ${tr ? `<div class="ptrades">${tr}</div>` : ""}`;
   box.style.display = "flex";
 }
+// 12-09 16:18 the owner: "Paper trade martingales with a $15k balance starting with a $5 bet. No cutoff"
+let MGARM = 0;
+async function fillMg() {
+  const box = $("mgBox");
+  let m; try { m = await api("/api/mg15k"); } catch (e) { return; }
+  if (!m || m.error) { box.style.display = "none"; return; }
+  const st = m.stats, r = m.run, lr = m.last_run;
+  box.innerHTML = `<h2 style="margin-bottom:2px">Paper Martingale · $${Math.round(m.start_bank).toLocaleString()}</h2>
+    <div class="dim">Paper only. After 3 windows end the same way it bets against the streak: $5 first, then each bet is sized
+      to win back everything lost plus what the first $5 bet would have made. No cutoff.</div>
+    <div>Bank <b>${usd(m.bank)}</b> · <b class="${st.pnl >= 0 ? "pos" : "neg"}">${money(st.pnl)}</b> ·
+      ${st.runs} run${st.runs === 1 ? "" : "s"} · longest ${st.longest} bet${st.longest === 1 ? "" : "s"}</div>
+    <div class="dim">Biggest bet ${usd(st.max_bet)} · lowest bank ${usd(st.low_bank)}${st.busts ? ` · <b class="neg">${st.busts} bust</b>` : ""}</div>
+    ${r ? `<div><b>Run on:</b> ${r.side}, bet ${r.bets}${r.bet_cost ? ` ($${r.bet_cost.toFixed(2)} at ${Math.round(r.bet_price * 100)}¢)` : ""}${r.lost ? `, down ${usd(r.lost)} so far` : ""}</div>`
+      : `<div class="dim">Waiting for 3 windows in a row the same way${lr ? ` · last run: ${lr.outcome} after ${lr.bets} bet${lr.bets === 1 ? "" : "s"}, ${money(lr.pnl)}` : ""}</div>`}
+    ${m.busted ? `<div class="neg"><b>BUST</b> - bet ${m.busted.bets + 1} needed ${usd(m.busted.needed)} with ${usd(m.busted.bank)} left. Stopped.</div>` : ""}
+    <button class="grow" onclick="mgReset()">Reset to $15,000</button>`;
+  box.style.display = "flex";
+}
+async function mgReset() {
+  if (Date.now() - MGARM > 4000) { MGARM = Date.now(); banner("refused", "TAP RESET AGAIN", ["Clears the paper Martingale's bank and stats"]); return; }
+  MGARM = 0; let j; try { j = await api("/api/mg15k", {reset: true}); } catch (e) { return; }
+  banner(j.status, j.msg); fillMg();
+}
 let PRARM = 0;
 async function paperSet(b) {
   if (b.reset && Date.now() - PRARM > 4000) { PRARM = Date.now(); banner("refused", "TAP RESET AGAIN", ["Starts paper trading over with this budget"]); return; }
@@ -959,6 +990,20 @@ async function paperSet(b) {
   let j; try { j = await api("/api/paper", b); } catch (e) { return; }
   banner(j.status === "confirmed" ? "confirmed" : "refused", j.msg || "");
   if (j.paper) paperTop(j.paper); fillPaper();
+}
+// 12-09 11:16 the owner: "Median Swing ... how much bitcoin is swinging over the course of 60 seconds"
+let SW = null;
+function showSwing(w) {
+  SW = w || null; const el = $("swing");
+  if (!w) { el.style.display = "none"; return; }
+  el.className = w.level; el.style.display = "block";
+  el.innerHTML = `Swing ${moneyP(w.med60).slice(1)}/min · <b>${w.away.toFixed(1)} away · reach ${w.reach.toFixed(1)}</b>`;
+}
+function swingInfo() {
+  if (!SW) return;
+  banner("confirmed", "MEDIAN SWING", [`${COIN}'s typical 60-second move over the last ${SW.mins} min is ${moneyP(SW.med60).slice(1)}.`
+    + ` The strike is ${SW.away.toFixed(1)} of those away; with the time left, price typically reaches about ${SW.reach.toFixed(1)}.`
+    + ` Green: out of reach · yellow: close · red: a cross is very plausible. A guide, not a signal.`]);
 }
 let WN = null, WNI = 0;
 async function whatsNew(force) {
@@ -1531,7 +1576,7 @@ function render(s) {
   S = s;
   maybeReload(s);
   $("conn").textContent = "live · " + new Date().toLocaleTimeString();
-  showBal(s.balance); paperTop(s.paper);
+  showBal(s.balance); paperTop(s.paper); showSwing(s.swing);
   $("win").textContent = `${hm(s.close - 900)}–${hm(s.close)}`;
   CLK = s.now - Date.now() / 1000; tick();
   noteGap(); G.btc.set(s.btc || null);
