@@ -1,0 +1,107 @@
+"""volread.py - how calm BTC was over the 15 minutes before a window opened (11-30 14:12 the owner:
+"build it", Dominique's Nov 30 rev. 2 volatility gate, used here only for the Martingale's
+calm-start skip; on this PC's Martingale runs Nov 20-30, the 19 that started calm lost $113.77).
+
+pct15(folder, open_ts): the spread (standard deviation) of BRTI's 1-second moves over the 900 s
+before `open_ts`, divided by the price - read from ws_data/ws_brti_<UTC date>.csv, which ws_log.py
+writes live. None when there is no file or fewer than 300 seconds (then nothing is gated).
+Dominique's cutoffs (share of price per second): calm < 4.68e-05, wild >= 7.97e-05.
+"""
+import os
+from datetime import datetime, timezone
+
+TAIL = 1500000
+_CACHE = {}
+
+
+def _lines(path, need_from):
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size > TAIL:
+                f.seek(size - TAIL)
+                f.readline()
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    return data.splitlines()
+
+
+def pct15(folder, open_ts):
+    open_ts = int(open_ts)
+    if open_ts in _CACHE:
+        return _CACHE[open_ts]
+    pts = {}
+    days = sorted({datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d") for t in (open_ts - 900, open_ts)})
+    for day in days:
+        for line in _lines(os.path.join(folder, "ws_data", "ws_brti_%s.csv" % day), open_ts - 900):
+            p = line.split(",")
+            if len(p) < 5 or p[3] != "BRTI":
+                continue
+            try:
+                sec = int(p[2]) // 1000
+                v = float(p[4])
+            except ValueError:
+                continue
+            if open_ts - 900 <= sec <= open_ts:
+                pts[sec] = v
+    xs = [pts[t] for t in sorted(pts)]
+    if len(xs) < 300:
+        return None                        # not enough yet (don't cache: it may still be written)
+    d = [xs[i + 1] - xs[i] for i in range(len(xs) - 1)]
+    mu = sum(d) / len(d)
+    sd = (sum((x - mu) ** 2 for x in d) / len(d)) ** 0.5
+    out = sd / xs[-1] if xs[-1] else None
+    _CACHE[open_ts] = out
+    if len(_CACHE) > 200:
+        for k in sorted(_CACHE)[:100]:
+            del _CACHE[k]
+    return out
+
+
+def selftest():
+    import tempfile
+    import random
+    ok = [True]
+
+    def check(name, cond):
+        print("  %-70s %s" % (name, "PASS" if cond else "FAIL"))
+        ok[0] &= bool(cond)
+    d = tempfile.mkdtemp()
+    os.makedirs(os.path.join(d, "ws_data"))
+    o = 1796066100                                     # a window open (2026-11-30 19:15 UTC)
+    rnd = random.Random(1)
+
+    def write(day, t0, t1, step, start=60000.0):
+        p = os.path.join(d, "ws_data", "ws_brti_%s.csv" % day)
+        v = start
+        with open(p, "w") as f:
+            f.write("at,recv_ms,source_ms,index,value\n")
+            for t in range(t0, t1):
+                v += rnd.gauss(0, step)
+                f.write("x,%d,%d,BRTI,%.2f\n" % (t * 1000 + 300, t * 1000 + 200, v))
+                f.write("x,%d,%d,ETH,%.2f\n" % (t * 1000 + 300, t * 1000 + 200, 3000.0))
+    write("2026-11-30", o - 2000, o + 50, 1.0)
+    x = pct15(d, o)
+    check("calm series ($1/s spread at $60k) -> about 1.7e-05", x is not None and 1.2e-05 < x < 2.2e-05)
+    _CACHE.clear()
+    write("2026-11-30", o - 2000, o + 50, 8.0)
+    x = pct15(d, o)
+    check("wild series ($8/s) -> over 7.97e-05", x is not None and x > 7.97e-05)
+    _CACHE.clear()
+    write("2026-11-30", o - 200, o + 50, 8.0)
+    check("under 300 seconds -> None (nothing gated)", pct15(d, o) is None)
+    check("no file for that day -> None", pct15(d, o + 86400 * 3) is None)
+    o2 = 1796083200 + 300                              # 5 min after UTC midnight: the window spans 2 files
+    _CACHE.clear()
+    write("2026-11-30", o2 - 2000, 1796083200, 1.0)
+    write("2026-12-01", 1796083200, o2 + 10, 1.0, start=60000.0)
+    x = pct15(d, o2)
+    check("a 15 minutes across UTC midnight reads both days' files", x is not None and x < 4.68e-05)
+    print("  volread self-test: %s" % ("ALL PASSED" if ok[0] else "FAILED"))
+    return ok[0]
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(0 if selftest() else 1)
