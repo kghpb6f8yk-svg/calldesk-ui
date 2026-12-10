@@ -1,0 +1,218 @@
+"""quiet.py - the owner's no-trade hours (11-23 21:20: "It's time to turn off trading from
+8pm to 10pm ct", weekdays; every bot; an open Martingale run still finishes; the owner's
+own CALL / FLIP commands from the phone are not affected).
+
+config.json (re-read on every call, so no restart is needed to change them):
+  QUIET_CT_HOURS  Central hours whose windows trade nothing new, by the window's START
+                  ([20, 21] = windows starting 8:00 PM to 9:45 PM; hourly markets: the
+                  8-9 and 9-10 PM hours). [] or missing = off.
+  QUIET_DAYS      "weekdays" (Mon-Fri, by the window's start in Central time) or "all".
+
+Used by martingale.py (new runs only), hybrid.py / hybrid_hourly.py, flip30.py,
+cheapup.py and rev_switch.py.
+
+DAILY GOAL (11-26 12:32 the owner: "pause the bot once we hit 50% gained a day"): with
+DAY_GOAL_PCT > 0 in config.json, once goal.json (written by the main bot each window:
+balance now - the midnight CT balance - deposits since) says the goal is hit, every window
+until midnight CT is quiet too - the same bots stand down, open runs and positions finish.
+
+FULL STOP (11-26 19:57 the owner: "a full stop if we lose 50% from the baseline"): the main bot
+sets bot_state.json "stopped" when the day is STOP_PCT under its baseline. stop_why() reads
+that, and goal_why() / quiet_why() return it first, so every bot above stands down - and
+martingale.py checks it for an OPEN run too (no recovery bets after a full stop). It lasts
+until the main bot's day rolls (bot_state.json "day", ET).
+"""
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+
+DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def ct(ts):
+    """US Central time without a tz database (same rule as martingale.ct / rev_track.ct)."""
+    u = datetime.fromtimestamp(ts, timezone.utc)
+    mar = datetime(u.year, 3, 8, 8, tzinfo=timezone.utc)
+    mar += timedelta(days=(6 - mar.weekday()) % 7)
+    nov = datetime(u.year, 11, 1, 7, tzinfo=timezone.utc)
+    nov += timedelta(days=(6 - nov.weekday()) % 7)
+    return u + timedelta(hours=-5 if mar <= u < nov else -6)
+
+
+def settings(cfg="config.json", key="QUIET"):
+    try:
+        with open(cfg) as f:
+            c = json.load(f)
+    except Exception:
+        return [], "weekdays"
+    hours = c.get(key + "_CT_HOURS") or []
+    try:
+        hours = sorted(set(int(h) for h in hours if 0 <= int(h) <= 23))
+    except (TypeError, ValueError):
+        hours = []
+    days = str(c.get(key + "_DAYS") or "weekdays").lower()
+    return hours, ("all" if days == "all" else "weekdays")
+
+
+def stop_why(cfg="config.json", now=None):
+    """'FULL STOP ...' if the main bot has stopped for the day (bot_state.json beside cfg:
+    "stopped" and "day" = today in ET), else None. Unreadable = not stopped."""
+    import os
+    import time as _t
+    now = _t.time() if now is None else now
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(cfg)), "bot_state.json")) as f:
+            s = json.load(f)
+    except Exception:
+        return None
+    et = (ct(now) + timedelta(hours=1)).strftime("%Y-%m-%d")
+    if s.get("stopped") and s.get("day") == et:
+        return "FULL STOP - the day is down past the stop from the baseline ($%.2f) - nothing new until tomorrow" % (
+            float(s.get("baseline") or 0))
+    return None
+
+
+def goal_why(ts, cfg="config.json", wait=False):
+    """'daily goal reached ...' if DAY_GOAL_PCT is on and goal.json says today's goal is hit.
+    wait=True (ts = a window's start): until the main bot has checked the goal for this
+    window (goal.json "at" >= the window start; up to 20 s), say "waiting" - a bet placed at
+    0 s would otherwise slip in before the check (11-26 12:45)."""
+    import os
+    import time as _t
+    sw = stop_why(cfg)
+    if sw:
+        return sw
+    try:
+        with open(cfg) as f:
+            pct = float(json.load(f).get("DAY_GOAL_PCT") or 0)
+    except Exception:
+        return None
+    if pct <= 0:
+        return None
+    try:
+        import goal
+        gp = os.path.join(os.path.dirname(os.path.abspath(cfg)), "goal.json")
+        g = goal.hit_today(ts, path=gp)
+        rec = goal.read(gp) if not g else g
+    except Exception:
+        return None
+    if g:
+        return "daily goal reached (+$%.2f, %.0f%% of the midnight CT $%.2f) - no new bets until midnight CT" % (
+            float(g.get("gain") or 0), pct * 100, float(g.get("open") or 0))
+    if wait and rec and float(rec.get("at") or 0) < ts <= _t.time() < ts + 20:
+        return "waiting for this window's daily-goal check"
+    return None
+
+
+def quiet_why(close_ts, period=900, cfg="config.json", key="QUIET"):
+    """Why the window closing at close_ts is in the no-trade hours, or None.
+    key="RIDE": the streak-ride hours (RIDE_CT_HOURS / RIDE_DAYS), same rules.
+    The daily goal (goal_why) also makes every window quiet until midnight CT."""
+    if key == "QUIET":
+        gw = goal_why(close_ts - period, cfg, wait=True)
+        if gw:
+            return gw
+    hours, days = settings(cfg, key)
+    if not hours:
+        return None
+    start = ct(close_ts - period)
+    if start.hour not in hours:
+        return None
+    if days == "weekdays" and start.weekday() > 4:
+        return None
+    return "%s (%s %s CT%s)" % (
+        "no-trade hours" if key == "QUIET" else "streak-ride hours", DAYS[start.weekday()], ", ".join("%d:00-%d:59" % (h, h) for h in hours),
+        ", weekdays" if days == "weekdays" else "")
+
+
+def selftest():
+    import os
+    import tempfile
+    ok = [True]
+
+    def check(name, cond):
+        print("  %-80s %s" % (name, "PASS" if cond else "FAIL"))
+        ok[0] &= bool(cond)
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "config.json")
+
+    def setcfg(**kw):
+        with open(p, "w") as f:
+            json.dump(kw, f)
+
+    def close_ct(y, m, dd, hh, mm):      # a window CLOSING at hh:mm Central (CST, UTC-6)
+        return int(datetime(y, m, dd, hh, mm, tzinfo=timezone.utc).timestamp()) + 6 * 3600
+    setcfg(QUIET_CT_HOURS=[20, 21])
+    check("Mon 23 Nov, window 8:00-8:15 PM -> quiet", quiet_why(close_ct(2026, 11, 23, 20, 15), 900, p))
+    check("... 9:45-10:00 PM -> quiet", quiet_why(close_ct(2026, 11, 23, 22, 0), 900, p))
+    check("... 7:45-8:00 PM -> trades", quiet_why(close_ct(2026, 11, 23, 20, 0), 900, p) is None)
+    check("... 10:00-10:15 PM -> trades", quiet_why(close_ct(2026, 11, 23, 22, 15), 900, p) is None)
+    check("Fri 27 Nov 8:30 PM -> quiet", quiet_why(close_ct(2026, 11, 27, 20, 45), 900, p))
+    check("Sat 28 Nov 8:30 PM -> trades (weekdays only)", quiet_why(close_ct(2026, 11, 28, 20, 45), 900, p) is None)
+    check("Sun 29 Nov 9:00 PM -> trades", quiet_why(close_ct(2026, 11, 29, 21, 15), 900, p) is None)
+    check("hourly: the 9-10 PM hour (closes 10 PM) -> quiet", quiet_why(close_ct(2026, 11, 24, 22, 0), 3600, p))
+    check("hourly: the 10-11 PM hour -> trades", quiet_why(close_ct(2026, 11, 24, 23, 0), 3600, p) is None)
+    check("hourly: the 7-8 PM hour -> trades", quiet_why(close_ct(2026, 11, 24, 20, 0), 3600, p) is None)
+    setcfg(QUIET_CT_HOURS=[20, 21], QUIET_DAYS="all")
+    check("QUIET_DAYS all: Saturday 8:30 PM -> quiet", quiet_why(close_ct(2026, 11, 28, 20, 45), 900, p))
+    setcfg(QUIET_CT_HOURS=[], RIDE_CT_HOURS=[20, 21])
+    check("key RIDE reads RIDE_CT_HOURS: Mon 8:00 PM -> ride hours",
+          "streak-ride" in (quiet_why(close_ct(2026, 11, 23, 20, 15), 900, p, key="RIDE") or ""))
+    check("QUIET_CT_HOURS [] -> off", quiet_why(close_ct(2026, 11, 23, 20, 15), 900, p) is None)
+    setcfg()
+    check("missing -> off", quiet_why(close_ct(2026, 11, 23, 20, 15), 900, p) is None)
+    check("no config file -> off", quiet_why(close_ct(2026, 11, 23, 20, 15), 900, os.path.join(d, "nope.json")) is None)
+    # summer time: 8 PM CDT = 01:00 UTC
+    setcfg(QUIET_CT_HOURS=[20, 21])
+    cdt = int(datetime(2026, 7, 8, 1, 15, tzinfo=timezone.utc).timestamp())   # Tue 7 Jul 8:15 PM CDT close
+    check("July (CDT): Tue 8:00-8:15 PM -> quiet", quiet_why(cdt, 900, p))
+    # daily goal
+    import goal
+    gp = os.path.join(d, "goal.json")
+    t = close_ct(2026, 11, 26, 12, 45)
+    setcfg(DAY_GOAL_PCT=0.5)
+    check("goal on, no goal.json -> trades", quiet_why(t, 900, p) is None)
+    goal.write({"day": goal.day_key(t - 900), "open": 97.64, "gain": 50.0, "hit": True}, gp)
+    check("goal hit today -> quiet: %s" % (quiet_why(t, 900, p) or "")[:40], "daily goal" in (quiet_why(t, 900, p) or ""))
+    check("... the ride hours are not touched by the goal (key RIDE)", quiet_why(t, 900, p, key="RIDE") is None)
+    check("... next goal day (after midnight CT) -> trades", quiet_why(t + 86400, 900, p) is None)
+    # the race at a window's start: the main bot updates goal.json ~4 s in
+    import time as _t
+    goal.write({"day": goal.day_key(_t.time()), "open": 97.64, "gain": 10.0, "hit": False, "at": _t.time() - 30}, gp)
+    ws = _t.time() - 2
+    check("goal on, not yet checked this window (2 s in) -> waiting",
+          "waiting" in (quiet_why(ws + 900, 900, p) or ""))
+    goal.write({"day": goal.day_key(_t.time()), "open": 97.64, "gain": 10.0, "hit": False, "at": _t.time()}, gp)
+    check("... checked this window, not hit -> trades", quiet_why(ws + 900, 900, p) is None)
+    goal.write({"day": goal.day_key(_t.time()), "open": 97.64, "gain": 10.0, "hit": False, "at": _t.time() - 60}, gp)
+    check("... no check for 20 s+ (main bot down) -> trades", quiet_why(_t.time() - 25 + 900, 900, p) is None)
+    setcfg(DAY_GOAL_PCT=0)
+    check("DAY_GOAL_PCT 0 -> the goal never stops anything", quiet_why(t, 900, p) is None)
+    goal.write({"day": goal.day_key(t - 900), "open": 97.64, "gain": 10.0, "hit": False}, gp)
+    setcfg(DAY_GOAL_PCT=0.5)
+    check("goal not hit -> trades", quiet_why(t, 900, p) is None)
+    # full stop (bot_state.json beside the config)
+    bs = os.path.join(d, "bot_state.json")
+    et = (ct(_t.time()) + timedelta(hours=1)).strftime("%Y-%m-%d")
+    setcfg(DAY_GOAL_PCT=0)
+    with open(bs, "w") as f:
+        json.dump({"day": et, "stopped": False, "baseline": 235.03}, f)
+    check("bot_state not stopped -> trades", quiet_why(t, 900, p) is None and stop_why(p) is None)
+    with open(bs, "w") as f:
+        json.dump({"day": et, "stopped": True, "baseline": 235.03}, f)
+    check("FULL STOP today -> every window quiet, goal off or not: %s" % (quiet_why(t, 900, p) or "")[:30],
+          "FULL STOP" in (quiet_why(t, 900, p) or "") and "FULL STOP" in (goal_why(t, p) or ""))
+    check("... and stop_why says so (for an open Martingale run)", "FULL STOP" in (stop_why(p) or ""))
+    with open(bs, "w") as f:
+        json.dump({"day": "2000-01-01", "stopped": True, "baseline": 235.03}, f)
+    check("... a stop from another day -> trades", quiet_why(t, 900, p) is None and stop_why(p) is None)
+    with open(bs, "w") as f:
+        f.write("{bad")
+    check("... unreadable bot_state -> trades", stop_why(p) is None)
+    print("  quiet self-test: %s" % ("ALL PASSED" if ok[0] else "FAILED"))
+    return ok[0]
+
+
+if __name__ == "__main__":
+    if "--test" in sys.argv:
+        sys.exit(0 if selftest() else 1)
