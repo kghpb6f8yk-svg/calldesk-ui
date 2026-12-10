@@ -1,0 +1,1128 @@
+"""hybrid.py - Paroli / Martingale hybrid on KXBTC15M. REAL MONEY, 1 contract base.
+
+Asked for 2026-11-21 08:27 CT (Ryan): "Start with Paroli betting the opposite
+direction of the last window. If it wins then it bets the opposite again. If
+it loses it flips to a martingale strategy betting the opposite direction of
+the loss... If that loses again: the current martingale fires because it's
+three in one direction. I'd like to make this live now ... one share at a time."
+His picks (08:29): ONE recovery bet, then hand off; Paroli doubles 1, 2, 4 and
+resets after 3 wins.
+
+THE RULE, each 15-minute window (bets within MG_ENTRY_SECS of the open):
+  PAROLI  bet the opposite of the window that just closed. Size HY_BASE x 1, 2,
+          4: a win doubles the next bet, the 3rd win in a row resets to 1.
+          A loss -> MARTINGALE.
+  MARTINGALE  one recovery bet, the opposite of the window that just closed
+          (= the losing window's direction reversed), sized to win back the
+          Paroli loss + HY_BASE x 50c. A win -> PAROLI at 1. A loss means 3
+          windows the same way: the main Martingale (martingale.py) fires on
+          the next window -> WAIT.
+  WAIT    no bets while the main Martingale has a run open. Back to PAROLI at
+          1 once that run is over, or after 2 windows if it never started one.
+  Never bets a window where the main Martingale holds or starts a run (last 3
+  windows the same way), so the two never stack on one window.
+  SIZE (11-21 10:42): HY_RISK_PCT of the balance per full losing cycle -
+  base = balance x HY_RISK_PCT / $4.60, at least HY_BASE, set when a cycle
+  starts (Paroli x1) and kept to its end.
+  Price caps: MG_MAX_ASK (90c) on Paroli, MG_RECOVERY_MAX_ASK (70c) on the
+  recovery bet, MG_CROSS_C over the ask. HY_DAY_MAX_LOSS ($10) stops it until
+  06:00 CT. HY_ENABLED in config.json switches it on/off (an open bet settles).
+
+Measured before building (Kalshi BTC results Dec 10 2025 - Nov 20 2026, 31k
+windows): the window after 1 the same way reverses 50.3% (the Paroli bet),
+after 2: 52.4% (the recovery bet); break-even at 50c with the 1-contract fee
+(2c) is 52%. Expected cost ~ -1.7c per Paroli contract.
+
+The BTC bot counts this file's money in flight (kalshi_trade._mg_bets).
+Run: started by martingale.py --live as a thread (no watchdog change)
+     python hybrid.py --test
+Files: hybrid_log.csv, hybrid_state.json, hybrid_console.log
+"""
+import json
+import math
+import os
+import sys
+import time
+from datetime import datetime, timezone
+
+import kalshi_trade as kt
+import martingale as mg
+import takeprofit
+import quiet
+
+LOG = "hybrid_log.csv"
+STATE = "hybrid_state.json"
+CONSOLE = "hybrid_console.log"
+LOCK = "hybrid.lock"
+COLS = ["at", "ticker", "close", "mode", "step", "side", "n", "avg_px", "cost", "owed", "call", "result", "pnl", "note"]
+PERIOD = 900
+CYCLE_COST = 4.60        # $ a full losing cycle costs per base contract at ~50c: Paroli x4 ($2.00) +
+                         # the recovery bet (5 contracts, ~$2.50) - what the Martingale then carries
+STRIKE_POLL = 5.0
+RESULT_POLL = 1.0
+
+
+class Hybrid:
+    PERIOD = PERIOD
+    NAME = "hybrid"
+    ENABLE_KEY = "HY_ENABLED"
+    DEBT = "martingale_debt.json"   # where a hand-off goes: the main Martingale carries what fits (11-21 19:07)
+
+    def __init__(self, pk, log=LOG, state=STATE, brti=mg.BRTI, config="config.json",
+                 main_state=mg.STATE, clock=time.time, say=print):
+        self.pk, self.logp, self.statep, self.brtip, self.cfgp = pk, log, state, brti, config
+        self.mainp = main_state
+        self.clock, self.say = clock, say
+        self.cfg = mg.load_cfg(config)
+        self.kstrikes = {}
+        self.strike_try = {}
+        self.last_res = 0.0
+        self.last_try = 0.0
+        self.told = set()
+        self.st = {"day": None, "pnl": 0.0, "mode": "paroli", "step": 0, "owed": 0.0, "pos": None,
+                   "wait_since": None, "seen_main": False, "off_day": False,
+                   "hist": {"bets": 0, "won": 0, "pnl": 0.0}}
+        try:
+            with open(state) as f:
+                self.st.update(json.load(f))
+        except Exception:
+            pass
+
+    # -- plumbing
+    def save(self):
+        tmp = self.statep + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.st, f)
+        os.replace(tmp, self.statep)
+
+    def raw_cfg(self):
+        try:
+            with open(self.cfgp) as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def on(self):
+        return self.raw_cfg().get(self.ENABLE_KEY, False) is True
+
+    def recovery_on(self):
+        """HY_RECOVERY (default true). False since 11-21 19:07 (Ryan, B): no
+        recovery bet - a Paroli loss hands off at once, so the Martingale only
+        carries about one Paroli bet's loss."""
+        return self.raw_cfg().get("HY_RECOVERY", True) is not False
+
+    def bank(self, made, note):
+        """A finished cycle's profit: pays what is owed, the rest becomes credit."""
+        before = mg.debt_read(self.debtp())
+        c0 = mg.debt_credit(self.debtp())
+        left = mg.debt_change(self.debtp(), -made, note, bank=True)
+        c1 = mg.debt_credit(self.debtp())
+        s = " (cycle +$%.2f" % made
+        if before > left:
+            s += " paid $%.2f of the debt" % (before - left)
+        if c1 > c0:
+            s += "%s banked $%.2f credit" % (" and" if before > left else "", c1 - c0)
+        return s + ", $%.2f still owed, $%.2f credit)" % (left, c1)
+
+    def paroli_wins(self):
+        """Wins in a full Paroli cycle (x1, x2[, x4]). 11-25 05:13 the owner: "Cap paroli at x2"
+        -> HY_PAROLI_WINS 2. Missing = 3 (x1, x2, x4)."""
+        try:
+            return max(1, min(3, int(self.raw_cfg().get("HY_PAROLI_WINS", 3))))
+        except Exception:
+            return 3
+
+    def sitout_on(self):
+        """HY_SITOUT (default true): after a Paroli loss with HY_RECOVERY off, sit
+        out one window. False (B2, 11-22 10:29): bet Paroli x1 in it instead."""
+        return self.raw_cfg().get("HY_SITOUT", True) is not False
+
+    def debtp(self):
+        return os.path.join(os.path.dirname(os.path.abspath(self.mainp)), self.DEBT)
+
+    def hand_off(self, close, lost, why):
+        """Put `lost` in the main Martingale's debt file and wait for its turn."""
+        owed = mg.debt_change(self.debtp(), lost, "%s %s at %s CT" % (self.NAME, why, mg.hhmm(close))) if lost > 0 else None
+        self.st["handoff"] = {"id": "%d" % close, "close": close, "loss": round(lost, 4), "owed": owed}
+        self.st.update(mode="wait", step=0, owed=0.0, cyc_won=0.0, wait_since=close, seen_main=False)
+        return owed
+
+    def base(self):
+        try:
+            return max(1, int(self.raw_cfg().get("HY_BASE", 1)))
+        except Exception:
+            return 1
+
+    def risk_pct(self):
+        try:
+            v = float(self.raw_cfg().get("HY_RISK_PCT", 0) or 0)
+            return v if 0 <= v <= 0.10 else 0.0
+        except Exception:
+            return 0.0
+
+    def start_dollars(self):
+        """HY_START_DOLLARS (11-23 15:22 the owner: "Move the initial stake of a Paroli bet
+        to $5"): Paroli x1 buys this many dollars' worth (fee included) at the ask, and
+        that contract count is the cycle's base (x2, x4 follow). 0/missing: HY_BASE."""
+        try:
+            c = self.raw_cfg()
+            v = float(c.get("HY_START_DOLLARS", 0) or 0)
+            if not 0 < v <= 100:
+                return 0.0
+            # 11-23 17:14 the owner: scale up and down - +HY_STEP_ADD ($1) per HY_STEP_WON
+            # ($25) of Paroli's own kept P&L (all of it, from before the $5 change too), never
+            # under HY_START_DOLLARS. Each hybrid counts its own log.
+            step, add = float(c.get("HY_STEP_WON", 0) or 0), float(c.get("HY_STEP_ADD", 0) or 0)
+            if step > 0 and add > 0:
+                k = int(math.floor(self.paroli_kept() / step))
+                v = min(100.0, max(v, v + add * k))
+            return v
+        except Exception:
+            return 0.0
+
+    def paroli_kept(self):
+        """Paroli's own settled P&L from this hybrid's log (recovery bets not counted)."""
+        tot = 0.0
+        for r in mg.rows(self.logp):
+            if r.get("mode") == "paroli" and r.get("result") in ("yes", "no"):
+                try:
+                    tot += float(r.get("pnl") or 0)
+                except ValueError:
+                    pass
+        return round(tot, 2)
+
+    def cycle_base(self, close, p=None):
+        """The base for this cycle. Set when a cycle starts (Paroli x1) and kept
+        until the next one - never changed mid-cycle. HY_RISK_PCT > 0 (11-21
+        10:42 Ryan: "do the percent balance rule"): base = balance x HY_RISK_PCT
+        / CYCLE_COST, at least HY_BASE - a full losing cycle costs ~HY_RISK_PCT
+        of the account."""
+        st = self.st
+        if st["mode"] == "paroli" and st.get("step", 0) == 0 and st.get("base_for") != close:
+            n = self.base()
+            dol = self.start_dollars()
+            if dol > 0 and p:
+                n = mg.first_size(dol, p)
+            pct = self.risk_pct()
+            if pct > 0:
+                try:
+                    total = kt.balances_live(self.pk)[0]
+                except Exception:
+                    total = None
+                if total:
+                    n = max(n, int(total * pct / CYCLE_COST))
+                elif st.get("base"):
+                    n = int(st["base"])
+            if n != st.get("base"):
+                self.say("  %s %s: base now %d contract(s)%s" % (time.strftime("%H:%M:%S"), self.NAME, n,
+                         " ($%.2f at %.2f; Paroli kept $%.2f)" % (dol, p, self.paroli_kept()) if dol > 0 and p else
+                         " (%.1f%% of the balance per full cycle)" % (pct * 100) if pct > 0 else ""))
+            st["base"], st["base_for"] = n, close
+        return int(st.get("base") or self.base())
+
+    def max_loss(self):
+        try:
+            return float(self.raw_cfg().get("HY_DAY_MAX_LOSS", 10.0))
+        except Exception:
+            return 10.0
+
+    def tell(self, key, close, msg):
+        k = (key, int(close))
+        if k not in self.told:
+            self.told.add(k)
+            self.say("  %s %s" % (time.strftime("%H:%M:%S"), msg))
+
+    def day_key(self):
+        return mg.Martingale.day_key(self)
+
+    def new_day(self):
+        d = self.day_key()
+        if self.st.get("day") != d:
+            self.st.update(day=d, pnl=0.0, off_day=False)
+            self.save()
+
+    # -- window results
+    def strikes(self):
+        return self.kstrikes
+
+    def strike_of(self, close):
+        close = int(close)
+        if close in self.kstrikes:
+            return self.kstrikes[close]
+        now = self.clock()
+        if now - self.strike_try.get(close, 0.0) < STRIKE_POLL:
+            return None
+        self.strike_try[close] = now
+        try:
+            d = kt.public("/markets/%s" % mg.Martingale.ticker_for(None, close))
+            k = float((d.get("market") or d).get("floor_strike") or 0)
+        except Exception:
+            k = 0.0
+        if k:
+            self.kstrikes[close] = k
+            return k
+        return None
+
+    def result_of(self, close):
+        """'yes'/'no' for the window closing at `close`, '' while unknown:
+        brti_windows.csv, else Kalshi's live 60 s average, else Kalshi."""
+        close = int(close)
+        for r in reversed(mg.rows(self.brtip)):
+            try:
+                c = int(float(r.get("close_ts") or 0))
+            except ValueError:
+                continue
+            if c == close:
+                if r.get("result") in ("yes", "no"):
+                    return r["result"]
+                break
+            if c and c < close - 7200:
+                break
+        self.strike_of(close)
+        call = mg.Martingale.feed_call(self, close)
+        if call:
+            return call
+        return kt.market_result(mg.Martingale.ticker_for(None, close))
+
+    # -- market hooks (the hourly hybrid overrides these)
+    def prefetch(self, close):
+        self.strike_of(close)                     # this window's strike, for its own result later
+
+    def pick_market(self, close, mode):
+        """(ticker, exchange index, note) to bet the window closing at `close`, or None."""
+        return mg.Martingale.ticker_for(None, close), 2, ""
+
+    def bet_result(self, pos):
+        return self.result_of(pos["close"])
+
+    def main_blocked(self):
+        """Why the main Martingale can't start a run today, or None (11-23 22:16 the owner:
+        when it can't, the hybrid bets its 3-in-a-row windows too, as plain Paroli)."""
+        try:
+            with open(self.mainp) as f:
+                s = json.load(f)
+        except Exception:
+            return None
+        c = self.raw_cfg()
+        key = "MG_HOURLY_ENABLED" if self.PERIOD == 3600 else "MG_ENABLED"
+        if c.get(key) is False:
+            return "%s is off" % key
+        if s.get("day") != self.st.get("day"):
+            return None                                  # not yet rolled to today: it may run
+        if s.get("off"):
+            return "it is off for the day (%s)" % (s.get("off_why") or "stopped")
+        sib = os.path.join(os.path.dirname(os.path.abspath(self.mainp)),
+                           "martingale_state.json" if self.PERIOD == 3600 else "martingale_1h_state.json")
+        cuts = int(s.get("day_cuts") or 0)
+        try:
+            with open(sib) as f:
+                o = json.load(f)
+            if o.get("day") == s.get("day"):
+                cuts += int(o.get("day_cuts") or 0)
+        except Exception:
+            pass
+        try:
+            lim = int(c.get("MG_DAY_MAX_CUTS", mg.DAY_MAX_CUTS))
+        except (TypeError, ValueError):
+            lim = mg.DAY_MAX_CUTS
+        if lim > 0 and cuts >= lim:
+            return "%d run(s) lost every bet today - no new runs until 06:00 CT" % cuts
+        return None
+
+    def main_busy(self):
+        """True while the main Martingale holds a run or a bet."""
+        try:
+            with open(self.mainp) as f:
+                s = json.load(f)
+        except Exception:
+            return False
+        return bool(s.get("run") or s.get("pos"))
+
+    # -- the loop
+    def step(self):
+        now = self.clock()
+        self.new_day()
+        self.settle(now)
+        P = self.PERIOD
+        close = (int(now) // P + 1) * P
+        if close - P - 1 > self.st.get("cur_open", 0):
+            self.st["cur_open"] = close - P
+            self.cfg = mg.load_cfg(self.cfgp)
+        self.prefetch(close)
+        self.entry(close, now)
+
+    def settle(self, now):
+        pos = self.st.get("pos")
+        if not pos or now < pos["close"] or now - self.last_res < RESULT_POLL:
+            return
+        self.last_res = now
+        res = self.bet_result(pos)
+        if not res:
+            return
+        pnl, won, _tp = takeprofit.settle_pnl(pos["ticker"], pos["side"], pos["n"], pos["cost"], res)
+        self.st["pnl"] = round(self.st.get("pnl", 0.0) + pnl, 2)
+        h = self.st.setdefault("hist", {"bets": 0, "won": 0, "pnl": 0.0})
+        h["bets"] = h.get("bets", 0) + 1
+        h["won"] = h.get("won", 0) + (1 if won else 0)
+        h["pnl"] = round(h.get("pnl", 0.0) + pnl, 2)
+        rs = mg.rows(self.logp)
+        for r in rs:
+            if r.get("ticker") == pos["ticker"] and not (r.get("result") or "").strip():
+                r["result"], r["pnl"], r["call"] = res, "%.2f" % pnl, "settled"
+        mg.rewrite(self.logp, COLS, rs)
+        mode = pos["mode"]
+        # 11-25 19:20 the owner: "fix the Paroli to respond to the market results". An Insurance
+        # sale can make a bet pay when the window still went the other way (11:15 PM 11-24:
+        # +$8.99 on UP, the window went DOWN, and the next bet went up to x4 and lost $28.76).
+        # The money is kept, but the cycle only moves up when the MARKET went our way.
+        streak = res == ("yes" if pos["side"] == "YES" else "no")
+        if mode == "paroli" and won and not streak:
+            made = round(float(self.st.get("cyc_won") or 0.0) + pnl, 4)
+            self.st.update(step=0, cyc_won=0.0)
+            nxt = "PAROLI x1 - Insurance sold ours first, but the window went %s: the cycle ends here" % (
+                "UP" if res == "yes" else "DOWN")
+            if made > 0:
+                nxt += self.bank(made, "%s Paroli cycle ended by a reversal +$%.2f" % (self.NAME, made))
+        elif mode == "paroli":
+            if won:
+                wins = self.paroli_wins()
+                self.st["step"] = 0 if pos["step"] + 1 >= wins else pos["step"] + 1
+                made = round(float(self.st.get("cyc_won") or 0.0) + pnl, 4)
+                self.st["cyc_won"] = 0.0 if self.st["step"] == 0 else made
+                nxt = "PAROLI x%d" % (2 ** self.st["step"])
+                if self.st["step"] == 0 and made > 0:
+                    # a full cycle pays down what is owed (11-21 19:24 Ryan); anything over
+                    # what is owed is banked as credit against later losses (11-25 19:50)
+                    nxt += self.bank(made, "%s %d-win Paroli cycle +$%.2f" % (self.NAME, wins, made))
+            elif not self.recovery_on():
+                # B (11-21 19:07): no recovery bet. The cycle's net loss (this bet
+                # less what the cycle's earlier Paroli wins made) goes to the debt file
+                lost = round(max(0.0, pos["cost"] - float(self.st.get("cyc_won") or 0.0)), 4)
+                owed = self.hand_off(pos["close"], lost, "Paroli loss")
+                nxt = ("WAIT - hand-off: the main Martingale carries what fits of the $%.2f owed" % owed
+                       if owed is not None else "WAIT - the cycle is still up: nothing owed")
+                if not self.sitout_on():
+                    # B2 (11-22 10:29 the owner): bet every window - straight back to
+                    # PAROLI x1; the debt waits in the pool for a 3-win cycle or a run
+                    self.st.update(mode="paroli", step=0, cyc_won=0.0, seen_main=False)
+                    nxt = ("PAROLI x1 (hand-off: $%.2f owed in the pool)" % owed
+                           if owed is not None else "PAROLI x1 (the cycle is still up: nothing owed)")
+            else:
+                self.st.update(mode="mart", owed=round(pos["cost"], 4), step=0, cyc_won=0.0)
+                nxt = "MARTINGALE recovery bet (owes $%.2f)" % pos["cost"]
+        else:
+            if won:
+                self.st.update(mode="paroli", step=0, owed=0.0, cyc_won=0.0)
+                nxt = "PAROLI x1"
+            else:
+                lost = round(float(self.st.get("owed") or 0.0) + pos["cost"], 4)
+                # the main Martingale's bet 1 carries what fits (11-21 09:32 / 19:07 Ryan)
+                owed = self.hand_off(pos["close"], lost, "recovery loss")
+                nxt = "WAIT - 3 the same way: the main Martingale's turn ($%.2f owed)" % owed
+        self.st["pos"] = None
+        if self.st["pnl"] <= -self.max_loss() + 1e-9 and not self.st.get("off_day"):
+            self.st["off_day"] = True
+            mg.push("Hybrid stopped for the day: $%+.2f (limit -$%.0f)" % (self.st["pnl"], self.max_loss()))
+        self.save()
+        self.say("  %s %s %s %s: $%+.2f   today $%+.2f -> next: %s"
+                 % (time.strftime("%H:%M:%S"), "WON " if won else "LOST", mode.upper(), mg.side_word(pos["side"]),
+                    pnl, self.st["pnl"], nxt))
+
+    def entry(self, close, now):
+        st = self.st
+        PERIOD = self.PERIOD
+        secs = now - (close - PERIOD)
+        c = self.cfg
+        if st.get("pos") or secs > c["MG_ENTRY_SECS"]:
+            return
+        if st.get("placed") == close:
+            return
+        if st.get("off_day"):
+            self.tell("off", close, "hybrid: stopped for the day (lost $%.0f+)" % self.max_loss())
+            return
+        if not self.on():
+            self.tell("hyoff", close, "%s: %s is off" % (self.NAME, self.ENABLE_KEY))
+            return
+        qw = quiet.quiet_why(close, PERIOD, self.cfgp)
+        if qw and qw.startswith("waiting"):
+            return                       # the daily-goal check for this window is a few seconds away
+        if qw:
+            # 11-23 21:20 the owner: no Paroli bets 8-10 PM CT on weekdays (the cycle waits, unchanged)
+            self.tell("quiet", close, "%s: %s - no bet" % (self.NAME, qw))
+            return
+        if st["mode"] == "mart" and not self.recovery_on():
+            # HY_RECOVERY turned off mid-cycle: hand the owed loss off instead of betting it
+            self.hand_off(close - PERIOD, round(float(st.get("owed") or 0.0), 4), "recovery skipped")
+            self.save()
+            self.say("  %s hybrid: HY_RECOVERY off - $%.2f handed to the main Martingale"
+                     % (time.strftime("%H:%M:%S"), st["handoff"]["loss"]))
+        if self.main_busy():
+            if st["mode"] == "wait":
+                st["seen_main"] = True
+            self.tell("main", close, "hybrid: the main Martingale has a run open - waiting")
+            return
+        if st["mode"] == "wait":
+            if st.get("seen_main") or close - (st.get("wait_since") or 0) >= 2 * PERIOD:
+                st.update(mode="paroli", step=0, owed=0.0, seen_main=False)
+                self.save()
+                self.say("  %s hybrid: back to PAROLI x1" % time.strftime("%H:%M:%S"))
+            else:
+                self.tell("wait", close, "hybrid: waiting for the main Martingale")
+                return
+        last = self.result_of(close - PERIOD)
+        if not last:
+            return
+        if last not in ("yes", "no"):
+            self.tell("tie", close, "%s: the last %s closed level - no bet" % (self.NAME, "hour" if PERIOD == 3600 else "window"))
+            return
+        k = c["MG_TRIGGER"]
+        prev = [self.result_of(close - PERIOD * i) for i in range(1, k + 1)]
+        blk = self.main_blocked() if all(p == last for p in prev) else None
+        if blk and quiet.quiet_why(close, PERIOD, self.cfgp, key="RIDE") and self.raw_cfg().get("RIDE_ENABLED") is True:
+            blk = None                                   # the ride hours: the streak belongs to the ride
+        if blk:
+            self.tell("trigbet", close, "%s: %d the same way, but the Martingale can't run (%s) - Paroli bets it"
+                      % (self.NAME, k, blk))
+        elif all(p == last for p in prev):
+            # the main Martingale's trigger: never bet beside it
+            if st["mode"] == "mart":
+                st.update(mode="wait", owed=0.0, wait_since=close - PERIOD, seen_main=False)
+                self.save()
+            self.tell("trig", close, "hybrid: %d the same way - the main Martingale's window" % k)
+            return
+        side = "NO" if last == "yes" else "YES"
+        cs = mg.Martingale.call_side(self, close)
+        if cs and cs != side:
+            self.tell("call", close, "%s: CALL - betting %s this window" % (self.NAME, mg.side_word(cs)))
+            side = cs
+        if now - self.last_try < mg.RETRY_SECS:
+            return
+        self.last_try = now
+        pm = self.pick_market(close, st["mode"])
+        if not pm:
+            return
+        ticker, xi, mnote = pm
+        yb, ya = kt.book_now(ticker)
+        if not (yb and ya and 0 < yb < ya < 1):
+            return
+        p = ya if side == "YES" else round(1.0 - yb, 4)
+        base = self.cycle_base(close, p)
+        if st["mode"] == "mart":
+            cap = c["MG_RECOVERY_MAX_ASK"]
+            n = mg.need(0, 0.0, st["owed"] + 0.5 * base, p)
+        else:
+            cap = c["MG_MAX_ASK"]
+            n = base * 2 ** min(st.get("step", 0), self.paroli_wins() - 1)
+        if p > cap:
+            self.tell("cap", close, "hybrid: %s ask %.2f is over the %.0fc limit - no bet" % (mg.side_word(side), p, cap * 100))
+            return
+        cross = max(0, min(int(c.get("MG_CROSS_C", mg.CROSS_C)), int(round((cap - p) * 100))))
+        oside = "bid" if side == "YES" else "ask"
+        ref = kt.cents(p) if side == "YES" else kt.cents(1.0 - p)
+        self.say("  %s hybrid %s BUY %s %d at %.2f (up to %.2f)  %.0fs in, window closing %s CT%s"
+                 % (time.strftime("%H:%M:%S"), st["mode"].upper(), mg.side_word(side), n, p, p + cross / 100.0,
+                    secs, mg.hhmm(close), ", owes $%.2f" % st["owed"] if st["mode"] == "mart" else ""))
+        f0 = kt.fills_for(self.pk, ticker)
+        got, px, resp = kt.taker(self.pk, ticker, oside, n, xi, ref, cross)
+        got = int(got)
+        if got <= 0:
+            self.say("    no fill at %dc" % px)
+            return
+        paid = mg.own_fill_cost(self.pk, ticker, side, got, p, resp, f0)
+        st["pos"] = {"ticker": ticker, "close": close, "side": side, "n": got, "cost": round(paid, 4),
+                     "mode": st["mode"], "step": st.get("step", 0)}
+        st["placed"] = close
+        self.save()
+        rs = mg.rows(self.logp)
+        rs.append({"at": datetime.now(timezone.utc).isoformat(), "ticker": ticker, "close": close,
+                   "mode": st["mode"], "step": st.get("step", 0), "side": side, "n": got,
+                   "avg_px": "%.4f" % (paid / got), "cost": "%.2f" % paid, "owed": "%.2f" % st.get("owed", 0.0),
+                   "note": ("ask %.2f, %.0fs in" % (p, secs)) + (", " + mnote if mnote else "")})
+        mg.rewrite(self.logp, COLS, rs)
+        self.say("    filled %d for $%.2f" % (got, paid))
+
+
+def run(log=None, cls=None, lock_path=LOCK):
+    cls = cls or Hybrid
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
+    def say(*a):
+        line = " ".join(str(x) for x in a)
+        if log:
+            try:
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:
+                pass
+        else:
+            print(line)
+    lock = mg.take_lock(lock_path)
+    while lock is None:
+        time.sleep(30)
+        lock = mg.take_lock(lock_path)
+    bot = cls(kt.load_key(), say=say)
+    say("===== %s started %s =====" % (bot.NAME, datetime.now(timezone.utc).isoformat()))
+    after = ("ONE Martingale recovery bet -> on a loss the debt goes to the pool" if bot.recovery_on() else
+             "the loss goes to the debt pool and it %s" % ("sits out one window" if bot.sitout_on()
+                                                          else "bets PAROLI x1 the next window"))
+    say("  REAL MONEY. Paroli (opposite of the last window, x1/x2/x4, reset after 3 wins) -> on a loss %s; "
+        "a 3-win cycle pays the pool down, the next Martingale run carries what fits. Never bets a Martingale "
+        "trigger window or beside an open run. Base %d contract(s), day stop -$%.0f, %s %s"
+        % (after, bot.base(), bot.max_loss(), bot.ENABLE_KEY, "on" if bot.on() else "OFF"))
+    while True:
+        try:
+            bot.step()
+        except Exception as e:
+            say("  step failed: %s" % str(e)[:200])
+            time.sleep(2)
+        time.sleep(mg.POLL)
+
+
+# ---------------------------------------------------------------- self-test
+def selftest():
+    import tempfile
+    import csv
+    ok = [True]
+
+    def check(name, cond):
+        print("  %-84s %s" % (name, "PASS" if cond else "FAIL"))
+        ok[0] &= bool(cond)
+
+    d = tempfile.mkdtemp()
+    names = ("public", "book_now", "taker", "fills_for", "market_result", "notify", "balances_live")
+    saved = dict((n, getattr(kt, n)) for n in names)
+    T0 = 1795300200 // 900 * 900
+    W = {"t": T0 + 1.0, "res": {}, "orders": [], "push": [], "ask": 0.51, "bal": 290.0}
+    kt.balances_live = lambda pk, open_tickers=None: (W["bal"], {2: W["bal"]}, 0.0)
+    tk = lambda close: mg.Martingale.ticker_for(None, close)
+
+    kt.public = lambda route: {"market": {"floor_strike": 80000.0}}
+    kt.book_now = lambda t: (round(W["ask"] - 0.01, 2), W["ask"])
+
+    def taker(pk, t, side, n, xi, ref, cross):
+        W["orders"].append((t, side, n, cross))
+        return n, ref, "{}"
+    kt.taker = taker
+    kt.fills_for = lambda pk, t: None
+    kt.market_result = lambda t: W["res"].get(t, "")
+    kt.notify = lambda body, pr="default", title=None: W["push"].append(body)
+    cfgp = os.path.join(d, "config.json")
+    base = {"HY_ENABLED": True, "HY_BASE": 1, "HY_DAY_MAX_LOSS": 10, "MG_ENTRY_SECS": 90, "MG_MAX_ASK": 0.90,
+            "MG_RECOVERY_MAX_ASK": 0.70, "MG_TRIGGER": 3, "MG_CALL_USD": 5, "MG_CROSS_C": 2}
+
+    def setcfg(**kw):
+        with open(cfgp, "w") as f:
+            json.dump(dict(base, **kw), f)
+    setcfg()
+    brti = os.path.join(d, "brti.csv")
+    with open(brti, "w", newline="") as f:
+        csv.writer(f).writerow(["ticker", "close_ts", "strike", "k_settle_avg", "k_n_at_close", "result"])
+
+    def settle(close, res):
+        W["res"][tk(close)] = res
+        with open(brti, "a", newline="") as f:
+            csv.writer(f).writerow([tk(close), close, 80000, 0, 60, res])
+    mainp = os.path.join(d, "main.json")
+    with open(mainp, "w") as f:
+        json.dump({"run": None}, f)
+    out = []
+    bot = Hybrid(None, log=os.path.join(d, LOG), state=os.path.join(d, STATE), brti=brti, config=cfgp,
+                 main_state=mainp, clock=lambda: W["t"], say=out.append)
+
+    def window(close, secs=20):
+        W["t"] = close - PERIOD + 1
+        while W["t"] < close - PERIOD + secs:
+            bot.step()
+            W["t"] += 0.5
+
+    def mine(close):
+        return [o for o in W["orders"] if o[0] == tk(close)]
+
+    try:
+        c = T0 + PERIOD
+        settle(c - 3 * PERIOD, "no")
+        settle(c - 2 * PERIOD, "yes")
+        settle(c - PERIOD, "yes")                  # last window UP (2 UP, not 3)
+        window(c)
+        o = mine(c)
+        check("PAROLI: last window UP -> bet 1 DOWN (NO) contract", len(o) == 1 and o[0][1] == "ask" and o[0][2] == 1)
+        check("... may cross 2c over the ask", o and o[0][3] == 2)
+        # it wins (DOWN) -> next Paroli x2, opposite of DOWN = UP
+        settle(c, "no")
+        c2 = c + PERIOD
+        window(c2)
+        o = mine(c2)
+        check("PAROLI win -> next bet doubles (2) and flips to UP", len(o) == 1 and o[0][1] == "bid" and o[0][2] == 2)
+        settle(c2, "yes")                          # won again
+        c3 = c2 + PERIOD
+        window(c3)
+        o = mine(c3)
+        check("2nd win -> 4 contracts, DOWN", len(o) == 1 and o[0][1] == "ask" and o[0][2] == 4)
+        settle(c3, "no")                           # 3rd win
+        c4 = c3 + PERIOD
+        window(c4)
+        o = mine(c4)
+        check("3rd win in a row resets to 1", len(o) == 1 and o[0][2] == 1 and o[0][1] == "bid")
+        cr0 = mg.debt_credit(bot.debtp())          # the 3-win cycle banked its profit as credit (11-25)
+        check("a 3-win cycle with nothing owed banks its profit as credit ($%.2f)" % cr0, cr0 > 0)
+        settle(c4, "no")                           # LOSS: bet UP, went DOWN (DOWN, DOWN now 2 in a row)
+        c5 = c4 + PERIOD
+        window(c5)
+        o = mine(c5)
+        owed = 0.51 + mg.kfee(1, 0.51)
+        n_need = mg.need(0, 0.0, owed + 0.5, 0.51)
+        check("PAROLI loss -> ONE Martingale bet, opposite of the loss (UP), %d contracts" % n_need,
+              len(o) == 1 and o[0][1] == "bid" and o[0][2] == n_need and bot.st["pos"]["mode"] == "mart")
+        settle(c5, "no")                           # recovery lost: 3 DOWN in a row
+        c6 = c5 + PERIOD
+        window(c6)
+        check("recovery lost (3 the same way) -> no hybrid bet on the main Martingale's window",
+              not mine(c6) and bot.st["mode"] == "wait")
+        ho = bot.st.get("handoff") or {}
+        cost5 = 3 * 0.51 + mg.kfee(3, 0.51)
+        check("hand-off records the Paroli + recovery loss for the main Martingale ($%.2f)" % ho.get("loss", 0),
+              ho.get("close") == c5 and abs(ho.get("loss", 0) - (owed + cost5)) < 0.01)
+        check("... and puts it in the main Martingale's debt file, less the credit ($%.2f = $%.2f - $%.2f)"
+              % (mg.debt_read(bot.debtp()), owed + cost5, cr0),
+              bot.debtp() == os.path.join(d, "martingale_debt.json")
+              and abs(mg.debt_read(bot.debtp()) - max(0.0, owed + cost5 - cr0)) < 0.01)
+        with open(mainp, "w") as f:
+            json.dump({"run": {"level": 0}}, f)
+        settle(c6, "no")
+        c7 = c6 + PERIOD
+        window(c7)
+        check("main Martingale run open -> hybrid waits", not mine(c7) and bot.st.get("seen_main"))
+        with open(mainp, "w") as f:
+            json.dump({"run": None}, f)
+        settle(c7, "yes")                          # main's run won (reversal)
+        c8 = c7 + PERIOD
+        window(c8)
+        o = mine(c8)
+        check("main run over -> back to PAROLI x1, opposite of the last window (DOWN)",
+              len(o) == 1 and o[0][2] == 1 and o[0][1] == "ask")
+        # recovery WIN path
+        settle(c8, "yes")                          # paroli lost (bet DOWN, UP) -> mart
+        c9 = c8 + PERIOD
+        window(c9)
+        settle(c9, "no")                           # mart bet DOWN won
+        c10 = c9 + PERIOD
+        window(c10)
+        o = mine(c10)
+        check("recovery won -> PAROLI x1 again (bet UP after DOWN)", len(o) == 1 and o[0][2] == 1 and o[0][1] == "bid"
+              and bot.st["mode"] == "paroli")
+        rs = mg.rows(os.path.join(d, LOG))
+        won = [r for r in rs if r["result"]]
+        check("log rows settled with P/L", len(won) == 7 and all(r["pnl"] for r in won))
+        check("P/L adds up: hist $%.2f = sum of rows" % bot.st["hist"]["pnl"],
+              abs(bot.st["hist"]["pnl"] - sum(float(r["pnl"]) for r in won)) < 0.02)
+        # price over the cap
+        settle(c10, "no")
+        W["ask"] = 0.92
+        c11 = c10 + PERIOD
+        window(c11)
+        check("UP ask 92c over the cap (70c on the recovery bet): no bet", not mine(c11)
+              and any("over the 70c limit" in x for x in out))
+        W["ask"] = 0.51
+        # off switch, day stop
+        setcfg(HY_ENABLED=False)
+        settle(c11, "no")
+        c12 = c11 + PERIOD
+        window(c12)
+        check("HY_ENABLED false: no bet", not mine(c12))
+        setcfg()
+        bot.st["pnl"] = -9.9
+        settle(c12, "yes")
+        c13 = c12 + PERIOD
+        window(c13)
+        settle(c13, "yes" if mine(c13) and mine(c13)[0][1] == "ask" else "no")   # make it lose
+        W["t"] = c13 + 5
+        bot.last_res = 0
+        bot.settle(W["t"])
+        check("day loss past -$10: stopped for the day", bot.st.get("off_day"))
+        c14 = c13 + PERIOD
+        window(c14)
+        check("... no more bets today", not mine(c14))
+        # a fresh hybrid (PAROLI) never bets the main Martingale's trigger window
+        b2 = Hybrid(None, log=os.path.join(d, "l2.csv"), state=os.path.join(d, "s2.json"), brti=brti, config=cfgp,
+                    main_state=mainp, clock=lambda: W["t"], say=out.append)
+        cz = c14 + 10 * PERIOD
+        for i in (3, 2, 1):
+            settle(cz - i * PERIOD, "yes")
+        W["t"] = cz - PERIOD + 1
+        while W["t"] < cz - PERIOD + 20:
+            b2.step()
+            W["t"] += 0.5
+        check("3 UP in a row: a PAROLI hybrid stays out of the main Martingale's window", not mine(cz))
+        # % of balance sizing
+        setcfg(HY_RISK_PCT=0.01)
+        b3 = Hybrid(None, log=os.path.join(d, "l3.csv"), state=os.path.join(d, "s3.json"), brti=brti, config=cfgp,
+                    main_state=mainp, clock=lambda: W["t"], say=out.append)
+        W["bal"] = 1000.0
+        cy = cz + 10 * PERIOD
+        settle(cy - 3 * PERIOD, "no")
+        settle(cy - 2 * PERIOD, "yes")
+        settle(cy - PERIOD, "no")
+        W["t"] = cy - PERIOD + 1
+        while W["t"] < cy - PERIOD + 20:
+            b3.step()
+            W["t"] += 0.5
+        o = mine(cy)
+        check("$1000 x 1% / $4.60 -> base 2: Paroli bet 2 contracts", len(o) == 1 and o[0][2] == 2)
+        settle(cy, "no")                           # lost (bet YES after DOWN) -> recovery
+        W["bal"] = 5000.0                          # a deposit mid-cycle
+        cy2 = cy + PERIOD
+        W["t"] = cy2 - PERIOD + 1
+        while W["t"] < cy2 - PERIOD + 20:
+            b3.step()
+            W["t"] += 0.5
+        o = mine(cy2)
+        owed2 = 2 * 0.51 + mg.kfee(2, 0.51)
+        check("mid-cycle the base stays 2: recovery sized for owed + 2 x 50c (%d)" % mg.need(0, 0.0, owed2 + 1.0, 0.51),
+              len(o) == 1 and o[0][2] == mg.need(0, 0.0, owed2 + 1.0, 0.51) and b3.st["base"] == 2)
+        settle(cy2, "yes")                         # recovery won (bet YES) -> new cycle
+        cy3 = cy2 + PERIOD
+        W["t"] = cy3 - PERIOD + 1
+        while W["t"] < cy3 - PERIOD + 20:
+            b3.step()
+            W["t"] += 0.5
+        o = mine(cy3)
+        check("next cycle picks up the new balance: $5000 -> base 10", len(o) == 1 and o[0][2] == 10)
+        W["bal"] = 290.0
+        b3.st.update(mode="paroli", step=0, base_for=None)
+        check("$290 -> 1% would be 0.6: never under HY_BASE (1)", b3.cycle_base(cy3 + 900) == 1)
+        # HY_START_DOLLARS (11-23 15:22 the owner: "Move the initial stake of a Paroli bet to $5")
+        setcfg(HY_RISK_PCT=0.01, HY_START_DOLLARS=5)
+        b3.st.update(mode="paroli", step=0, base_for=None)
+        check("HY_START_DOLLARS 5 at 51c: base = %d contracts ($5 with the fee)" % mg.first_size(5, 0.51),
+              b3.cycle_base(cy3 + 1800, 0.51) == mg.first_size(5, 0.51) == 9)
+        b3.st.update(step=1)
+        check("... kept mid-cycle (x2 = 18) even at another price", b3.cycle_base(cy3 + 2700, 0.30) == 9)
+        b3.st.update(mode="paroli", step=0, base_for=None)
+        check("... a new cycle at 40c: %d contracts" % mg.first_size(5, 0.40), b3.cycle_base(cy3 + 3600, 0.40) == mg.first_size(5, 0.40) == 11)
+        # scale up and down (11-23 17:14): +$1 per $25 of Paroli's own kept P&L, floor $5
+        saved_log = mg.rows(b3.logp)
+        def kept_rows(*pnls, mode="paroli", result="yes"):
+            mg.rewrite(b3.logp, COLS, [dict(at="t", close=str(i), mode=mode, step="0", side="YES", n="1",
+                                             avg_px="0.5", cost="0.5", fee="0", result=result, pnl=str(x),
+                                             note="") for i, x in enumerate(pnls)])
+        setcfg(HY_RISK_PCT=0.01, HY_START_DOLLARS=5, HY_STEP_WON=25, HY_STEP_ADD=1)
+        for pn, want in (((), 5.0), ((10, 14.99), 5.0), ((20, 5), 6.0), ((30, 21.5), 7.0), ((-40, 10), 5.0)):
+            kept_rows(*pn)
+            check("Paroli kept $%.2f -> stake $%.0f" % (sum(pn), want), abs(b3.start_dollars() - want) < 1e-9)
+        kept_rows(60, mode="mart")
+        check("recovery ('mart') bets don't count", b3.start_dollars() == 5.0)
+        kept_rows(60, result="")
+        check("unsettled bets don't count", b3.start_dollars() == 5.0)
+        kept_rows(50.0)
+        b3.st.update(mode="paroli", step=0, base_for=None)
+        check("$50 kept at 51c: a new cycle's base = %d contracts ($7)" % mg.first_size(7, 0.51),
+              b3.cycle_base(cy3 + 5400, 0.51) == mg.first_size(7, 0.51))
+        setcfg(HY_RISK_PCT=0.01, HY_START_DOLLARS=5, HY_STEP_WON=0, HY_STEP_ADD=1)
+        check("HY_STEP_WON 0: flat $5", b3.start_dollars() == 5.0)
+        mg.rewrite(b3.logp, COLS, saved_log)
+        setcfg(HY_RISK_PCT=0.01, HY_START_DOLLARS=0)
+        b3.st.update(mode="paroli", step=0, base_for=None)
+        check("HY_START_DOLLARS 0: back to HY_BASE", b3.cycle_base(cy3 + 4500, 0.51) == 1)
+        # QUIET_CT_HOURS (11-23 21:20 the owner): no Paroli bets 8-10 PM CT on weekdays
+        setcfg(QUIET_CT_HOURS=[20, 21])
+        cq = (int(W["t"]) // PERIOD + 400) * PERIOD
+        while not (mg.ct(cq - PERIOD).hour == 20 and mg.ct(cq - PERIOD).minute == 0 and mg.ct(cq - PERIOD).weekday() < 5):
+            cq += PERIOD
+        bq = Hybrid(None, log=os.path.join(d, "lq.csv"), state=os.path.join(d, "sq.json"), brti=brti, config=cfgp,
+                    main_state=mainp, clock=lambda: W["t"], say=out.append)
+
+        def qwin(close):
+            W["t"] = close - PERIOD + 1
+            while W["t"] < close - PERIOD + 20:
+                bq.step()
+                W["t"] += 0.5
+        for k, cc in enumerate((cq - 3 * PERIOD, cq - 2 * PERIOD, cq - PERIOD)):
+            settle(cc, "yes" if k % 2 else "no")
+        qwin(cq)
+        check("QUIET 20-21: no Paroli bet in a weekday 8:00 PM window", not mine(cq)
+              and any("no-trade hours" in x for x in out))
+        settle(cq, "no")
+        cw = cq + 8 * PERIOD                            # 10:00-10:15 PM
+        for cc in range(cq + PERIOD, cw, PERIOD):
+            settle(cc, "yes" if (cc // PERIOD) % 2 else "no")
+        qwin(cw)
+        check("... back to betting at 10:00 PM", len(mine(cw)) == 1)
+        cs = cq
+        while mg.ct(cs - PERIOD).weekday() != 5:      # the next Saturday, 8:00 PM
+            cs += 86400
+        for cc in (cs - 3 * PERIOD, cs - 2 * PERIOD, cs - PERIOD):
+            settle(cc, "yes" if (cc // PERIOD) % 2 else "no")
+        bq.st["pos"] = None
+        qwin(cs)
+        check("... and Saturdays at 8 PM still trade (weekdays only)", len(mine(cs)) == 1)
+        setcfg(QUIET_CT_HOURS=[])
+        # 11-23 22:16 the owner: when the Martingale can't start a run, Paroli bets its 3-in-a-row windows
+        bm = Hybrid(None, log=os.path.join(d, "lm.csv"), state=os.path.join(d, "sm.json"), brti=brti, config=cfgp,
+                    main_state=mainp, clock=lambda: W["t"], say=out.append)
+
+        def mwin(close):
+            W["t"] = close - PERIOD + 1
+            while W["t"] < close - PERIOD + 20:
+                bm.step()
+                W["t"] += 0.5
+        cm = (int(W["t"]) // PERIOD + 300) * PERIOD
+        while mg.ct(cm - PERIOD).hour != 23:              # 11 PM: outside any ride hours
+            cm += PERIOD
+
+        def streak(close, res="yes"):
+            for i in (1, 2, 3):
+                settle(close - i * PERIOD, res)
+        streak(cm)
+        W["t"] = cm - PERIOD + 1
+        bm.new_day()
+
+        def main(**kw):
+            with open(mainp, "w") as f:
+                json.dump(dict({"run": None, "pos": None, "day": bm.st["day"], "day_cuts": 0, "off": False}, **kw), f)
+        main()
+        mwin(cm)
+        check("3 UP, the Martingale can run -> the hybrid steps aside (as before)", not mine(cm))
+        cm += 4 * PERIOD
+        streak(cm)
+        main(day_cuts=1)
+        with open(os.path.join(d, "martingale_1h_state.json"), "w") as f:
+            json.dump({"day": bm.st["day"], "day_cuts": 1}, f)
+        setcfg(MG_DAY_MAX_CUTS=2)
+        bm.st["pos"] = None
+        mwin(cm)
+        o = mine(cm)
+        check("3 UP, but 2 full losses today (15m 1 + hourly 1, limit 2) -> Paroli bets DOWN in it",
+              len(o) == 1 and o[0][1] == "ask" and any("can't run" in x for x in out))
+        settle(cm, "no")
+        cm += 4 * PERIOD
+        streak(cm)
+        main(day_cuts=0)
+        os.remove(os.path.join(d, "martingale_1h_state.json"))
+        setcfg(MG_DAY_MAX_CUTS=2, MG_ENABLED=False)
+        bm.st["pos"] = None
+        mwin(cm)
+        check("MG_ENABLED false -> Paroli bets the 3-in-a-row window", len(mine(cm)) == 1)
+        settle(cm, "no")
+        cm += 4 * PERIOD
+        streak(cm)
+        main(off=True, off_why="budget")
+        setcfg(MG_DAY_MAX_CUTS=2)
+        bm.st["pos"] = None
+        mwin(cm)
+        check("the Martingale off for the day -> Paroli bets it", len(mine(cm)) == 1)
+        settle(cm, "no")
+        cr = cm + PERIOD
+        while not (mg.ct(cr - PERIOD).hour == 20 and mg.ct(cr - PERIOD).weekday() < 5):
+            cr += PERIOD
+        streak(cr)
+        setcfg(MG_DAY_MAX_CUTS=2, RIDE_ENABLED=True, RIDE_CT_HOURS=[20, 21])
+        W["t"] = cr - PERIOD + 1
+        bm.new_day()
+        main(off=True, off_why="budget")
+        bm.st["pos"] = None
+        mwin(cr)
+        check("... but in the streak-ride hours it still steps aside", not mine(cr))
+        # 11-24: an 89c take-profit sale is booked at its price - a Paroli WIN even if the market reverses
+        import takeprofit as tpm
+        tpm.PATH = os.path.join(d, "tp_log.csv")
+        bm.st.update(mode="paroli", step=0, pos={"ticker": "TPTEST", "close": W["t"] - 5, "side": "YES",
+                                                  "n": 10, "cost": 5.0, "mode": "paroli", "step": 0})
+        h0 = bm.st.setdefault("hist", {"bets": 0, "won": 0, "pnl": 0.0}).get("pnl", 0.0)
+        with open(tpm.PATH, "w", newline="") as f:
+            csv.writer(f).writerows([tpm.COLS, ["x", "TPTEST", "YES", "10", "10", "0.8900", "0.10", "", ""]])
+        bm.bet_result = lambda pos: "no"
+        bm.last_res = 0
+        bm.settle(W["t"])
+        check("TP: Paroli YES 10 for $5 sold at 89c, market then NO -> +$3.80 kept, but the cycle ends: x1",
+              abs(bm.st["hist"]["pnl"] - h0 - 3.80) < 0.011 and bm.st.get("step") == 0)
+        # ... and sold at 89c with the market going OUR way -> a real win, the cycle moves up
+        bm.st.update(mode="paroli", step=0, cyc_won=0.0, pos={"ticker": "TPTEST2", "close": W["t"] - 5, "side": "YES",
+                                                               "n": 10, "cost": 5.0, "mode": "paroli", "step": 0})
+        with open(tpm.PATH, "w", newline="") as f:
+            csv.writer(f).writerows([tpm.COLS, ["x", "TPTEST2", "YES", "10", "10", "0.8900", "0.10", "", ""]])
+        bm.bet_result = lambda pos: "yes"
+        bm.last_res = 0
+        bm.settle(W["t"])
+        check("TP sale and the market went UP too -> Paroli steps to x2", bm.st.get("step") == 1)
+        tpm.PATH = None
+        main(day=bm.st["day"] + "x", off=True)
+        check("a main state from another day doesn't block", bm.main_blocked() is None)
+        setcfg()
+        main()
+        setcfg(HY_RISK_PCT=0.01, HY_START_DOLLARS=500)
+        check("HY_START_DOLLARS over $100 is refused", b3.start_dollars() == 0.0)
+        setcfg(HY_RISK_PCT=0.5)
+        check("HY_RISK_PCT over 10% is refused (back to HY_BASE)", b3.risk_pct() == 0.0)
+        setcfg()
+
+        # B (11-21 19:07): HY_RECOVERY false - no recovery bet, hand off at once
+        check("HY_RECOVERY missing: the recovery bet stays on", b3.recovery_on())
+        setcfg(HY_RECOVERY=False)
+        W["bal"] = 290.0
+        b4 = Hybrid(None, log=os.path.join(d, "l4.csv"), state=os.path.join(d, "s4.json"), brti=brti, config=cfgp,
+                    main_state=mainp, clock=lambda: W["t"], say=out.append)
+        dp = b4.debtp()
+        mg.debt_clear(dp)
+
+        def win4(close):
+            W["t"] = close - PERIOD + 1
+            while W["t"] < close - PERIOD + 20:
+                b4.step()
+                W["t"] += 0.5
+        cb = cy3 + 20 * PERIOD
+        settle(cb - 3 * PERIOD, "no")
+        settle(cb - 2 * PERIOD, "yes")
+        settle(cb - PERIOD, "no")
+        win4(cb)
+        check("B: PAROLI x1 UP after DOWN", [o[1:3] for o in mine(cb)] == [("bid", 1)] and not b4.recovery_on())
+        settle(cb, "yes")                          # won
+        win4(cb + PERIOD)
+        check("B: win -> x2 DOWN", [o[1:3] for o in mine(cb + PERIOD)] == [("ask", 2)])
+        settle(cb + PERIOD, "yes")                 # lost: UP, UP
+        win4(cb + 2 * PERIOD)
+        r4 = mg.rows(os.path.join(d, "l4.csv"))
+        win1, lost2 = float(r4[0]["pnl"]), float(r4[1]["cost"])
+        net = lost2 - win1
+        check("B: Paroli loss -> the cycle's NET loss ($%.2f = $%.2f bet - $%.2f won) goes to the debt file"
+              % (mg.debt_read(dp), lost2, win1),
+              abs(mg.debt_read(dp) - net) < 0.01 and b4.st["mode"] == "wait")
+        check("B: no recovery bet on the next window", not mine(cb + 2 * PERIOD))
+        settle(cb + 2 * PERIOD, "no")              # the streak broke - no main trigger
+        win4(cb + 3 * PERIOD)
+        check("B: streak broke -> back to PAROLI x1 the window after (UP after DOWN)",
+              [o[1:3] for o in mine(cb + 3 * PERIOD)] == [("bid", 1)] and b4.st["mode"] == "paroli")
+        settle(cb + 3 * PERIOD, "no")              # x1 lost: DOWN, DOWN
+        win4(cb + 4 * PERIOD)
+        check("B: an x1 loss owes its whole cost: debt $%.2f" % mg.debt_read(dp),
+              abs(mg.debt_read(dp) - net - float(mg.rows(os.path.join(d, "l4.csv"))[2]["cost"])) < 0.01)
+        check("B: waits a window", not mine(cb + 4 * PERIOD))
+        settle(cb + 4 * PERIOD, "no")              # 3 DOWN: the main Martingale's window
+        win4(cb + 5 * PERIOD)
+        check("B: 3 the same way -> stays out of the main Martingale's window", not mine(cb + 5 * PERIOD))
+        b4.st.update(mode="paroli", step=2, cyc_won=5.0)
+        b4.st["pos"] = {"mode": "paroli", "step": 2, "close": cb + 5 * PERIOD, "ticker": tk(cb + 5 * PERIOD),
+                        "side": "YES", "n": 4, "cost": 2.1}
+        d0 = mg.debt_read(dp)
+        settle(cb + 5 * PERIOD, "no")
+        W["t"] = cb + 5 * PERIOD + 5
+        b4.settle(W["t"])
+        check("B: a cycle still up after the loss owes nothing", mg.debt_read(dp) == d0 and b4.st["mode"] == "wait")
+        # a full 3-win cycle pays down the debt (11-21 19:24)
+        mg.debt_clear(dp)
+        mg.debt_change(dp, 5.0, "test debt")
+        b4.st.update(mode="paroli", step=0, cyc_won=0.0, pos=None, placed=None)
+        cw = cb + 30 * PERIOD
+        settle(cw - 3 * PERIOD, "no")
+        settle(cw - 2 * PERIOD, "yes")
+        settle(cw - PERIOD, "no")
+        n_rows = len(mg.rows(os.path.join(d, "l4.csv")))
+        for i, res in enumerate(("yes", "no", "yes")):          # bet UP, DOWN, UP - all win
+            win4(cw + i * PERIOD)
+            settle(cw + i * PERIOD, res)
+        win4(cw + 3 * PERIOD)
+        rw = mg.rows(os.path.join(d, "l4.csv"))[n_rows:n_rows + 3]
+        made = sum(float(r["pnl"]) for r in rw)
+        check("3-win Paroli cycle +$%.2f pays the debt down: $5.00 -> $%.2f" % (made, mg.debt_read(dp)),
+              len(rw) == 3 and all(float(r["pnl"]) > 0 for r in rw) and abs(mg.debt_read(dp) - (5.0 - made)) < 0.01)
+        mg.debt_clear(dp)
+        d0 = 0.0
+        # B2 (11-22 10:29): HY_SITOUT false - bet Paroli x1 in the window B sat out
+        check("HY_SITOUT missing: sits out (B)", b4.sitout_on())
+        setcfg(HY_RECOVERY=False, HY_SITOUT=False)
+        mg.debt_clear(dp)
+        b4.st.update(mode="paroli", step=0, cyc_won=0.0, pos=None, placed=None)
+        cs = cb + 50 * PERIOD
+        settle(cs - 3 * PERIOD, "no")
+        settle(cs - 2 * PERIOD, "yes")
+        settle(cs - PERIOD, "no")
+        win4(cs)
+        check("B2: PAROLI x1 UP after DOWN", [o[1:3] for o in mine(cs)] == [("bid", 1)])
+        settle(cs, "no")                           # lost: DOWN, DOWN
+        win4(cs + PERIOD)
+        check("B2: after the loss it still bets the next window - PAROLI x1 UP, 1 contract",
+              [o[1:3] for o in mine(cs + PERIOD)] == [("bid", 1)] and not b4.sitout_on())
+        lost1 = float(mg.rows(os.path.join(d, "l4.csv"))[-2]["cost"])
+        check("... and the first loss ($%.2f) is in the debt pool" % mg.debt_read(dp), abs(mg.debt_read(dp) - lost1) < 0.01)
+        settle(cs + PERIOD, "no")                  # lost again: 3 DOWN -> the main Martingale's window
+        win4(cs + 2 * PERIOD)
+        lost2 = float(mg.rows(os.path.join(d, "l4.csv"))[-1]["cost"])
+        check("B2: second loss adds to the pool ($%.2f = $%.2f + $%.2f)" % (mg.debt_read(dp), lost1, lost2),
+              abs(mg.debt_read(dp) - lost1 - lost2) < 0.01)
+        check("B2: 3 the same way -> stays out of the main Martingale's window", not mine(cs + 2 * PERIOD))
+        mg.debt_clear(dp)
+        setcfg(HY_RECOVERY=False)
+        b4.st.update(mode="mart", owed=0.75, pos=None, placed=None)
+        win4(cb + 9 * PERIOD)
+        check("B: HY_RECOVERY turned off mid-cycle -> the owed $0.75 is handed off, no recovery bet",
+              not mine(cb + 9 * PERIOD) and b4.st["mode"] == "wait" and abs(mg.debt_read(dp) - d0 - 0.75) < 0.01)
+        mg.debt_clear(dp)
+        setcfg()
+
+        # kalshi_trade counts its money in flight
+        cwd = os.getcwd()
+        os.chdir(d)
+        try:
+            check("kalshi_trade counts hybrid_log.csv in flight", LOG in getattr(kt, "MG_EXTRA_LOGS", ()))
+        finally:
+            os.chdir(cwd)
+        # CALL (11-22 12:10 "All bots follow"): the hybrid bets the CALL side this window
+        setcfg(HY_RECOVERY=False, HY_SITOUT=False)
+        b6 = Hybrid(None, log=os.path.join(d, "l6.csv"), state=os.path.join(d, "s6.json"), brti=brti, config=cfgp,
+                    main_state=mainp, clock=lambda: W["t"], say=out.append)
+        b6.callp = os.path.join(d, "call_state.json")
+        cq = T0 + 300 * PERIOD
+        settle(cq - 3 * PERIOD, "no")
+        settle(cq - 2 * PERIOD, "yes")
+        settle(cq - PERIOD, "yes")                 # last UP -> Paroli would bet DOWN
+        with open(b6.callp, "w") as f:
+            json.dump({"call": {"close": cq, "side": "YES"}}, f)
+        W["t"] = cq - PERIOD + 1
+        while W["t"] < cq - PERIOD + 20:
+            b6.step()
+            W["t"] += 0.5
+        check("CALL UP: the hybrid bets UP instead of its own DOWN", [o[1] for o in mine(cq)] == ["bid"]
+              and any("CALL - betting UP" in x for x in out))
+        with open(b6.callp, "w") as f:
+            json.dump({"call": {"close": cq, "side": "YES", "cancelled": True}}, f)
+        check("a cancelled CALL is not followed", mg.Martingale.call_side(b6, cq) is None)
+        setcfg()
+        # 11-25 05:13 the owner: "Cap paroli at x2" -> HY_PAROLI_WINS 2: x1, x2, then the cycle is done
+        setcfg(HY_PAROLI_WINS=2)
+        mg.debt_change(dp, 5.0, "test debt")
+        b4.st.update(mode="paroli", step=0, cyc_won=0.0, pos=None, placed=None)
+        cw2 = T0 + 400 * PERIOD
+        settle(cw2 - 3 * PERIOD, "no")
+        settle(cw2 - 2 * PERIOD, "yes")
+        settle(cw2 - PERIOD, "no")
+        n_rows = len(mg.rows(os.path.join(d, "l4.csv")))
+        for i, res in enumerate(("yes", "no")):
+            win4(cw2 + i * PERIOD)
+            settle(cw2 + i * PERIOD, res)
+        win4(cw2 + 2 * PERIOD)
+        rw = mg.rows(os.path.join(d, "l4.csv"))[n_rows:]
+        made = sum(float(r["pnl"]) for r in rw[:2] if (r.get("pnl") or "").strip())
+        check("HY_PAROLI_WINS 2: x1 then x2 (%s contracts) and the cycle restarts at x1 (%s)"
+              % ("/".join(r["n"] for r in rw[:2]), rw[2]["n"] if len(rw) > 2 else "?"),
+              len(rw) >= 3 and int(float(rw[1]["n"])) == 2 * int(float(rw[0]["n"]))
+              and int(float(rw[2]["n"])) == int(float(rw[0]["n"])) and b4.st["step"] == 0)
+        check("... the 2-win cycle +$%.2f pays the debt down: $5.00 -> $%.2f" % (made, mg.debt_read(dp)),
+              abs(mg.debt_read(dp) - max(0.0, 5.0 - made)) < 0.01)
+        b4.st["step"] = 2
+        check("... a leftover x4 step is held to x2 when sizing", b4.paroli_wins() == 2)
+        setcfg()
+        mg.debt_clear(dp)
+        b4.st.update(mode="paroli", step=0, cyc_won=0.0, pos=None, placed=None)
+    finally:
+        for k, v in saved.items():
+            setattr(kt, k, v)
+    print("  hybrid self-test: %s" % ("ALL PASSED" if ok[0] else "FAILED"))
+    return ok[0]
+
+
+if __name__ == "__main__":
+    if "--test" in sys.argv:
+        sys.exit(0 if selftest() else 1)
+    if "--live" in sys.argv:
+        run()
+    else:
+        print(__doc__)
