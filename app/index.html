@@ -108,6 +108,12 @@
   .stripbox { display:flex; flex-direction:column; min-height:0; }
   canvas { width:100%; flex:1; min-height:40px; display:block; margin:3px 0; }
   #login { display:none; margin-top:20px; }
+  #auth { display:none; margin-top:20px; flex-direction:column; gap:8px; }
+  #auth .grow, #acctBox .grow { width:100%; }
+  #aMsg { color:#ff7a86; min-height:1em; } #aMsg.ok { color:#34a853; }
+  #acctBox { display:none; flex-direction:column; gap:6px; } #acctBox .row { gap:6px; }
+  #invOut { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:13px; }
+  .invList { font-size:13px; line-height:1.5; }
   .hint { font-size:11px; color:var(--dim); }
   /* ================= 12-03 14:25 the owner: "make this a little flashier ... nicer to look at" =========
      the same layout, dressed up: a deep night-blue backdrop with soft colour glows, glass cards,
@@ -341,6 +347,19 @@
     <button class="blue" onclick="saveTok()">Open</button></div>
 </div>
 
+<!-- 12-09 login: an account per Call desk, the #number from the owner's invite code -->
+<div id="auth" class="card">
+  <h2 id="aTitle">CALL Desk</h2>
+  <div class="dim" id="aSub"></div>
+  <input id="aCode" placeholder="Invite code (paste the whole code)" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <input id="aName" placeholder="Username" maxlength="20" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <input id="aPw" type="password" placeholder="Password" autocomplete="current-password">
+  <input id="aPw2" type="password" placeholder="Password again" autocomplete="new-password">
+  <div class="hint" id="aMsg"></div>
+  <button class="grow blue" id="aGo" onclick="authGo()">LOG IN</button>
+  <button class="grow" id="aAlt" onclick="authAlt()">Forgot password?</button>
+</div>
+
 <div id="banner" onclick="hideBanner()"></div>
 
 <div id="main">
@@ -413,6 +432,7 @@
 
     <!-- SETTINGS -->
     <div class="page" id="pgSet">
+      <div class="card" id="acctBox"></div>
       <div class="card" id="balBox" style="display:none"></div>
       <div class="card" id="setBox"></div>
       <div class="row">
@@ -547,9 +567,10 @@ function showProfit(i) { const r = projected($("d" + i).value, $("p" + i).value,
   el.style.color = r && r[1] < 0 ? "#ea4335" : "#34a853"; }
 
 async function api(path, body) {
-  const r = await fetch(path, {method: body ? "POST" : "GET", headers: {"X-Token": TOKEN, "Content-Type": "application/json"},
-    body: body ? JSON.stringify(body) : undefined});
-  if (r.status === 401) { showLogin("That access code didn't work."); throw new Error("401"); }
+  const r = await fetch(path, {method: body ? "POST" : "GET", headers: {"X-Token": TOKEN, "X-Session": SESSION,
+    "Content-Type": "application/json"}, body: body ? JSON.stringify(body) : undefined});
+  if (r.status === 401) { let j = {}; try { j = await r.json(); } catch (e) {}
+    if (j.login) showAuth(); else showLogin("That access code didn't work."); throw new Error("401"); }
   return r.json();
 }
 let bTimer = null;
@@ -619,6 +640,7 @@ function tab(t) {
   TABS.forEach(x => $("tb" + x).classList.toggle("on", x === t));
   moveHL();
   if (S) render(S);
+  if (t === "Set") fillAccount();
 }
 let HLAT = null, HLANIM = null;
 function moveHL(instant) {                                   // the glass droplet moves to the chosen button
@@ -1600,16 +1622,122 @@ function drawStripOld(cv, d, now, strike) {   // no candles yet: the last 10 min
     else g.fillText(txt, px + 11 * dpr, py + ph / 2 + dpr);
   }
 }
-function showLogin(msg) { $("main").style.display = "none"; $("login").style.display = "block";
+function showLogin(msg) { $("main").style.display = "none"; $("auth").style.display = "none"; $("login").style.display = "block";
   if (msg) $("login").querySelector(".dim").textContent = msg; }
+
+// 12-09 20:25 the owner: "When the users beta testing the app open it next I want them to log in. They can choose
+// whatever username they want, but a hashtag with a number will be what identifies them."
+let SESSION = localStorage.getItem("calldesk_session") || "", AUTH = null, AMODE = "login", ME = null;
+function setSession(s) { SESSION = s || ""; if (SESSION) localStorage.setItem("calldesk_session", SESSION);
+  else localStorage.removeItem("calldesk_session"); }
+async function authStatus() {             // null: the PC isn't answering; {login:false}: an older PC, no login
+  try { const r = await fetch("/api/auth/status", {headers: {"X-Token": TOKEN, "X-Session": SESSION}, cache: "no-store"});
+    if (r.status === 401) return {bad_token: true};
+    if (r.status === 404) return {login: false};
+    return r.ok ? await r.json() : null; } catch (e) { return null; } }
+function showAuth(mode, msg) {
+  if (es) { es.close(); es = null; }
+  AMODE = mode || (AUTH && AUTH.set_up === false ? "setup" : "login");
+  $("main").style.display = "none"; $("login").style.display = "none"; $("auth").style.display = "flex";
+  const a = AUTH || {}, setup = AMODE === "setup", reset = AMODE === "reset";
+  $("aTitle").textContent = setup ? "Set up your account" : reset ? "Reset your password" : "Log in";
+  $("aSub").textContent = setup ? (a.owner_pc ? `You are #${a.id}. Pick a username and password.`
+      : "Paste the invite code you were sent, then pick a username and password. The #number in your code is yours.")
+    : reset ? `Paste your invite code${a.id ? " for #" + a.id : ""} and pick a new password. Every other device gets signed out.`
+    : (a.name ? `${a.name}#${a.id}` : "");
+  $("aCode").style.display = (setup && !a.owner_pc) || reset ? "" : "none";
+  $("aName").style.display = reset ? "none" : "";
+  $("aPw2").style.display = setup || reset ? "" : "none";
+  $("aPw").placeholder = reset ? "New password (8+ characters)" : setup ? "Password (8+ characters)" : "Password";
+  $("aPw").autocomplete = setup || reset ? "new-password" : "current-password";
+  if (!setup && !reset && a.name && !$("aName").value) $("aName").value = a.name;
+  $("aGo").textContent = setup ? "CREATE ACCOUNT" : reset ? "CHANGE PASSWORD" : "LOG IN";
+  $("aAlt").style.display = setup ? "none" : "";
+  $("aAlt").textContent = reset ? "Back to log in" : "Forgot password?";
+  $("aMsg").className = "hint"; $("aMsg").textContent = msg || "";
+  $("aPw").value = ""; $("aPw2").value = "";
+}
+function authAlt() { showAuth(AMODE === "reset" ? "login" : "reset"); }
+let ABUSY = false;
+async function authGo() {
+  if (ABUSY) return;
+  const m = AMODE, pw = $("aPw").value, say = t => { $("aMsg").className = "hint"; $("aMsg").textContent = t; };
+  if ((m === "setup" || m === "reset") && pw !== $("aPw2").value) return say("The two passwords don't match");
+  const body = {name: $("aName").value, pw: pw, code: $("aCode").value};
+  ABUSY = true; $("aGo").disabled = true; say("");
+  try {
+    const r = await fetch("/api/auth/" + m, {method: "POST", headers: {"X-Token": TOKEN, "Content-Type": "application/json"},
+      body: JSON.stringify(body)});
+    if (r.status === 401) return showLogin("That access code didn't work.");
+    const j = await r.json();
+    if (j.status !== "confirmed") return say(j.msg || "That didn't work");
+    setSession(j.session); ME = j.me; $("aCode").value = ""; $("aPw").value = ""; $("aPw2").value = "";
+    AUTH = Object.assign({}, AUTH, {set_up: true, signed_in: true, name: j.me.name, id: j.me.id});
+    banner("confirmed", j.msg); start();
+  } catch (e) { say("Can't reach your PC - is the Call desk running?"); }
+  finally { ABUSY = false; $("aGo").disabled = false; }
+}
+["aCode", "aName", "aPw", "aPw2"].forEach(id => $(id).addEventListener("keydown", e => { if (e.key === "Enter") authGo(); }));
+let ACHK = 0;
+async function authRecheck() {           // the live stream dropped: if it was the sign-in that ran out, say so
+  if (Date.now() - ACHK < 5000) return; ACHK = Date.now();
+  const a = await authStatus();
+  if (a && a.bad_token) return showLogin("That access code didn't work.");
+  if (a && a.login && !a.signed_in) { AUTH = a; setSession(""); showAuth("login", "Your sign-in ran out - log in again"); }
+}
+const esc = t => String(t).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
+async function fillAccount() {
+  const box = $("acctBox");
+  if (!AUTH || !AUTH.login) { box.style.display = "none"; return; }
+  try { ME = await api("/api/auth/me"); } catch (e) { return; }
+  let h = `<h2 style="margin-bottom:2px">Account</h2>
+    <div>Signed in as <b>${esc(ME.tag)}</b></div>
+    <div class="dim">${ME.devices} device${ME.devices === 1 ? "" : "s"} signed in</div>
+    <div class="row"><button class="grow" onclick="logout(false)">Log out</button>
+      <button class="grow" onclick="logout(true)">Log out all devices</button></div>`;
+  if (ME.owner) {
+    let inv = {made: []}; try { inv = await api("/api/auth/invites"); } catch (e) {}
+    h += `<h2 style="margin:8px 0 2px">Invite codes</h2>
+      <div class="dim">Each code gives the next #number. Send it to the tester privately - it is also how they reset their password.</div>
+      <div class="row"><input id="invNote" placeholder="Who it's for (e.g. Dom)" maxlength="40">
+        <button class="blue" onclick="makeInvite()">MAKE CODE</button></div>
+      <input id="invOut" readonly placeholder="The code shows here" onclick="this.select()">
+      <button class="grow" id="invCopy" onclick="copyInvite()" style="display:none">Copy code</button>
+      <div class="invList">${(inv.made || []).map(m => `#${esc(m.id)} ${esc(m.note || "")}
+        <button onclick="makeInvite('${esc(m.id)}')" style="padding:2px 8px;font-size:12px">New code</button>`).join("<br>")
+        || '<span class="dim">None made yet</span>'}</div>`;
+  }
+  box.innerHTML = h; box.style.display = "flex";
+}
+async function makeInvite(num) {
+  const note = num ? "" : ($("invNote") ? $("invNote").value : "");
+  let j; try { j = await api("/api/auth/invite", num ? {num: num, note: ""} : {note: note}); } catch (e) { return; }
+  if (j.status !== "confirmed") return banner("refused", "NO CODE", [j.msg]);
+  await fillAccount();
+  $("invOut").value = j.code; $("invCopy").style.display = ""; banner("confirmed", "Invite code for " + j.msg);
+}
+async function copyInvite() {
+  const v = $("invOut").value; if (!v) return;
+  try { await navigator.clipboard.writeText(v); banner("confirmed", "Copied"); }
+  catch (e) { $("invOut").select(); document.execCommand && document.execCommand("copy"); banner("confirmed", "Copied"); }
+}
+async function logout(all) {
+  try { await api("/api/auth/logout", {all: !!all}); } catch (e) {}
+  setSession(""); ME = null; AUTH = Object.assign({}, AUTH, {signed_in: false});
+  showAuth("login", all ? "Signed out of every device" : "Signed out");
+}
 let es = null, PXAT = 0;
-function start() {
+async function start() {
   if (!TOKEN) return showLogin();
-  $("login").style.display = "none"; $("main").style.display = "flex";
+  const a = await authStatus();
+  if (a && a.bad_token) return showLogin("That access code didn't work.");
+  if (a) AUTH = a;
+  if (AUTH && AUTH.login && !AUTH.signed_in) { if (SESSION) setSession(""); return showAuth(); }
+  $("login").style.display = "none"; $("auth").style.display = "none"; $("main").style.display = "flex";
   api("/api/state?coin=" + COIN).then(render).catch(() => {});
   loadHistory();
   if (es) es.close();
-  es = new EventSource("/api/stream?t=" + encodeURIComponent(TOKEN) + "&coin=" + COIN);
+  es = new EventSource("/api/stream?t=" + encodeURIComponent(TOKEN) + "&s=" + encodeURIComponent(SESSION) + "&coin=" + COIN);
   es.onmessage = e => { try { render(JSON.parse(e.data)); } catch (x) {} };
   // 12-05 19:24 the owner: faster contract prices - between the full updates the PC sends the prices (from
   // Kalshi's live WebSocket) and the open scalp every 0.25 s; they go straight onto the screen
@@ -1617,7 +1745,7 @@ function start() {
     if (!S || (q.coin || "BTC") !== COIN || (S.coin || "BTC") !== COIN) return;
     render(Object.assign({}, S, {yes_bid: q.yes_bid, yes_ask: q.yes_ask, book_src: q.src, scalp: q.scalp || S.scalp, now: q.now}));
     PXAT = Date.now(); } catch (x) {} });
-  es.onerror = () => { $("conn").textContent = "reconnecting…"; REFILL_AT = 0; };
+  es.onerror = () => { $("conn").textContent = "reconnecting…"; REFILL_AT = 0; if (AUTH && AUTH.login) authRecheck(); };
   es.onopen = () => refillHistory();
 }
 $("coin").innerHTML = COINS.map(c => `<option value="${c}">${c}</option>`).join(""); $("coin").value = COIN;
