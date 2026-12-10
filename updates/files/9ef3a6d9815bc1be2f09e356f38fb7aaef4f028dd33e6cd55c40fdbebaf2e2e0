@@ -1,0 +1,3356 @@
+"""app_server.py - the phone app's link to the bot (12-02 19:19 the owner: "Let's build it" - the
+CALL desk as an app for iPhone and Android, plus a hold-to-scalp pad).
+
+Runs as a thread inside martingale.py (APP_ENABLED in config.json). Standard library only.
+
+  * serves the app itself (the app/ folder: index.html, manifest, icon) - open it in Safari or
+    Chrome and "Add to Home Screen"; it runs full-screen like an installed app
+  * GET  /api/state   everything the screen shows (also streamed: GET /api/stream, once a second)
+  * POST /api/cmd     {"text": "CALL UP 0.45 $10.00 TP0.80"} - CALL / FLIP / INSURANCE / REVERSALS /
+                      CALL TP ... go to call.py exactly like the desktop window's commands
+                      (call_app.json -> call_app_status.json) and the answer comes back
+  * POST /api/scalp   {"action": "start"|"beat"|"stop", "side": "UP"|"DOWN", "dollars": 5}
+
+SHARED SCREEN (12-02 20:16 the owner: "I'd like to be the one making changes to the UI, but I'd like
+Dom and Michael to see the changes in real time"):
+  * the owner's PC (github_config.json with his GitHub key) PUBLISHES the app's screen files
+    (UI_FILES) to his public GitHub repository whenever they change - publisher()
+  * everyone else's server (APP_UI_FROM = "owner/repo" in config.json) checks that repository every
+    UI_POLL_SECS and takes a new screen when there is one - subscriber(). Only the screen files
+    travel; each person's data, trading, keys and access code stay on their own computer
+  * the open app reloads itself when its screen changed (ui in /api/state), unless a scalp is open
+    or you are typing
+
+LOGIN (12-09): with owner.json (the owner's PC) or owner_pub.txt (a tester's Call desk) here, the app
+also needs a signed-in account - see Auth. Without either, login is off.
+
+Every request needs the app's token (app_config.json, made on first run, never shared). It
+listens on this PC only (127.0.0.1:APP_PORT); the phone reaches it through Tailscale
+("tailscale serve"), which gives it a private https address - nothing is opened to the internet.
+
+SCALP (hold to buy, release to sell):
+  * start: buys `dollars` of UP or DOWN in the window open now at the ask (up to SCALP_CROSS over)
+  * the app sends "beat" every 0.5 s while the button is held (or while a tap-mode scalp is open)
+  * stop, or no beat for SCALP_DEADMAN_SECS (the phone lost signal / the app closed): sells it
+    all at the bid (up to SCALP_CROSS under, SCALP_TRIES tries)
+  * never in the last SCALP_NO_LAST_SECS of a window; one scalp at a time; at most
+    SCALP_MAX_DOLLARS; off unless SCALP_ENABLED
+  * each scalp is a row in scalp_app_log.csv; its real P&L is booked by call.py from Kalshi's fills
+    (the Today line) like every CALL window
+
+    python app_server.py --test       self-test (fake exchange, no network)
+"""
+import json
+import math
+import os
+import secrets
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = os.path.join(HERE, "app")
+APP_CFG = "app_config.json"            # {"token": ...} - made on first run; never shared
+CMD = "call_app.json"
+CMD_STATUS = "call_app_status.json"
+SCALP_LOG = "scalp_app_log.csv"
+SCALP_STATE = "scalp_app_state.json"
+SCALP_COLS = ["at", "ticker", "close", "side", "dollars", "n", "buy_px", "cost", "sold", "sell_px", "got",
+              "pnl", "how", "note"]
+PERIOD = 900
+ALLOWED = ("CALL", "FLIP", "INSURANCE", "INS", "REVERSALS", "REVERSAL", "REV")
+DEFAULTS = {"APP_ENABLED": False, "APP_PORT": 8765, "APP_BIND": "127.0.0.1",
+            "SCALP_ENABLED": False, "SCALP_MAX_DOLLARS": 5.0, "SCALP_CROSS": 0.02,
+            "SCALP_DEADMAN_SECS": 4.0, "SCALP_NO_LAST_SECS": 20, "SCALP_TRIES": 3,
+            "SCALP_SELL_MAX_CROSS": 0.10, "SCALP_SELL_GIVE_UP_SECS": 5, "SCALP_AUTO_SELL_SECS": 20,
+            "SCALP_SELL_BOOK_AGE": 1.0, "SCALP_DD_REPEAT": False,
+            "CALL_MAX_DOLLARS": 25.0}                  # call.py's own default for the window budget
+UI_FILES = ["index.html", "manifest.webmanifest"]
+UI_POLL_SECS = 5                                   # config APP_UI_POLL overrides (2-60 s)
+DEFAULT_UI_FROM = "kghpb6f8yk-svg/calldesk-ui"   # the owner's shared screen
+GH_CFG = "github_config.json"            # the owner's only: {"user", "repo", "token"} - never shared
+GH_API = "https://api.github.com"
+TYPES = {".html": "text/html; charset=utf-8", ".js": "application/javascript", ".json": "application/json",
+         ".webmanifest": "application/manifest+json", ".png": "image/png", ".svg": "image/svg+xml",
+         ".css": "text/css"}
+
+
+def kfee(n, p):
+    """Kalshi taker fee: ceil(0.07 n p (1-p)) to the cent."""
+    return math.ceil(0.07 * n * p * (1.0 - p) * 100 - 1e-9) / 100.0
+
+
+def contracts(price, dollars):
+    """The most contracts where n x price + fee fits in `dollars`."""
+    if price <= 0:
+        return 0
+    n = int(dollars / price)
+    while n > 0 and n * price + kfee(n, price) > dollars + 1e-9:
+        n -= 1
+    return n
+
+
+def window_close(now):
+    """The close of the 15-minute window open at `now`."""
+    return (int(now) // PERIOD + 1) * PERIOD
+
+
+# 12-03 13:20 the owner: "This should work across all tokens ... DOGE, XRP, ETH, and SOL"
+COINS = ("BTC", "DOGE", "ETH", "SOL", "XRP")      # alphabetical, as the app lists them
+
+
+def coin_of(v):
+    v = str(v or "BTC").upper()
+    return v if v in COINS else "BTC"
+
+
+def coin_ticker(btc_ticker, coin):
+    """Another coin's 15-minute market from BTC's (same window, same date code)."""
+    if coin == "BTC" or not btc_ticker:
+        return btc_ticker
+    if not str(btc_ticker).startswith("KXBTC15M-"):
+        return None
+    return "KX%s15M" % coin + btc_ticker[len("KXBTC15M"):]
+
+
+def ticker_for(ex, close, coin="BTC"):
+    if isinstance(ex, FastEx):
+        return ex.ticker(close, coin)
+    return coin_ticker(ex.ticker(close), coin)
+
+
+def parse_settled(d, n=15):
+    """[(close_ts, 'yes'/'no', settle - strike)] newest first from Kalshi's settled-markets list."""
+    out = []
+    for m in (d or {}).get("markets") or []:
+        try:
+            ts = datetime.fromisoformat(str(m["close_time"]).replace("Z", "+00:00")).timestamp()
+            res = str(m.get("result") or "").lower()
+            if res not in ("yes", "no"):
+                continue
+            ev, fs = m.get("expiration_value"), m.get("floor_strike")
+            diff = (float(ev) - float(fs)) if ev not in (None, "") and fs not in (None, "") else None
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append((int(ts), res, None if diff is None else round(diff, 6)))
+    out.sort(key=lambda x: -x[0])
+    return out[:n]
+
+
+class Ex:
+    """The exchange: the bot's own calls (kalshi_trade / martingale). Tests swap in a fake."""
+
+    def __init__(self, kt=None, mg=None, pk=None):
+        self.kt, self.mg, self.pk = kt, mg, pk
+
+    def ticker(self, close):
+        return self.mg.Martingale.ticker_for(None, close)
+
+    def held(self, ticker, side):
+        """How many contracts of `side` ("YES"/"NO") the account holds in `ticker` right now (read
+        only), or None when Kalshi can't be read. Kalshi gives one signed number: + YES, - NO."""
+        d = self.kt.call(self.pk, "GET", "/portfolio/positions", query="?ticker=%s&count_filter=position" % ticker)
+        if not isinstance(d, dict):
+            return None
+        v = 0.0
+        for mp in d.get("market_positions") or []:
+            if (mp.get("ticker") or mp.get("market_ticker")) == ticker:
+                try:
+                    v = float(mp.get("position_fp") or mp.get("position") or 0)
+                except (TypeError, ValueError):
+                    return None
+        return int(max(0.0, v if side == "YES" else -v))
+
+    def balance(self):
+        """Kalshi's /portfolio/balance (read only)."""
+        return parse_balance(self.kt.call(self.pk, "GET", "/portfolio/balance"))
+
+    def book(self, ticker):
+        return self.kt.book_now(ticker)
+
+    def book_any(self, ticker):
+        """For the Charts page only: best yes bid / yes ask straight from the orderbook, ALSO when one
+        side is empty (a decided market near the close: no yes bids -> 0, no no bids -> ask 1.00) -
+        kt.book_now answers (0, 0) for those. None when Kalshi can't be read."""
+        d = self.kt.public("/markets/%s/orderbook?depth=100" % ticker) or {}
+        ob = d.get("orderbook_fp") or d.get("orderbook") or {}
+        def best(raw):
+            v = []
+            for lv in raw or []:
+                try:
+                    p = float(lv[0])
+                    v.append(p / 100.0 if p > 1.0 else p)   # cents in the old layout
+                except (TypeError, ValueError, IndexError):
+                    pass
+            return max(v) if v else None
+        yb, nb = best(ob.get("yes_dollars") or ob.get("yes")), best(ob.get("no_dollars") or ob.get("no"))
+        return (round(yb or 0.0, 4), round(1.0 - nb if nb is not None else 1.0, 4))
+
+    def strike(self, ticker):
+        try:
+            return self.kt.strike_of(ticker)
+        except Exception:
+            return None
+
+    def xi(self, ticker):
+        """The market's shard: BTC 2 as always; another coin's market its own exchange_index."""
+        if str(ticker).startswith("KXBTC15M"):
+            return 2
+        cache = self.__dict__.setdefault("_xi", {})
+        if ticker not in cache:
+            try:
+                m = (self.kt.public("/markets/%s" % ticker) or {}).get("market") or {}
+                if m.get("exchange_index") in (None, ""):
+                    return getattr(self.kt, "TRADE_SHARD", 2)
+                cache[ticker] = int(m["exchange_index"])
+            except Exception:
+                return getattr(self.kt, "TRADE_SHARD", 2)
+        return cache[ticker]
+
+    def recent(self, series, n=15):
+        """The series' last n settled windows (close, result, settle - strike), newest first."""
+        return parse_settled(self.kt.public("/markets?series_ticker=%s&status=settled&limit=%d" % (series, n)), n)
+
+    def buy(self, ticker, side, n, ref, cross):
+        """Buy n of our side at up to ref + cross (our side's price). Returns contracts bought."""
+        c = int(round(cross * 100))
+        if side == "YES":                                   # buy YES at the YES ask
+            g, px, resp = self.kt.taker(self.pk, ticker, "bid", n, self.xi(ticker), self.kt.cents(ref), c)
+        else:                                               # buy NO = sell YES at 1 - NO ask
+            g, px, resp = self.kt.taker(self.pk, ticker, "ask", n, self.xi(ticker), self.kt.cents(1.0 - ref), c)
+        return int(float(g or 0))
+
+    def sell(self, ticker, side, n, ref, cross):
+        """Sell n of our side at down to ref - cross (our side's price). Returns contracts sold."""
+        c = int(round(cross * 100))
+        if side == "YES":                                   # sell YES at the YES bid
+            g, px, resp = self.kt.taker(self.pk, ticker, "ask", n, self.xi(ticker), self.kt.cents(ref), c)
+        else:                                               # sell NO = buy YES at 1 - NO bid
+            g, px, resp = self.kt.taker(self.pk, ticker, "bid", n, self.xi(ticker), self.kt.cents(1.0 - ref), c)
+        self.last_resp = resp                               # Kalshi's own answer, for the log when nothing fills
+        return int(float(g or 0))
+
+
+def speed(sent, t_in, k_secs, total):
+    """How long a sell took, for the log and the phone: the trip from the phone (when it says when it
+    sent), Kalshi's part, and the whole time on the PC."""
+    out = []
+    if sent is not None:
+        try:
+            tr = t_in - float(sent)
+            if -1.0 < tr < 30.0:
+                out.append("phone->PC %.2f s" % max(0.0, tr))
+        except (TypeError, ValueError):
+            pass
+    out.append("Kalshi %.2f s" % k_secs)
+    out.append("PC total %.2f s" % total)
+    return ", ".join(out)
+
+
+def side_prices(yb, ya, side):
+    """(our side's bid, our side's ask) from the YES book."""
+    return (yb, ya) if side == "YES" else (round(1.0 - ya, 4), round(1.0 - yb, 4))
+
+
+class Scalper:
+    def __init__(self, ex, here=HERE, cfg=None, clock=time.time, sleep=time.sleep, say=print):
+        self.ex, self.here, self.cfg, self.clock, self.sleep, self.say = ex, here, cfg or (lambda: DEFAULTS), \
+            clock, sleep, say
+        self.lock = threading.RLock()
+        self.pos = None                     # the open scalp
+        self.last_beat = 0.0
+        self.last = None                    # the last finished scalp (for the screen)
+        self.statep = os.path.join(here, SCALP_STATE)
+        self.logp = os.path.join(here, SCALP_LOG)
+        try:
+            with open(self.statep) as f:
+                st = json.load(f) or {}
+            self.pos = st.get("pos")
+            self.last = st.get("last")
+            if self.pos:
+                self.last_beat = 0.0        # restarted with a scalp open: the dead-man sells it
+        except Exception:
+            pass
+
+    def c(self, k):
+        v = (self.cfg() or {}).get(k)
+        return DEFAULTS[k] if v is None else v
+
+    def save(self):
+        tmp = self.statep + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"pos": self.pos, "last": self.last}, f)
+        os.replace(tmp, self.statep)
+
+    def start(self, side, dollars, coin="BTC"):
+        coin = coin_of(coin)
+        with self.lock:
+            now = self.clock()
+            if not self.c("SCALP_ENABLED"):
+                return "refused", "Scalping is off (SCALP_ENABLED in config.json)"
+            if self.pos:
+                return "refused", "A scalp is already open - release it first"
+            side = {"UP": "YES", "DOWN": "NO", "YES": "YES", "NO": "NO"}.get(str(side).upper())
+            if not side:
+                return "refused", "Pick UP or DOWN"
+            try:
+                dollars = float(dollars)
+            except (TypeError, ValueError):
+                return "refused", "Can't read the $ amount"
+            cap = float(self.c("SCALP_MAX_DOLLARS"))
+            if not 0 < dollars <= cap + 1e-9:
+                return "refused", "Scalp size must be over $0 and at most $%g" % cap
+            close = window_close(now)
+            if close - now < float(self.c("SCALP_NO_LAST_SECS")):
+                return "refused", "Under %ds left in this window - no new scalp" % self.c("SCALP_NO_LAST_SECS")
+            ticker = ticker_for(self.ex, close, coin)
+            if not ticker:
+                return "refused", "No %s market for this bot" % coin
+            yb, ya = self.ex.book(ticker)
+            if not (yb and ya and 0 < yb < ya < 1):          # 12-05: say what Kalshi gave, so it can be traced
+                self.say("  %s SCALP %s refused: book %s/%s for %s" % (time.strftime("%H:%M:%S"), coin, yb, ya, ticker))
+                return "refused", "No %s market right now (Kalshi's book read %s/%s for %s)" % (coin, yb, ya, ticker)
+            bid, ask = side_prices(yb, ya, side)
+            n = contracts(ask, dollars)
+            if n < 1:
+                return "refused", "$%g buys no contracts at %.0fc" % (dollars, ask * 100)
+            got = self.ex.buy(ticker, side, n, ask, float(self.c("SCALP_CROSS")))
+            if got <= 0:
+                return "refused", "No fill at %.0fc - nothing bought" % (ask * 100)
+            cost = round(got * ask + kfee(got, ask), 4)          # at most this (filled at ask or better)
+            self.pos = {"ticker": ticker, "close": close, "side": side, "dollars": dollars, "n": got,
+                        "buy_px": ask, "cost": cost, "opened": now, "coin": coin}
+            self.last_beat = now
+            self.beats, self.gap = 0, 0.0
+            self.save()
+            self.say("  %s SCALP: bought %d %s at %.0fc ($%.2f)" % (
+                time.strftime("%H:%M:%S"), got, "UP" if side == "YES" else "DOWN", ask * 100, cost))
+            return "confirmed", "Bought %d %s at %.0fc" % (got, "UP" if side == "YES" else "DOWN", ask * 100)
+
+    def dd_room(self, p=None):
+        """Double Down: (dollars it would add, why not). Adds the scalp's current $ again, never
+        taking the scalp past the window budget (CALL_MAX_DOLLARS); once per scalp unless
+        SCALP_DD_REPEAT."""
+        p = p or self.pos
+        if not p:
+            return 0.0, "No scalp open"
+        if p.get("selling"):
+            return 0.0, "Already selling"
+        if int(p.get("doubles", 0)) >= 1 and not self.c("SCALP_DD_REPEAT"):
+            return 0.0, "Already doubled (more than once is a setting)"
+        cap = float(self.c("CALL_MAX_DOLLARS"))
+        add = round(min(float(p["dollars"]), cap - float(p["dollars"])), 2)
+        if add <= 0.004:
+            return 0.0, "At the $%g window budget" % cap
+        return add, None
+
+    def double(self):
+        """12-05 08:30 the owner: a Double Down button in Tap mode - "it doubles their bet (not to
+        exceed their window budget)". Buys the same side again for the scalp's $ (capped) and adds
+        the contracts to the open scalp."""
+        with self.lock:
+            p = self.pos
+            add, why = self.dd_room(p)
+            if why:
+                return "refused", why
+            now = self.clock()
+            if p["close"] - now < float(self.c("SCALP_NO_LAST_SECS")):
+                return "refused", "Under %ds left in this window - no Double Down" % self.c("SCALP_NO_LAST_SECS")
+            yb, ya = self.ex.book(p["ticker"])
+            if not (yb and ya and 0 < yb < ya < 1):
+                return "refused", "No market right now"
+            bid, ask = side_prices(yb, ya, p["side"])
+            n = contracts(ask, add)
+            if n < 1:
+                return "refused", "$%g buys no contracts at %.0fc" % (add, ask * 100)
+            got = self.ex.buy(p["ticker"], p["side"], n, ask, float(self.c("SCALP_CROSS")))
+            if got <= 0:
+                return "refused", "No fill at %.0fc - nothing added" % (ask * 100)
+            cost = round(got * ask + kfee(got, ask), 4)
+            word = "UP" if p["side"] == "YES" else "DOWN"
+            n0 = p["n"]
+            p["n"] = n0 + got
+            p["buy_px"] = round((p["buy_px"] * n0 + ask * got) / p["n"], 4)      # average price
+            p["cost"] = round(p["cost"] + cost, 4)
+            p["dollars"] = round(float(p["dollars"]) + add, 2)
+            p["doubles"] = int(p.get("doubles", 0)) + 1
+            self.save()
+            self.say("  %s SCALP double down: +%d %s at %.0fc ($%.2f) -> %d held" % (
+                time.strftime("%H:%M:%S"), got, word, ask * 100, cost, p["n"]))
+            return "confirmed", "Doubled: +%d %s at %.0fc - holding %d" % (got, word, ask * 100, p["n"])
+
+    def beat(self):
+        with self.lock:
+            now = self.clock()
+            if self.pos:                    # 12-12-04: how the phone's check-ins actually arrive
+                self.beats = getattr(self, "beats", 0) + 1
+                self.gap = max(getattr(self, "gap", 0.0), now - self.last_beat)
+            self.last_beat = now
+            return bool(self.pos)
+
+    def stop(self, how="release", sent=None):
+        t_in = time.time()
+        with self.lock:
+            p = self.pos
+            if not p:
+                return "refused", "No scalp open"
+            # 12-03 17:10 a tap-mode sell came back NOT SOLD in a busy market that had moved our way;
+            # the owner: "We definitely want it to cash out right away". So: a fresh book every try,
+            # each try willing to give a little more (SCALP_CROSS, +2c, +4c ... up to
+            # SCALP_SELL_MAX_CROSS), Kalshi's answer logged when nothing fills, and if some are still
+            # left the position stays open and keeps being sold every second (watchdog) until it is
+            # out or the window is under SCALP_SELL_GIVE_UP_SECS from closing.
+            # 12-04 06:26 Michael: "sometimes it doesn't cash out right away and we lose money". The
+            # first try used to fetch a brand-new book from Kalshi (one more round trip) and give only
+            # 2c; when that missed, 0.3 s wait, another book, 4c... Now the first try sells off the
+            # book live_loop keeps warm (at most SCALP_SELL_BOOK_AGE old) and every try is willing to
+            # go SCALP_SELL_MAX_CROSS under the bid. It's an immediate-or-cancel order: it fills at
+            # the bids that are there, best first - the cross is only the floor, not the price.
+            sold, got_cash, last, why = 0, 0.0, None, ""
+            top = max(float(self.c("SCALP_CROSS")), float(self.c("SCALP_SELL_MAX_CROSS")))
+            tries = int(self.c("SCALP_TRIES"))
+            k_secs = 0.0
+            for i in range(tries):
+                if i:
+                    self.sleep(0.15)
+                now = self.clock()
+                if p["close"] - now < 3:
+                    break                                   # too late to sell: it settles
+                try:
+                    warm = i == 0 and not p.get("selling")
+                    yb, ya = (self.ex.book(p["ticker"], max_age=float(self.c("SCALP_SELL_BOOK_AGE")) if warm else 0)
+                              if isinstance(self.ex, FastEx) else self.ex.book(p["ticker"]))
+                except Exception as e:
+                    why = "book: %s" % str(e)[:80]
+                    continue
+                if not (yb and ya and 0 < yb < ya < 1):
+                    why = "no market (book %s / %s)" % (yb, ya)
+                    continue
+                bid, ask = side_prices(yb, ya, p["side"])
+                last = bid
+                cross = round(top, 2)
+                t_k = time.time()
+                g = self.ex.sell(p["ticker"], p["side"], p["n"] - sold, bid, cross)
+                k_secs += time.time() - t_k
+                g = min(int(g), p["n"] - sold)
+                if g > 0:
+                    sold += g
+                    got_cash += g * bid - kfee(g, bid)      # at the bid (Kalshi's fills give the real P&L)
+                else:
+                    why = "no fill at %.0fc-%.0fc: %s" % (bid * 100, cross * 100,
+                                                         str(getattr(self.ex, "last_resp", "") or "")[:160])
+                if sold >= p["n"]:
+                    break
+            # 12-04 05:59: another bot (manual.py's scalp-out) had already sold this scalp's 23 DOWN at
+            # 99c, and the app kept trying to sell contracts it no longer held - the Insurance guard
+            # refused each try, luckily. Now, when nothing more fills, the account is asked what it
+            # still holds; contracts that are gone are not sold again.
+            elsewhere = 0
+            if p["n"] - sold > 0 and hasattr(self.ex, "held"):
+                try:
+                    h = self.ex.held(p["ticker"], p["side"])
+                except Exception:
+                    h = None
+                if h is not None and h < p["n"] - sold:
+                    elsewhere = p["n"] - sold - h
+                    why = (why + "; " if why else "") + "%d already gone from the account (sold by another bot)" % elsewhere
+            paid = p["cost"] * sold / p["n"] if p["n"] else 0.0
+            pnl = round(got_cash - paid, 2)
+            left = p["n"] - sold - elsewhere
+            row = {"at": datetime.now(timezone.utc).isoformat(), "ticker": p["ticker"], "close": p["close"],
+                   "side": p["side"], "dollars": "%.2f" % p["dollars"], "n": p["n"], "buy_px": "%.2f" % p["buy_px"],
+                   "cost": "%.2f" % p["cost"], "sold": sold, "sell_px": "" if not sold else "%.2f" % (
+                       (got_cash + kfee(sold, last or 0)) / sold), "got": "%.2f" % got_cash,
+                   "pnl": "%.2f" % pnl if sold else "", "how": how,
+                   "note": ("%d sold elsewhere (another bot) - see its log; " % elsewhere if elsewhere else "") +
+                           ("" if not left else "%d not sold - riding to settlement" % left) + (
+                       ("; " if left else "") + getattr(self, "dm_why", "") if how == "dead-man" else "")}
+            keep = left and p["close"] - self.clock() >= float(self.c("SCALP_SELL_GIVE_UP_SECS"))
+            took = speed(sent, t_in, k_secs, time.time() - t_in)
+            row["note"] = (row["note"] + "; " if row["note"] else "") + took
+            if left and keep:
+                row["note"] = "%d not sold yet - still selling" % left
+            if sold or not keep or not p.get("selling"):
+                self.write_row(row)
+            self.last = {"side": p["side"], "n": p["n"], "sold": sold, "pnl": pnl if sold else None,
+                         "left": left, "at": self.clock(), "how": how, "selling": bool(keep)}
+            word = "UP" if p["side"] == "YES" else "DOWN"
+            if left and why:
+                self.say("  %s SCALP %s: %d %s not sold - %s" % (time.strftime("%H:%M:%S"), how, left, word, why))
+            if keep:                                        # still ours: sold again every second
+                self.pos = dict(p, n=left, cost=round(p["cost"] * left / p["n"], 4), selling=True, how=how,
+                                tries=int(p.get("tries", 0)) + tries, last_try=self.clock())
+            else:
+                self.pos = None                             # sold - or rides to settlement; the P&L book has it
+            self.save()
+            if sold or not p.get("selling"):
+                self.say("  %s SCALP %s: sold %d of %d %s -> $%+.2f%s  [%s]" % (
+                    time.strftime("%H:%M:%S"), how, sold, p["n"], word, pnl, "" if not left else (
+                        " (%d still selling)" % left if keep else " (%d riding)" % left), took))
+            if keep:
+                return ("partly_sold" if sold else "selling"), (
+                    "Sold %d of %d %s ($%+.2f) - still selling the other %d" % (sold, p["n"], word, pnl, left)
+                    if sold else "SELLING - no fill yet on %d %s, trying again every second" % (left, word))
+            if elsewhere and not left:
+                return "confirmed", ("Sold %d %s ($%+.2f); " % (sold, word, pnl) if sold else "") + (
+                    "%d %s were already sold by another bot - nothing left to sell" % (elsewhere, word))
+            if sold <= 0:
+                return "not_sold", "NOT SOLD - %d %s riding to settlement (%s)" % (
+                    p["n"], word, "no market" if last is None else "no fill near %.0fc" % (last * 100))
+            if left:
+                return "partly_sold", "Sold %d of %d %s, $%+.2f - %d riding to settlement" % (
+                    sold, p["n"], word, pnl, left)
+            return "confirmed", "Sold %d %s - $%+.2f (%s)" % (sold, word, pnl, took)
+
+    def closed(self, p):
+        """The window is over: what is left settles at Kalshi - off the screen, logged."""
+        word = "UP" if p["side"] == "YES" else "DOWN"
+        self.write_row({"at": datetime.now(timezone.utc).isoformat(), "ticker": p["ticker"], "close": p["close"],
+                        "side": p["side"], "dollars": "%.2f" % p["dollars"], "n": p["n"],
+                        "buy_px": "%.2f" % p["buy_px"], "cost": "%.2f" % p["cost"], "sold": 0, "sell_px": "",
+                        "got": "0.00", "pnl": "", "how": "closed",
+                        "note": "window closed - %d settle at Kalshi" % p["n"]})
+        self.last = {"side": p["side"], "n": p["n"], "sold": 0, "pnl": None, "left": p["n"], "at": self.clock(),
+                     "how": "closed", "selling": False}
+        self.pos = None
+        self.save()
+        self.say("  %s SCALP: window closed with %d %s unsold - they settle at Kalshi" % (
+            time.strftime("%H:%M:%S"), p["n"], word))
+        return "not_sold", "Window closed - %d %s settle at Kalshi" % (p["n"], word)
+
+    def write_row(self, row):
+        new = not os.path.exists(self.logp)
+        import csv
+        with open(self.logp, "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=SCALP_COLS)
+            if new:
+                w.writeheader()
+            w.writerow(row)
+
+    def watchdog(self):
+        """The dead-man: no beat for SCALP_DEADMAN_SECS with a scalp open -> sell it. And a sell
+        that didn't fill completely is tried again every second until it's out.
+        12-03 21:49 the owner: a 9:30-9:45 scalp was still showing as "Holding 17 UP" in the 9:45
+        window - "This can't happen". So a scalp never outlives its window: with
+        SCALP_AUTO_SELL_SECS left it is cashed out automatically (and kept selling every second),
+        and once the window has closed whatever is left is taken off the screen and logged as
+        settling at Kalshi."""
+        with self.lock:
+            p = self.pos
+            now = self.clock()
+            if p and now >= float(p["close"]):
+                return self.closed(p)
+            if p and not p.get("selling") and float(p["close"]) - now <= float(self.c("SCALP_AUTO_SELL_SECS")):
+                return self.stop("auto-close")
+            if p and p.get("selling"):
+                if self.clock() - p.get("last_try", 0) >= 1.0:
+                    return self.stop(p.get("how") or "release")
+                return None
+            if p and self.clock() - self.last_beat > float(self.c("SCALP_DEADMAN_SECS")):
+                # 12-04 05:59 the owner lost two scalps to the cut-off while switching tabs in the app:
+                # say how the check-ins went, so the next one tells us if it was the phone or the line
+                self.dm_why = "no check-in from the phone for %.1f s (%d check-ins, longest gap %.1f s)" % (
+                    self.clock() - self.last_beat, getattr(self, "beats", 0), getattr(self, "gap", 0.0))
+                self.say("  %s SCALP dead-man: %s" % (time.strftime("%H:%M:%S"), self.dm_why))
+                return self.stop("dead-man")
+        return None
+
+    def one_sided(self, ticker):
+        """The real top of a book with an empty side (yes bid 0 when nobody bids YES, yes ask 1.00 when
+        nobody bids NO), from Kalshi at most once a second per market."""
+        now = self.clock()
+        c = getattr(self, "_one", None)
+        if c and c[0] == ticker and now - c[1] < 1.0:
+            return c[2]
+        b = self.ex.book_any(ticker)
+        if not b:
+            raise ValueError("book unreadable")
+        self._one = (ticker, now, b)
+        return b
+
+    def view(self):
+        """The scalp panel: the open scalp with its live bid and break-even, or the last one."""
+        with self.lock:                     # copy under the lock; ask for the book outside it, so a
+            p = dict(self.pos) if self.pos else None    # slow book never holds up a beat or a sell
+            if p and self.clock() >= float(p["close"]):
+                p = None                                # its window is over: never shown as "Holding"
+            out = {"open": None, "last": self.last}
+        if p:
+            o = dict(p)
+            try:
+                yb, ya = view_book(self.ex, p["ticker"])
+                if not (yb and ya and 0 < yb < ya < 1):
+                    # 12-07 11:44 the owner held 76 DOWN at 1c with BTC $207 over the strike: nobody
+                    # was selling UP, the book read (0, 0) and "1 - 0" showed DOWN's bid as 100c -
+                    # "+$75.50" on a bet that was lost. A one-sided book is read as it stands: no
+                    # buyers for our side = bid 0.
+                    yb, ya = self.one_sided(p["ticker"])
+                bid, ask = side_prices(yb, ya, p["side"])
+            except Exception:
+                bid = None
+            # break-even: the bid where selling all n gets the cost back, fee included
+            be = None
+            for c in range(1, 100):
+                if p["n"] * c / 100.0 - kfee(p["n"], c / 100.0) >= p["cost"] - 1e-9:
+                    be = c / 100.0
+                    break
+            o["bid"] = bid
+            o["break_even"] = be
+            with self.lock:
+                o["dd_add"], o["dd_why"] = self.dd_room(p)
+            o["now_pnl"] = None if bid is None else round(p["n"] * bid - kfee(p["n"], bid) - p["cost"], 2)
+            out["open"] = o
+        return out
+
+
+# ---------------------------------------------------------------- the shared screen
+def blob_sha(b):
+    """Git's id for a file's bytes - what GitHub reports as a file's "sha"."""
+    import hashlib
+    return hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()
+
+
+def ui_hash(here):
+    import hashlib
+    h = hashlib.md5()
+    for f in UI_FILES:
+        try:
+            with open(os.path.join(APP_DIR_OF(here), f), "rb") as fh:
+                h.update(fh.read())
+        except OSError:
+            pass
+    return h.hexdigest()[:12]
+
+
+_SSL = None
+
+
+def ssl_context():
+    """HTTPS that works on a fresh Mac too: python.org's Python on macOS has no certificates until
+    'Install Certificates.command' is run, so every check of GitHub failed silently (12-02 21:18,
+    Dom's app did not update). Falls back to the Mac's own bundle, /etc/ssl/cert.pem - still a
+    fully verified connection."""
+    global _SSL
+    if _SSL is None:
+        import ssl
+        ctx = ssl.create_default_context()
+        try:
+            if not ctx.get_ca_certs() and os.path.exists("/etc/ssl/cert.pem"):
+                ctx = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+        except Exception:
+            pass
+        _SSL = ctx
+    return _SSL
+
+
+def gh_call(method, url, token=None, body=None, etag=None, opener=None):
+    """(status, json or None, etag). Errors come back as (status, None, None)."""
+    import urllib.request
+    import urllib.error
+    h = {"Accept": "application/vnd.github+json", "User-Agent": "calldesk-app",
+         "X-GitHub-Api-Version": "2022-11-28"}
+    if token:
+        h["Authorization"] = "Bearer " + token
+    if etag:
+        h["If-None-Match"] = etag
+    data = json.dumps(body).encode() if body is not None else None
+    if data:
+        h["Content-Type"] = "application/json"
+    rq = urllib.request.Request(url, data=data, headers=h, method=method)
+    try:
+        op = opener or (lambda q, timeout: urllib.request.urlopen(q, timeout=timeout, context=ssl_context()))
+        with op(rq, timeout=20) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else None), r.headers.get("ETag")
+    except urllib.error.HTTPError as e:
+        return e.code, None, None
+    except Exception as e:
+        gh_call.last_error = str(e)[:120]
+        return 0, None, None
+
+
+def gh_config(here):
+    c = read_json(os.path.join(here, GH_CFG), {}) or {}
+    tok = str(c.get("token") or "")
+    if not c.get("user") or not c.get("repo") or not tok or "PASTE" in tok:
+        return None
+    return c
+
+
+def publish_once(here, gh, known, opener=None, say=print):
+    """Push every screen file whose bytes differ from what GitHub has. `known` caches GitHub's sha
+    per file. Returns how many files were pushed."""
+    import base64
+    pushed = 0
+    for f in UI_FILES:
+        p = os.path.join(APP_DIR_OF(here), f)
+        try:
+            with open(p, "rb") as fh:
+                b = fh.read()
+        except OSError:
+            continue
+        local = blob_sha(b)
+        url = "%s/repos/%s/%s/contents/app/%s" % (GH_API, gh["user"], gh["repo"], f)
+        if f not in known:
+            st, j, _ = gh_call("GET", url, gh["token"], opener=opener)
+            known[f] = (j or {}).get("sha") if st == 200 else None
+        if known[f] == local:
+            continue
+        body = {"message": "app screen: %s" % f, "content": base64.b64encode(b).decode()}
+        if known[f]:
+            body["sha"] = known[f]
+        st, j, _ = gh_call("PUT", url, gh["token"], body, opener=opener)
+        if st in (200, 201):
+            known[f] = ((j or {}).get("content") or {}).get("sha") or local
+            pushed += 1
+            say("  %s shared screen: published %s" % (time.strftime("%H:%M:%S"), f))
+        else:
+            known.pop(f, None)                      # ask GitHub again next time
+            say("  %s shared screen: publishing %s failed (HTTP %s)" % (time.strftime("%H:%M:%S"), f, st))
+    return pushed
+
+
+FOLLOW = {"status": None}                       # the last check's outcome, logged when it changes
+WHY = {0: "can't reach GitHub (%s)", 403: "GitHub is rate-limiting this computer - it will retry",
+       404: "no shared screen at %s - check APP_UI_FROM", 401: "GitHub refused the request"}
+
+
+def plain_get(url, opener=None):
+    """(status, bytes or None) for a plain HTTPS GET. Network errors come back as status 0."""
+    import urllib.request
+    import urllib.error
+    rq = urllib.request.Request(url, headers={"User-Agent": "calldesk-app", "Cache-Control": "no-cache"})
+    try:
+        op = opener or (lambda q, timeout: urllib.request.urlopen(q, timeout=timeout, context=ssl_context()))
+        with op(rq, timeout=20) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception as e:
+        gh_call.last_error = str(e)[:120]
+        return 0, None
+
+
+def head_sha(refs):
+    """The newest commit of the repo's default branch, from git's ref list (info/refs)."""
+    txt = (refs or b"").decode("latin-1")
+    best = {}
+    for line in txt.split("\n"):
+        line = line.split("\x00")[0]
+        for name in ("HEAD", "refs/heads/main", "refs/heads/master"):
+            if line.endswith(" " + name) and len(line) >= 45:
+                sha = line[-(len(name) + 41):-(len(name) + 1)]
+                if all(c in "0123456789abcdef" for c in sha):
+                    best[name] = sha
+    return best.get("HEAD") or best.get("refs/heads/main") or best.get("refs/heads/master")
+
+
+def fetch_once(here, source, etags, opener=None, say=print):
+    """Take any screen file that changed in `source` ("owner/repo"). Returns how many changed.
+    Asks git (not GitHub's API, which allows only 60 unsigned requests an hour) for the newest
+    commit, and only when that changes downloads the files of exactly that commit."""
+    st, refs = plain_get("https://github.com/%s.git/info/refs?service=git-upload-pack" % source, opener)
+    sha = head_sha(refs) if st == 200 else None
+    if st == 200 and not sha:
+        st = 404
+    code = 304 if (sha and sha == etags.get("_sha")) else st
+    if code != FOLLOW["status"] and not (code in (200, 304) and FOLLOW["status"] in (200, 304)):
+        if code in (200, 304):
+            say("  %s shared screen: following %s - OK" % (time.strftime("%H:%M:%S"), source))
+        else:
+            w = WHY.get(code, "GitHub answered HTTP %s" % code)
+            say("  %s shared screen: %s" % (time.strftime("%H:%M:%S"), w % (
+                getattr(gh_call, "last_error", "") if code == 0 else source) if "%s" in w else w))
+    FOLLOW["status"] = code
+    if code != 200:
+        return 0                                     # 304 = no new commit; anything else: keep ours
+    got, complete = 0, True
+    for f in UI_FILES:
+        fst, b = plain_get("https://raw.githubusercontent.com/%s/%s/app/%s" % (source, sha, f), opener)
+        if fst != 200 or b is None:
+            complete = complete and fst == 404        # a file the repo doesn't have: fine
+            continue
+        ok = len(b) < 512 * 1024 and (not f.endswith(".html") or b.lstrip()[:15].lower() == b"<!doctype html>")
+        if not ok:
+            say("  shared screen: %s from %s does not look like the app - kept ours" % (f, source))
+            continue
+        p = os.path.join(APP_DIR_OF(here), f)
+        try:
+            with open(p, "rb") as fh:
+                same = fh.read() == b
+        except OSError:
+            same = False
+        if not same:
+            os.makedirs(APP_DIR_OF(here), exist_ok=True)
+            with open(p + ".tmp", "wb") as fh:
+                fh.write(b)
+            os.replace(p + ".tmp", p)
+            got += 1
+            say("  %s shared screen: new %s from %s" % (time.strftime("%H:%M:%S"), f, source))
+    if complete:
+        etags["_sha"] = sha                          # done with this commit; else try it again
+    return got
+
+
+def poll_secs(cfg):
+    """Seconds between screen checks: APP_UI_POLL from config, kept within 2-60, else UI_POLL_SECS."""
+    try:
+        v = float((cfg() or {}).get("APP_UI_POLL", UI_POLL_SECS))
+    except Exception:
+        v = UI_POLL_SECS
+    return min(60.0, max(2.0, v)) if v == v else UI_POLL_SECS
+
+
+def share_loop(here, cfg, say=print):
+    """The owner's PC publishes; everyone else's server follows APP_UI_FROM."""
+    known, etags = {}, {}
+    gh0 = gh_config(here)
+    say("  shared screen: %s" % ("PUBLISHING to %s/%s" % (gh0["user"], gh0["repo"]) if gh0 else
+                                 "following %s" % (str((cfg() or {}).get("APP_UI_FROM") or DEFAULT_UI_FROM))))
+    while True:
+        try:
+            gh = gh_config(here)
+            src = str((cfg() or {}).get("APP_UI_FROM") or DEFAULT_UI_FROM).strip()
+            if gh:
+                publish_once(here, gh, known, say=say)
+            elif src:
+                fetch_once(here, src, etags, say=say)
+        except Exception as e:
+            say("  shared screen error: %s" % str(e)[:100])
+        time.sleep(poll_secs(cfg))
+
+
+# ---------------------------------------------------------------- the 24-hour high / low
+# 12-02 21:12 the owner: "24hr High and 24hr Low and it needs to pull the ACTUAL 24hr High and Low
+# every 5 seconds" - Coinbase's own 24-hour stats for BTC-USD (the exchange the bot's BTC price
+# comes from; public, no key), re-read every H24_SECS in the background
+H24_URLS = "https://api.exchange.coinbase.com/products/%s-USD/stats"
+H24_URL = H24_URLS % "BTC"
+H24_SECS = 5.0
+H24C = dict((c, {"high": None, "low": None, "last": None, "at": 0.0}) for c in COINS)
+H24 = H24C["BTC"]
+WANT = {}                                   # coin -> when a screen last asked for it
+
+
+WANT_CH = {}                                # coin -> when the Charts page last asked (books refreshed less often)
+
+
+def want(coin, now=None, chart=False):
+    (WANT_CH if chart else WANT)[coin] = time.time() if now is None else now
+
+
+def active_coins(now=None, secs=20):
+    """BTC always, and any coin a screen asked for in the last `secs`."""
+    now = time.time() if now is None else now
+    return ["BTC"] + [c for c in COINS if c != "BTC" and (now - WANT.get(c, -1e9) < secs or now - WANT_CH.get(c, -1e9) < secs)]
+
+
+def parse_stats(d):
+    """{"high", "low", "last"} floats from Coinbase's stats, or None if they don't make sense."""
+    try:
+        hi, lo, last = float(d["high"]), float(d["low"]), float(d.get("last") or 0) or None
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (0 < lo <= hi):
+        return None
+    return {"high": hi, "low": lo, "last": last}
+
+
+def h24_loop(opener=None, say=print):
+    import urllib.request
+    while True:
+        for coin in active_coins():
+            try:
+                rq = urllib.request.Request(H24_URLS % coin, headers={"User-Agent": "calldesk-app"})
+                with (opener or (lambda q, timeout: urllib.request.urlopen(q, timeout=timeout,
+                                                                           context=ssl_context())))(rq, timeout=4) as r:
+                    v = parse_stats(json.loads(r.read()))
+                if v:
+                    H24C[coin].update(v, at=time.time())
+            except Exception:
+                pass                                # keep the last good numbers
+        time.sleep(H24_SECS)
+
+
+# ---------------------------------------------------------------- 1-second updates
+# 12-03 the owner asked for faster numbers. Before: every update asked Kalshi for the book while the
+# phone waited, then slept a whole second (updates 2-3 s apart), and BTC came from spot_log.csv,
+# which the bot writes every ~4 s. Now a background loop keeps the book warm (every 0.5 s) and reads
+# Coinbase's BTC price every second, so building an update needs no network and one goes out every 1 s.
+LIVE_URLS = "https://api.exchange.coinbase.com/products/%s-USD/ticker"
+LIVE_URL = LIVE_URLS % "BTC"
+LIVE_C = dict((c, {"px": None, "at": 0.0, "trail": []}) for c in COINS)   # Coinbase price now + 10 min
+LIVE = LIVE_C["BTC"]
+WINS_C = {}                                          # coin -> (fetched at, [(close, result, diff)])
+WINS_SECS = 60
+LIVE_TRAIL_SECS = 3600                               # an hour of 1-second prices (the scalp chart's 1H)
+BOOK_MAX_AGE = 0.6                                   # a book older than this is fetched again
+WS_MAX_AGE = 2.5                                     # the WebSocket recorder's heartbeat must be this fresh
+STREAM_SECS = 1.0
+PX_SECS = 0.25                                       # prices to the phone between full updates
+
+
+class FastEx:
+    """The exchange, with the book answered from a copy at most BOOK_MAX_AGE old (kept warm by
+    live_loop) and the ticker / strike remembered per window. Buys and sells go straight through."""
+
+    def __init__(self, ex, clock=time.time, max_age=BOOK_MAX_AGE, ws_dir=None):
+        self.ex, self.clock, self.max_age = ex, clock, max_age
+        self.books, self.tickers, self.strikes = {}, {}, {}
+        self.ws_dir, self.ws_cache, self.src = ws_dir, {}, {}
+
+    # 12-05 19:24 the owner: "reduce latency on contract prices in the app ... we buy contracts at the
+    # price in the app and we end up losing money". The WebSocket recorders (ws_log.py for BTC,
+    # alt_log.py for the other coins) keep every book live and write the top to ws_data/<tag>_top.json
+    # within 100 ms of a change, with a heartbeat each second. Their copy is used while that heartbeat is
+    # under WS_MAX_AGE old; otherwise the REST read as before.
+    def ws_top(self, ticker):
+        if not self.ws_dir:
+            return None
+        tag = "ws" if ticker.startswith("KXBTC15M-") else "alt"
+        path = os.path.join(self.ws_dir, "%s_top.json" % tag)
+        try:
+            mt = os.stat(path).st_mtime
+        except OSError:
+            return None
+        c = self.ws_cache.get(tag)
+        if not c or c[0] != mt:
+            try:
+                with open(path) as f:
+                    c = (mt, json.load(f))
+            except (OSError, ValueError):
+                return None                          # being replaced this instant: REST this once
+            self.ws_cache[tag] = c
+        d = c[1] or {}
+        if self.clock() * 1000.0 - float(d.get("at_ms") or 0) > WS_MAX_AGE * 1000.0:
+            return None                              # the recorder is down or reconnecting
+        b = (d.get("books") or {}).get(ticker)
+        if not b:
+            return None
+        yb, ya = b[0], b[1]
+        if yb is None or ya is None or not (0 < float(yb) < float(ya) < 1):
+            return (0.0, 0.0)                        # one side empty: what book_now says for that
+        return (float(yb), float(ya))
+
+    def ticker(self, close, coin="BTC"):
+        t = self.tickers.get(close)
+        if t is None:
+            t = self.ex.ticker(close)
+            if t:
+                self.tickers = {k: v for k, v in self.tickers.items() if k >= close - 3600}
+                self.tickers[close] = t
+        return coin_ticker(t, coin)
+
+    def strike(self, ticker):
+        v = self.strikes.get(ticker)
+        if v is None:
+            v = self.ex.strike(ticker)               # not known yet: asked again next time
+            if v is not None:
+                self.strikes = dict(list(self.strikes.items())[-20:])
+                self.strikes[ticker] = v
+        return v
+
+    def book(self, ticker, max_age=None):
+        w = self.ws_top(ticker)
+        if w is not None:
+            self.src[ticker] = "ws"
+            return w
+        self.src[ticker] = "rest"
+        b = self.books.get(ticker)
+        if b and self.clock() - b[0] < (self.max_age if max_age is None else max_age):
+            return b[1]
+        v = self.ex.book(ticker)
+        self.books = {k: x for k, x in self.books.items() if self.clock() - x[0] < 60}
+        self.books[ticker] = (self.clock(), v)
+        return v
+
+    def buy(self, *a):
+        return self.ex.buy(*a)
+
+    def sell(self, *a):
+        return self.ex.sell(*a)
+
+    def __getattr__(self, k):
+        return getattr(self.ex, k)
+
+
+# ---------------------------------------------------------------- the Kalshi balance
+# 12-03 22:28 the owner: "Can we add Kalshi balances to the app?" Read every BAL_SECS while a phone is
+# watching (GET /portfolio/balance only - nothing is ever moved from here).
+BAL = {"cash": None, "positions": None, "shards": {}, "at": 0.0}
+BAL_SECS = 10
+
+
+def parse_balance(d):
+    """Kalshi's answer -> {cash $, positions $ or None, shards {index: $}}. `balance` and
+    `portfolio_value` are in cents; balance_breakdown's per-shard balances are in dollars (the same
+    reading as kalshi_trade.balances / sweep_to_trade_shard). A missing `balance` is None, never $0."""
+    if not isinstance(d, dict) or d.get("balance") is None:
+        return None
+    try:
+        cash = float(d["balance"]) / 100.0
+    except (TypeError, ValueError):
+        return None
+    pos = None
+    try:
+        if d.get("portfolio_value") is not None:
+            pos = float(d["portfolio_value"]) / 100.0
+    except (TypeError, ValueError):
+        pos = None
+    shards = {}
+    for b in d.get("balance_breakdown") or []:
+        try:
+            v = float(b.get("balance") or 0)
+            if v >= 0.005:
+                shards[int(b.get("exchange_index"))] = round(v, 2)
+        except (TypeError, ValueError, AttributeError):
+            pass
+    return {"cash": round(cash, 2), "positions": None if pos is None else round(pos, 2), "shards": shards}
+
+
+def balance_loop(ex, say=print, clock=time.time, sleep=time.sleep, rounds=None):
+    n = 0
+    while rounds is None or n < rounds:
+        n += 1
+        now = clock()
+        if any(now - t < 30 for t in WANT.values()) and hasattr(ex, "balance"):   # a phone is watching
+            try:
+                v = ex.balance()
+                if v:
+                    BAL.update(v, at=clock())
+            except Exception:
+                pass                                # keep the last good numbers (shown with their age)
+        sleep(BAL_SECS)
+
+
+def balance_view(now):
+    if BAL["cash"] is None or now - BAL["at"] > 120:
+        return None
+    return {"cash": BAL["cash"], "positions": BAL["positions"],
+            "shards": dict((str(k), v) for k, v in sorted(BAL["shards"].items())), "at": BAL["at"]}
+
+
+def parse_ticker(d):
+    try:
+        v = float(d["price"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
+
+def live_note(px, now, coin="BTC"):
+    """Record a coin's price: now, and in its 10-minute trail."""
+    L = LIVE_C[coin]
+    L["px"], L["at"] = px, now
+    tr = L["trail"]
+    tr.append((now, px))
+    while tr and tr[0][0] < now - LIVE_TRAIL_SECS:
+        tr.pop(0)
+
+
+def live_loop(fx, opener=None, say=print, clock=time.time, sleep=time.sleep, rounds=None):
+    """Every 0.5 s: the running window's book (into fx's copy); every 1 s: Coinbase's price -
+    for BTC, and for any other coin a screen is watching; its last 15 windows once a minute."""
+    import urllib.request
+    last_px = {}
+    n = 0
+    op = opener or (lambda q, timeout: urllib.request.urlopen(q, timeout=timeout, context=ssl_context()))
+    while rounds is None or n < rounds:
+        n += 1
+        now = clock()
+        for coin in active_coins(now):
+            try:
+                t = fx.ticker(window_close(now), coin)
+                if t:                               # the Charts page alone: every 1.5 s, not 0.4 - 5 coins stay
+                    on_screen = coin == "BTC" or now - WANT.get(coin, -1e9) < 20    # well inside Kalshi's limits
+                    fx.book(t, max_age=0.4 if on_screen else 1.5)
+            except Exception:
+                pass
+            if now - last_px.get(coin, 0.0) >= 0.95:
+                last_px[coin] = now
+                try:
+                    rq = urllib.request.Request(LIVE_URLS % coin, headers={"User-Agent": "calldesk-app"})
+                    with op(rq, timeout=3) as r:
+                        v = parse_ticker(json.loads(r.read()))
+                    if v:
+                        live_note(v, clock(), coin)
+                except Exception:
+                    pass
+            if coin != "BTC" and now - WINS_C.get(coin, (-1e9, None))[0] >= WINS_SECS:
+                try:
+                    WINS_C[coin] = (now, fx.recent("KX%s15M" % coin))
+                except Exception:
+                    WINS_C[coin] = (now - WINS_SECS + 10, (WINS_C.get(coin) or (0, []))[1] or [])
+        sleep(0.5)
+
+
+_TRACK = {"at": 0.0, "v": None, "path": None}
+
+
+def track_cached(path, now, every=3.0):
+    """call_desk.day_track (reads all of today's spot_log.csv) at most every `every` s."""
+    import call_desk as cd
+    if _TRACK["path"] != path or now - _TRACK["at"] >= every or now < _TRACK["at"]:
+        _TRACK.update(at=now, v=cd.day_track(path, now), path=path)
+    return _TRACK["v"]
+
+
+def merge_live(track, now, coin="BTC"):
+    """The bot's day track, with the 1-second Coinbase prices laid over its last minutes."""
+    L = LIVE_C[coin]
+    live = [(t, p) for t, p in L["trail"] if t <= now + 5]
+    fresh = L["px"] is not None and now - L["at"] < 5
+    if not track and not fresh:
+        return None
+    hi, lo, last, trail = (track[0], track[1], track[2], list(track[3])) if track else (None, None, None, [])
+    if live:
+        t0 = live[0][0]
+        trail = [x for x in trail if x[0] < t0] + live
+    if fresh:
+        last = L["px"]
+        hi = last if hi is None else max(hi, last)
+        lo = last if lo is None else min(lo, last)
+    return hi, lo, last, trail
+
+
+MULTI_WHY = {}                              # coin -> why the Charts page has no contract prices (shown + logged once)
+
+
+def chart_book(ex, t, now):
+    """UP bid/ask for the Charts page. The screen's warm copy when it's a real two-sided price;
+    otherwise the orderbook read one-side-aware (book_any), kept 2 s so 5 coins don't hammer Kalshi."""
+    yb, ya = view_book(ex, t)
+    if yb and ya and 0 < yb <= ya < 1:
+        return yb, ya, None
+    raw = getattr(ex, "ex", ex)
+    if not hasattr(raw, "book_any"):
+        return None, None, "Kalshi gave no prices"
+    cache = CHART_BK.get(t)
+    if cache and now - cache[0] < 2.0:
+        v = cache[1]
+    else:
+        v = raw.book_any(t)
+        CHART_BK.clear() if len(CHART_BK) > 40 else None
+        CHART_BK[t] = (now, v)
+    if not v:
+        return None, None, "Kalshi didn't answer"
+    if v[0] <= 0 and v[1] >= 1:
+        return None, None, "no orders on the book"
+    return v[0], v[1], None
+
+
+CHART_BK = {}
+
+
+def multi_state(ex, now, full=False):
+    """12-05 08:30 the owner: a Charts page with every coin's chart and its contract prices. Marks
+    every coin as watched (so live_loop keeps their prices and books warm) and returns, per coin:
+    price now, this window's strike, UP/DOWN prices (one-sided near the close too: 0/1c), why
+    there are none if there are none, and the last 2 minutes of prices (the last hour with full=1 -
+    as far back as this server has been watching that coin)."""
+    close = window_close(now)
+    got = {}
+    def one(coin):                                   # the coins side by side: a cold start waits on Kalshi once, not 5 times
+        t = yb = ya = strike = None
+        why = None
+        try:
+            t = ticker_for(ex, close, coin)
+            if not t:
+                why = "no market found"
+            else:
+                yb, ya, why = chart_book(ex, t, now)
+                strike = ex.strike(t)
+        except Exception as e:
+            why = "error: %s" % str(e)[:80]
+        got[coin] = (t, yb, ya, strike, why)
+    for coin in COINS:
+        want(coin, now, chart=True)
+    ths = [threading.Thread(target=one, args=(coin,), daemon=True) for coin in COINS]
+    for th in ths: th.start()
+    for th in ths: th.join(4.0)
+    out = []
+    for coin in COINS:
+        L = LIVE_C[coin]
+        t, yb, ya, strike, why = got.get(coin, (None, None, None, None, "Kalshi was too slow"))
+        if why and MULTI_WHY.get(coin) != (close, why):
+            MULTI_WHY[coin] = (close, why)
+            print("  charts: %s no contract prices - %s (%s)" % (coin, why, t))
+        out.append({"coin": coin, "px": L["px"] if L["px"] is not None and now - L["at"] < 10 else None,
+                    "ticker": t, "strike": strike, "yes_bid": yb, "yes_ask": ya, "why": why,
+                    "trail": [[round(a, 2), b] for a, b in L["trail"] if a >= now - (3600 if full else 120)]})
+    return {"now": now, "close": close, "coins": out}
+
+
+def view_book(ex, ticker):
+    """The book for the SCREEN: a copy up to 3 s old is fine (live_loop refreshes it every ~0.5-1 s),
+    so an update never waits on Kalshi. Buying and selling still ask for one at most 0.6 s old."""
+    if isinstance(ex, FastEx):
+        return ex.book(ticker, max_age=3.0)
+    return ex.book(ticker)
+
+
+def history(here, coin="BTC", now=None, secs=3600):
+    """The last hour of prices for the scalp chart: the 1-second Coinbase prices, with (for BTC) the
+    bot's 4-second log filling in before this server started collecting."""
+    now = time.time() if now is None else now
+    live = [(t, p) for t, p in LIVE_C[coin]["trail"] if now - secs <= t <= now + 5]
+    older = []
+    if coin == "BTC":
+        try:
+            import call_desk as cd
+            tr = cd.day_track(os.path.join(here, "spot_log.csv"), now, trail=secs)   # the whole hour, not 10 min
+            t0 = live[0][0] if live else now + 1
+            older = [(t, p) for t, p in (tr[3] if tr else []) if now - secs <= t < t0]
+        except Exception:
+            older = []
+    return [[round(t, 2), p] for t, p in older + live]
+
+
+def pace(started, now, every=STREAM_SECS):
+    """How long to wait so updates go out every `every` s however long building one took."""
+    return max(0.05, every - (now - started))
+
+
+# ---------------------------------------------------------------- settings from the phone
+# 12-03 the owner: "a menu option where you can adjust your settings like max bet per order and max
+# per window as well as insurance and reversal settings". Only these keys, each checked against its
+# kind and range; config.json is changed in place (only that key's value - every other line, comment
+# and spacing stays), never left broken, and written atomically. The bots read it as they always do.
+SETTINGS = {   # key: (kind, low, high, label)
+    "CALL_MAX_ORDER_DOLLARS": ("num", 1, 500, "Max $ per order"),
+    "CALL_MAX_DOLLARS": ("num", 1, 1000, "Max $ per window"),
+    "TP_ENABLED": ("bool", None, None, "Insurance"),
+    "TP_PRICE": ("num", 0.50, 0.99, "Insurance arms at"),
+    "TP_TRAIL": ("num", 0.01, 0.30, "Insurance trail"),
+    # 12-03 13:45 the owner: the app's reversals are the bet AFTER Insurance sells - "use a certain
+    # percentage of profits to bet the opposite side if insurance pays out. I don't want the morning
+    # reversals or XRP reversals to be a part of this app" (takeprofit.py's TP_REVERSE_*)
+    "TP_REVERSE_PCT": ("num", 0, 1.0, "Reversal bet"),
+    "TP_REVERSE_MAX": ("num", 0, 500, "Reversal bet max"),
+    "TP_LADDER_PCT": ("num", 0, 1.0, "Reversal ladder"),
+    "SCALP_ENABLED": ("bool", None, None, "Scalping"),
+    "SCALP_MAX_DOLLARS": ("num", 1, 100, "Max $ per scalp"),
+    "SCALP_DD_REPEAT": ("bool", None, None, "Double Down more than once"),
+}
+SETTINGS_ADDABLE = {"CALL_MAX_ORDER_DOLLARS", "CALL_MAX_DOLLARS", "SCALP_ENABLED", "SCALP_MAX_DOLLARS", "SCALP_DD_REPEAT"}
+
+
+REV_MEM = "rev_bet_memory.json"        # the reversal bet's % while it is switched off
+REV_DEFAULT = 0.2
+
+
+def set_reversal(here, on):
+    """The REVERSALS button: OFF sets TP_REVERSE_PCT to 0 and remembers what it was; ON puts that
+    back (20% if nothing is remembered). Returns (status, [messages])."""
+    cp = os.path.join(here, "config.json")
+    memp = os.path.join(here, REV_MEM)
+    cfg = read_json(cp, {}) or {}
+    if "TP_REVERSE_PCT" not in cfg:
+        return "refused", ["This bot has no reversal bet (TP_REVERSE_PCT isn't in config.json)"]
+    cur = float(cfg.get("TP_REVERSE_PCT") or 0)
+    if on:
+        if cur > 0:
+            return "confirmed", ["Reversal bet is already ON (%g%% of Insurance's profit)" % round(cur * 100, 2)]
+        pct = float((read_json(memp, {}) or {}).get("pct") or REV_DEFAULT)
+        st, msgs = write_settings(cp, {"TP_REVERSE_PCT": pct})
+        return st, (["Reversal bet ON: %g%% of each Insurance sale's profit buys the other side" % round(pct * 100, 2)]
+                    if st == "confirmed" else msgs)
+    if cur <= 0:
+        return "confirmed", ["Reversal bet is already OFF"]
+    st, msgs = write_settings(cp, {"TP_REVERSE_PCT": 0})
+    if st == "confirmed":
+        try:
+            with open(memp + ".tmp", "w") as f:
+                json.dump({"pct": cur, "at": int(time.time())}, f)
+            os.replace(memp + ".tmp", memp)
+        except Exception:
+            pass
+        return st, ["Reversal bet OFF: Insurance still sells, but buys nothing after (was %g%%)" % round(cur * 100, 2)]
+    return st, msgs
+
+
+def settings_view(cfg):
+    """The settings this bot's config.json has (plus the ones the app server may add), for the screen."""
+    out = {}
+    for k, (kind, lo, hi, label) in SETTINGS.items():
+        if k in cfg or k in SETTINGS_ADDABLE:
+            v = cfg.get(k, DEFAULTS.get(k))
+            out[k] = {"v": v, "kind": kind, "lo": lo, "hi": hi, "label": label}
+    return out
+
+
+def check_setting(k, v):
+    """(value to write, None) or (None, why not)."""
+    if k not in SETTINGS:
+        return None, "%s can't be changed from the app" % k
+    kind, lo, hi, label = SETTINGS[k]
+    if kind == "bool":
+        if v is True or v is False:
+            return v, None
+        return None, "%s must be on or off" % label
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None, "%s must be a number" % label
+    if x != x or not lo <= x <= hi:
+        return None, "%s must be between %g and %g" % (label, lo, hi)
+    x = round(x, 4)
+    return (int(x) if x == int(x) and hi > 1 else x), None
+
+
+def write_settings(path, changes):
+    """Apply {key: value} to config.json in place. Returns (status, [messages]); on any refusal
+    nothing at all is written."""
+    import re
+    if not isinstance(changes, dict) or not changes:
+        return "refused", ["nothing to change"]
+    try:
+        with open(path, newline="") as f:
+            s = f.read()
+        cfg = json.loads(s)
+    except Exception as e:
+        return "refused", ["can't read config.json (%s)" % str(e)[:60]]
+    want = {}
+    for k, v in changes.items():
+        x, why = check_setting(k, v)
+        if why:
+            return "refused", [why]
+        want[k] = x
+    if want.get("CALL_MAX_ORDER_DOLLARS", cfg.get("CALL_MAX_ORDER_DOLLARS", 0)) > \
+            want.get("CALL_MAX_DOLLARS", cfg.get("CALL_MAX_DOLLARS", 1e9)):
+        return "refused", ["Max $ per order can't be over Max $ per window"]
+    msgs = []
+    for k, x in want.items():
+        lit = json.dumps(x)
+        if k in cfg:
+            s2, n = re.subn(r'("%s"\s*:\s*)(true|false|-?[0-9.eE+-]+)' % re.escape(k),
+                            lambda m: m.group(1) + lit, s)
+            if n != 1:
+                return "refused", ["%s isn't a plain number or true/false in config.json" % k]
+            s = s2
+        elif k in SETTINGS_ADDABLE:
+            i = s.rstrip().rfind("}")
+            body = s[:i].rstrip()
+            nl = "\r\n" if "\r\n" in s else "\n"
+            s = body + ("," if not body.endswith("{") else "") + nl + '  "%s": %s' % (k, lit) + nl + s[i:]
+        else:
+            return "refused", ["%s isn't in this bot's config.json" % SETTINGS[k][3]]
+        if cfg.get(k) != x:
+            msgs.append("%s: %s -> %s" % (SETTINGS[k][3], fmt_setting(k, cfg.get(k)), fmt_setting(k, x)))
+    try:
+        c2 = json.loads(s)                               # never write a broken config
+        if any(c2.get(k) != x for k, x in want.items()):
+            return "refused", ["config.json didn't come out right - nothing written"]
+        tmp = path + ".app.tmp"
+        with open(tmp, "w", newline="") as f:
+            f.write(s)
+        os.replace(tmp, path)
+    except Exception as e:
+        return "refused", ["can't write config.json (%s)" % str(e)[:60]]
+    return "confirmed", msgs or ["no change"]
+
+
+def fmt_setting(k, v):
+    if v is None:
+        return "-"
+    kind = SETTINGS[k][0]
+    if kind == "bool":
+        return "ON" if v else "OFF"
+    if k.endswith("_PCT"):
+        return "%g%%" % round(v * 100, 2)
+    if k in ("TP_PRICE", "TP_TRAIL"):
+        return "%gc" % round(v * 100, 2)
+    return "$%g" % v
+
+
+# ---------------------------------------------------------------- the screen's data
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+EARLY_MISS = {}
+
+
+def early_window(ex, wins, close, strike, coin="BTC", k=15):
+    """12-03 22:46 the owner: the window that just closed showed up ~20 s late (it waits for the
+    settled result to be logged). But Kalshi opens the next market with its strike = the settle
+    value of the one before (the last 3 days of brti_windows.csv: 278 of 278 agree on the result),
+    so the moment the new strike is out, the last window's result is known: new strike vs its strike.
+    Shown at once; the logged result takes over when it arrives."""
+    prev = close - PERIOD
+    if (wins and wins[0]["close"] >= prev) or not strike:
+        return wins
+    key = (coin, prev)
+    if EARLY_MISS.get(key, 0) > time.time():        # asked a moment ago and Kalshi had nothing
+        return wins
+    try:
+        old = ex.strike(ticker_for(ex, prev, coin))
+    except Exception:
+        old = None
+    if not old:
+        EARLY_MISS[key] = time.time() + 30
+        return wins
+    d = strike - old
+    return ([{"close": prev, "result": "yes" if d > 0 else "no",
+              "diff": round(d, 2 if coin in ("BTC", "ETH") else 6), "early": True}] + wins)[:k]
+
+
+def px_state(ex, scalper, coin, now):
+    """The quick update between full ones: this coin's UP bid/ask, where they came from, the open scalp."""
+    t = ticker_for(ex, window_close(now), coin)
+    try:
+        yb, ya = view_book(ex, t) if t else (None, None)
+    except Exception:
+        yb = ya = None
+    return {"px": 1, "coin": coin, "now": now, "yes_bid": yb, "yes_ask": ya,
+            "src": getattr(ex, "src", {}).get(t), "scalp": scalper.view()}
+
+
+def build_state(here, ex, scalper, now=None, book_cache=None, coin="BTC"):
+    import call_desk as cd
+    now = time.time() if now is None else now
+    coin = coin_of(coin)
+    want(coin)
+    cfg = read_json(os.path.join(here, "config.json"), {}) or {}
+    close = window_close(now)
+    ticker = ticker_for(ex, close, coin)
+    try:
+        yb, ya = view_book(ex, ticker) if ticker else (None, None)
+    except Exception:
+        yb = ya = None
+    strike = ex.strike(ticker) if ticker else None
+    if coin == "BTC":
+        track = merge_live(track_cached(os.path.join(here, "spot_log.csv"), now), now)
+    else:
+        track = merge_live(None, now, coin)
+    btc = track[2] if track else None
+    rec = cd.call_record(os.path.join(here, "call_pnl.json"), now)
+    st = read_json(os.path.join(here, "call_state.json"), {}) or {}
+    call = None
+    # 12-05 14:38 a CALL per coin (call.py): BTC's in "call", the others in "xcalls" - the screen shows
+    # the CALL of the coin it's on, and names the other coins that have one working
+    xs = st.get("xcalls") or {}
+    every = [st.get("call")] + [xs[k] for k in sorted(xs)] + list(st.get("riding") or [])
+    live = [c for c in every if c and not c.get("settled") and not c.get("cancelled") and c.get("close", 0) > now]
+    others = sorted({(c.get("coin") or "BTC") + " " + ("UP" if c.get("side") == "YES" else "DOWN")
+                     for c in live if (c.get("coin") or "BTC") != coin})
+    for c in every:
+        if c and (c.get("coin") or "BTC") == coin and not c.get("settled") and c.get("close", 0) > now:
+            call = {"side": c.get("side"), "close": c.get("close"), "n": c.get("n"), "n_want": c.get("n_want"),
+                    "coin": c.get("coin") or "BTC",
+                    "cancelled": bool(c.get("cancelled")), "cashed": bool(c.get("cashed")),
+                    "open_now": c.get("close", 0) - PERIOD <= now,
+                    "legs": [{"price": l.get("price"), "dollars": l.get("dollars"), "tp": l.get("tp"),
+                              "n": l.get("n"), "n_want": l.get("n_want"), "tp_sold": l.get("tp_sold", 0)}
+                             for l in (c.get("legs") or [])]}
+            break
+    wins = [{"close": w[0], "result": w[1], "diff": w[2]}
+            for w in (cd.last_windows(os.path.join(here, "brti_windows.csv")) if coin == "BTC"
+                      else (WINS_C.get(coin) or (0, []))[1])]
+    wins = early_window(ex, wins, close, strike, coin)
+    rev_keys = ["REVERSAL_ENABLED", "DOWN_ENABLED", "REVSW_LIVE_BTC", "REVSW_LIVE_ETH", "REVSW_LIVE_XRP"]
+    return {
+        "now": now, "close": close, "left": close - now, "ticker": ticker, "strike": strike, "btc": btc,
+        "yes_bid": yb, "yes_ask": ya, "book_src": getattr(ex, "src", {}).get(ticker),
+        "coin": coin, "coins": list(COINS),
+        "windows": wins,
+        # 12-03 17:53 the scalp chart: Coinbase's 1-second prices (the app keeps up to an hour of them
+        # and draws Kalshi's 60-second average over them); each update carries the last 2 minutes
+        "live": [[t, p] for t, p in LIVE_C[coin]["trail"] if t >= now - 120],
+        "day": None if not track else {"high": track[0], "low": track[1], "last": track[2],
+                                       "trail": [[t, p] for t, p in track[3][-150:]]},
+        "h24": None if not H24C[coin]["high"] or now - H24C[coin]["at"] > 60 else
+        {"high": H24C[coin]["high"], "low": H24C[coin]["low"], "last": H24C[coin]["last"], "at": H24C[coin]["at"]},
+        "today": None if rec is None else {"won": rec[0], "n": rec[1], "pnl": rec[2]},
+        "call": call, "calls_other": others,
+        "insurance": cfg.get("TP_ENABLED"),
+        "reversals": (float(cfg.get("TP_REVERSE_PCT") or 0) > 0) if "TP_REVERSE_PCT" in cfg else None,
+        "limits": {"window": cfg.get("CALL_MAX_DOLLARS"), "order": cfg.get("CALL_MAX_ORDER_DOLLARS"),
+                   "scalp": cfg.get("SCALP_MAX_DOLLARS", DEFAULTS["SCALP_MAX_DOLLARS"]),
+                   "scalp_on": bool(cfg.get("SCALP_ENABLED", False))},
+        "scalp": scalper.view() if scalper else None,
+        "settings": settings_view(cfg),
+        "balance": balance_view(now),
+        "version": "2026-12-02",
+        "ui": ui_hash(here),
+    }
+
+
+# ---- Feedback (12-05 16:32 the owner: "a "Feedback" button in settings that allows them to type
+# suggestions or errors on their end, which we can collect on our end ... sent to a file in the folder")
+# Everyone's server keeps its own copy (feedback_sent.jsonl). Michael's and Dom's also post it to a private
+# ntfy topic; the owner's server (the one publishing the screen) reads that topic every minute and adds
+# each message once to feedback.jsonl (for Claude) and feedback.txt (to read) in its folder. A post that
+# fails waits in feedback_outbox.jsonl and is sent again every 5 minutes. ntfy keeps a post 12 hours.
+FEEDBACK_TOPIC = "ou-fb-45ada1815039c9718391"
+FEEDBACK_URL = "https://ntfy.sh/" + FEEDBACK_TOPIC
+FB_MAX = 2500
+
+
+def fb_record(body, here, now):
+    """The phone's form -> one record. None + why when it can't be sent."""
+    text = str((body or {}).get("text") or "").strip()
+    if not text:
+        return None, "Type something first"
+    if len(text) > FB_MAX:
+        return None, "Too long - keep it under %d characters" % FB_MAX
+    kind = str((body or {}).get("kind") or "").strip().lower()
+    kind = kind if kind in ("suggestion", "problem", "check") else "note"
+    ctx = (body or {}).get("ctx") if isinstance((body or {}).get("ctx"), dict) else {}
+    ctx = {str(k)[:20]: str(v)[:200] for k, v in list(ctx.items())[:12]}
+    import socket
+    return {"id": "f%d%s" % (int(now * 1000), secrets.token_hex(3)), "at": int(now),
+            "when": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+            "name": str((body or {}).get("name") or "").strip()[:40] or socket.gethostname()[:40],
+            "kind": kind, "text": text, "ctx": ctx,
+            "owner": bool(gh_config(here)),
+            "follows": "" if gh_config(here) else str((read_json(os.path.join(here, "config.json"), {}) or {}).get("APP_UI_FROM") or DEFAULT_UI_FROM)}, None
+
+
+def fb_append(path, rec):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def fb_collect(here, rec):
+    """The owner's side: add a record once to feedback.jsonl and feedback.txt."""
+    jp = os.path.join(here, "feedback.jsonl")
+    seen = set()
+    try:
+        with open(jp, encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    seen.add(json.loads(ln).get("id"))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    if rec.get("id") in seen:
+        return False
+    fb_append(jp, rec)
+    ctx = ", ".join("%s %s" % (k, v) for k, v in (rec.get("ctx") or {}).items())
+    with open(os.path.join(here, "feedback.txt"), "a", encoding="utf-8") as f:
+        f.write("%s  %s  [%s]%s\n%s\n\n" % (rec.get("when"), rec.get("name"), str(rec.get("kind")).upper(),
+                                     ("  (" + ctx + ")") if ctx else "", rec.get("text")))
+    return True
+
+
+def fb_post(rec, opener=None):
+    """Send one record to the owner through the topic. True when ntfy took it."""
+    rq = urllib.request.Request(FEEDBACK_URL, data=json.dumps(rec, ensure_ascii=False).encode("utf-8"),
+                                headers={"Title": "OU feedback", "Content-Type": "text/plain; charset=utf-8"},
+                                method="POST")
+    try:
+        op = opener or (lambda q, timeout: urllib.request.urlopen(q, timeout=timeout, context=ssl_context()))
+        with op(rq, timeout=15) as r:
+            return 200 <= r.status < 300
+    except Exception:
+        return False
+
+
+def fb_submit(here, body, now=None, opener=None):
+    """POST /api/feedback. Returns (status, message)."""
+    now = time.time() if now is None else now
+    rec, why = fb_record(body, here, now)
+    if not rec:
+        return "refused", why
+    fb_append(os.path.join(here, "feedback_sent.jsonl"), rec)
+    if rec["owner"]:
+        fb_collect(here, rec)
+        return "confirmed", "Saved to feedback.txt on this PC"
+    if fb_post(rec, opener):
+        return "confirmed", "Sent - thank you"
+    fb_append(os.path.join(here, "feedback_outbox.jsonl"), rec)
+    return "confirmed", "Saved - it will be sent as soon as this PC reaches the internet"
+
+
+def fb_flush(here, opener=None):
+    """Followers: send what waits in the outbox; keep what still fails."""
+    p = os.path.join(here, "feedback_outbox.jsonl")
+    try:
+        with open(p, encoding="utf-8") as f:
+            recs = [json.loads(ln) for ln in f if ln.strip()]
+    except (OSError, ValueError):
+        return 0
+    left = [r for r in recs if not fb_post(r, opener)]
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for r in left:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    os.replace(tmp, p)
+    return len(recs) - len(left)
+
+
+def fb_pull(here, since, opener=None):
+    """The owner: read the topic since `since` (an ntfy id or a time), collect each record.
+    Returns (new since, how many new)."""
+    url = "https://ntfy.sh/%s/json?poll=1&since=%s" % (FEEDBACK_TOPIC, since or "24h")
+    rq = urllib.request.Request(url, headers={"User-Agent": "calldesk-app"})
+    op = opener or (lambda q, timeout: urllib.request.urlopen(q, timeout=timeout, context=ssl_context()))
+    n = 0
+    with op(rq, timeout=20) as r:
+        raw = r.read().decode("utf-8", "replace")
+    for ln in raw.splitlines():
+        try:
+            m = json.loads(ln)
+        except ValueError:
+            continue
+        if m.get("event") != "message":
+            continue
+        since = m.get("id") or since
+        try:
+            rec = json.loads(m.get("message") or "")
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("id") and rec.get("text"):
+            rec["received"] = int(m.get("time") or 0)
+            n += 1 if fb_collect(here, rec) else 0
+    return since, n
+
+
+def feedback_loop(here, say=print, sleep=time.sleep):
+    stp = os.path.join(here, "feedback_state.json")
+    while True:
+        try:
+            if gh_config(here):
+                st = read_json(stp, {}) or {}
+                since, n = fb_pull(here, st.get("since"))
+                if since != st.get("since"):
+                    with open(stp, "w") as f:
+                        json.dump({"since": since}, f)
+                if n:
+                    say("  %s feedback: %d new in feedback.txt" % (time.strftime("%H:%M:%S"), n))
+                sleep(60)
+            else:
+                fb_flush(here)
+                sleep(300)
+        except Exception as e:
+            say("  feedback: %s" % str(e)[:100])
+            sleep(120)
+
+
+def cmd_source(headers, addr):
+    """Who sent an app command: the Tailscale login and device when the request came through Tailscale
+    Serve, the address otherwise, and a short browser/phone name."""
+    g = lambda k: (headers.get(k) or "").strip()
+    ua = g("User-Agent")
+    dev = next((w for w in ("iPhone", "iPad", "Android", "Windows", "Macintosh", "Linux") if w in ua), "?")
+    parts = [g("Tailscale-User-Login"), g("Tailscale-User-Name"), g("X-Forwarded-For"), "%s" % (addr[0] if addr else "?"), dev]
+    return " ".join(p for p in parts if p)[:160]
+
+
+def send_cmd(here, text, clock=time.time, sleep=time.sleep, wait=8.0):
+    """Write a command for call.py and wait for its answer. Returns (status, [messages])."""
+    t = str(text or "").strip()
+    if not t or t.split()[0].upper() not in ALLOWED:
+        return "refused", ["not an app command: %r" % t[:40]]
+    cid = "a%d%s" % (int(clock() * 1000), secrets.token_hex(2))
+    p = os.path.join(here, CMD)
+    tmp = p + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"id": cid, "time": int(clock()), "text": t}, f)
+    os.replace(tmp, p)
+    end = clock() + wait
+    while clock() < end:
+        s = read_json(os.path.join(here, CMD_STATUS), {}) or {}
+        if s.get("id") == cid:
+            return s.get("status", "refused"), s.get("msgs") or []
+        sleep(0.2)
+    return "no_answer", ["no answer from the bot in %ds - is it running?" % wait]
+
+
+def token(here):
+    p = os.path.join(here, APP_CFG)
+    d = read_json(p, {}) or {}
+    if not d.get("token"):
+        d["token"] = secrets.token_urlsafe(18)
+        with open(p, "w") as f:
+            json.dump(d, f, indent=1)
+    return d["token"]
+
+
+# ---------------------------------------------------------------- login (12-09 20:25 the owner: "When the
+# users beta testing the app open it next I want them to log in. They can choose whatever username they want,
+# but a hashtag with a number will be what identifies them. For me it will be #0000001, Dom #0000002, and
+# Michael #0000003." - 20:27 "Let's do option 1": local login, numbers from invite codes the owner signs)
+#   * the owner's PC has owner.json ({"id": "0000001"}); on first run it makes an Ed25519 key pair:
+#     OWNER_KEY (never leaves his PC) and OWNER_PUB (the public half, shipped with every Call desk)
+#   * an invite code is the number plus the owner's signature over it, so any Call desk can tell a real
+#     code from a made-up one with no server; the owner makes them in Settings -> Owner
+#   * first open: pick a username and password (the invite code too, except on the owner's PC); the
+#     password is kept only as a salted scrypt hash in users.json
+#   * 5 wrong passwords -> locked 1 minute, doubling each time (at most an hour)
+#   * each phone / desktop stays signed in SESSION_DAYS; log out, or log out every device
+#   * forgot the password: the invite code again (the owner's own is in OWNER_RESET on his PC)
+#   * with neither owner.json nor OWNER_PUB here, login is off and the app works on the access code alone
+#     (an older install keeps working)
+USERS = "users.json"
+OWNER_FILE = "owner.json"
+OWNER_KEY = "owner_signing_key.pem"
+OWNER_PUB = "owner_pub.txt"
+OWNER_RESET = "owner_reset_code.txt"
+INVITES = "owner_invites.json"
+SESSION_DAYS = 30
+LOCK_AFTER = 5
+LOCK_BASE = 60
+LOCK_MAX = 3600
+NAME_OK = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _.-"
+INVITE_TAG = b"calldesk-invite|"
+
+
+def b64u(b):
+    import base64
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def unb64u(s):
+    import base64
+    s = str(s)
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def norm_id(v):
+    v = "".join(ch for ch in str(v or "") if ch.isdigit())
+    return v.zfill(7) if v and len(v) <= 7 else None
+
+
+def owner_init(here):
+    """On the owner's PC (owner.json): make the signing key once, keep the public half beside it, and
+    write his own reset code. Returns his number, or None on every other PC."""
+    o = read_json(os.path.join(here, OWNER_FILE), None)
+    if not isinstance(o, dict):
+        return None
+    oid = norm_id(o.get("id") or "1")
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    kp = os.path.join(here, OWNER_KEY)
+    if not os.path.exists(kp):
+        k = Ed25519PrivateKey.generate()
+        with open(kp, "wb") as f:
+            f.write(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                    serialization.NoEncryption()))
+    k = owner_key(here)
+    pub = b64u(k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+    pp = os.path.join(here, OWNER_PUB)
+    if not os.path.exists(pp) or open(pp).read().strip() != pub:
+        with open(pp, "w") as f:
+            f.write(pub + "\n")
+    rp = os.path.join(here, OWNER_RESET)
+    if not os.path.exists(rp) or check_invite(here, open(rp).read()) != oid:
+        with open(rp, "w") as f:
+            f.write(make_invite(here, oid) + "\n")
+    return oid
+
+
+def owner_key(here):
+    from cryptography.hazmat.primitives import serialization
+    with open(os.path.join(here, OWNER_KEY), "rb") as f:
+        return serialization.load_pem_private_key(f.read(), password=None)
+
+
+def pub_key(here):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    try:
+        return Ed25519PublicKey.from_public_bytes(unb64u(open(os.path.join(here, OWNER_PUB)).read().strip()))
+    except Exception:
+        return None
+
+
+def make_invite(here, num, nonce=None):
+    i = norm_id(num)
+    nonce = nonce or secrets.token_bytes(6)
+    sig = owner_key(here).sign(INVITE_TAG + i.encode() + b"|" + nonce)
+    return "%s-%s" % (i, b64u(nonce + sig))
+
+
+def check_invite(here, code):
+    """The number in a real invite code, else None. Forgives spaces, line breaks and a leading #."""
+    c = "".join(str(code or "").split()).lstrip("#")
+    if "-" not in c:
+        return None
+    i, rest = c.split("-", 1)
+    i = norm_id(i)
+    k = pub_key(here)
+    if not i or not k:
+        return None
+    try:
+        raw = unb64u(rest)
+        if len(raw) != 70:
+            return None
+        k.verify(raw[6:], INVITE_TAG + i.encode() + b"|" + raw[:6])
+        return i
+    except Exception:
+        return None
+
+
+def pw_hash(pw, salt):
+    import hashlib
+    return hashlib.scrypt(str(pw).encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+
+
+def sid_key(sid):
+    import hashlib
+    return hashlib.sha256(str(sid).encode()).hexdigest()
+
+
+class Auth:
+    def __init__(self, here, clock=time.time):
+        self.here, self.clock = here, clock
+        self.lock = threading.Lock()
+        try:
+            self.owner_id = owner_init(here)
+        except Exception:
+            self.owner_id = None
+        self.on = bool(self.owner_id) or pub_key(here) is not None
+        self.p = os.path.join(here, USERS)
+        self.u = read_json(self.p, None) if self.on else None
+
+    def save(self):
+        tmp = self.p + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.u, f, indent=1)
+        os.replace(tmp, self.p)
+
+    def tag(self):
+        return "%s#%s" % (self.u["name"], self.u["id"]) if self.u else ""
+
+    def status(self):
+        if not self.on:
+            return {"login": False}
+        st = {"login": True, "set_up": bool(self.u), "owner_pc": bool(self.owner_id)}
+        if self.u:
+            st.update(name=self.u["name"], id=self.u["id"])
+        elif self.owner_id:
+            st["id"] = self.owner_id
+        return st
+
+    def new_session(self, dev):
+        sid = secrets.token_urlsafe(32)
+        now = self.clock()
+        ss = self.u.setdefault("sessions", {})
+        for k in [k for k, v in ss.items() if v.get("exp", 0) < now]:
+            del ss[k]
+        ss[sid_key(sid)] = {"exp": now + SESSION_DAYS * 86400, "dev": str(dev or "?")[:60], "at": int(now)}
+        return sid
+
+    def locked(self):
+        left = (self.u or {}).get("lock_until", 0) - self.clock()
+        return int(left + 0.999) if left > 0 else 0
+
+    def failed(self):
+        self.u["fails"] = self.u.get("fails", 0) + 1
+        if self.u["fails"] >= LOCK_AFTER:
+            n = self.u.get("lock_n", 0)
+            self.u["lock_until"] = self.clock() + min(LOCK_BASE * 2 ** n, LOCK_MAX)
+            self.u["lock_n"], self.u["fails"] = n + 1, 0
+        self.save()
+
+    def lock_msg(self):
+        s = self.locked()
+        return "Too many tries - wait %s." % ("%d seconds" % s if s < 120 else "%d minutes" % ((s + 59) // 60))
+
+    @staticmethod
+    def check_new(name, pw):
+        name = " ".join(str(name or "").split())
+        if not 1 <= len(name) <= 20 or any(ch not in NAME_OK for ch in name):
+            return None, "Pick a username of 1-20 letters, numbers, spaces, _ . or -"
+        if len(str(pw or "")) < 8:
+            return None, "Pick a password of at least 8 characters"
+        return name, None
+
+    def setup(self, name, pw, code, dev):
+        with self.lock:
+            if not self.on:
+                return "refused", "Login is off on this PC", None
+            if self.u:
+                return "refused", "This Call desk already has an account - log in instead", None
+            name, err = self.check_new(name, pw)
+            if err:
+                return "refused", err, None
+            i = self.owner_id or check_invite(self.here, code)
+            if not i:
+                return "refused", "That invite code isn't valid - copy the whole code you were sent", None
+            salt = secrets.token_bytes(16)
+            self.u = {"id": i, "name": name, "owner": bool(self.owner_id), "salt": b64u(salt),
+                      "hash": b64u(pw_hash(pw, salt)), "created": int(self.clock()), "sessions": {}}
+            sid = self.new_session(dev)
+            self.save()
+            return "confirmed", "Welcome, %s" % self.tag(), sid
+
+    def login(self, name, pw, dev):
+        with self.lock:
+            if not self.u:
+                return "refused", "No account yet - set one up first", None
+            if self.locked():
+                return "refused", self.lock_msg(), None
+            good = " ".join(str(name or "").split()).lstrip("#").lower() in (
+                self.u["name"].lower(), self.tag().lower(), self.u["id"])
+            good = secrets.compare_digest(pw_hash(pw or "", unb64u(self.u["salt"])), unb64u(self.u["hash"])) and good
+            if not good:
+                self.failed()
+                return "refused", self.lock_msg() if self.locked() else "Wrong username or password", None
+            self.u["fails"], self.u["lock_n"] = 0, 0
+            sid = self.new_session(dev)
+            self.save()
+            return "confirmed", "Welcome back, %s" % self.tag(), sid
+
+    def reset(self, code, pw, dev):
+        with self.lock:
+            if not self.u:
+                return "refused", "No account yet - set one up first", None
+            if self.locked():
+                return "refused", self.lock_msg(), None
+            _, err = self.check_new(self.u["name"], pw)
+            if err:
+                return "refused", err, None
+            if check_invite(self.here, code) != self.u["id"]:
+                self.failed()
+                return "refused", "That code isn't the invite code for #%s" % self.u["id"], None
+            salt = secrets.token_bytes(16)
+            self.u.update(salt=b64u(salt), hash=b64u(pw_hash(pw, salt)), sessions={}, fails=0, lock_n=0, lock_until=0)
+            sid = self.new_session(dev)
+            self.save()
+            return "confirmed", "Password changed - every other device is signed out", sid
+
+    def ok(self, sid):
+        if not self.on:
+            return True
+        if not self.u or not sid:
+            return False
+        s = self.u.get("sessions", {}).get(sid_key(sid))
+        return bool(s) and s.get("exp", 0) > self.clock()
+
+    def logout(self, sid, everywhere=False):
+        with self.lock:
+            if not self.ok(sid):
+                return "refused", "Not signed in"
+            if everywhere:
+                self.u["sessions"] = {}
+            else:
+                self.u.get("sessions", {}).pop(sid_key(sid), None)
+            self.save()
+            return "confirmed", "Signed out of every device" if everywhere else "Signed out"
+
+    def me(self):
+        now = self.clock()
+        ss = [v for v in self.u.get("sessions", {}).values() if v.get("exp", 0) > now]
+        return {"name": self.u["name"], "id": self.u["id"], "tag": self.tag(), "owner": bool(self.u.get("owner")),
+                "devices": len(ss)}
+
+    def invites(self):
+        d = read_json(os.path.join(self.here, INVITES), None) or {"next": 2, "made": []}
+        return d
+
+    def invite(self, note, num=None):
+        """Owner only: a new number (or a fresh code for one already handed out)."""
+        with self.lock:
+            if not (self.u and self.u.get("owner") and self.owner_id):
+                return "refused", "Only the owner's PC makes invite codes", None
+            d = self.invites()
+            if num not in (None, ""):
+                i = norm_id(num)
+                if not i or int(i) >= int(d["next"]) or i == self.owner_id:
+                    return "refused", "Reissue only a number already handed out", None
+            else:
+                i = norm_id(d["next"])
+                d["next"] = int(d["next"]) + 1
+            code = make_invite(self.here, i)
+            old = next((m.get("note") for m in d["made"] if m.get("id") == i), "")
+            d["made"] = [m for m in d["made"] if m.get("id") != i] + [
+                {"id": i, "note": str(note or old or "")[:40], "at": int(self.clock())}]
+            with open(os.path.join(self.here, INVITES), "w") as f:
+                json.dump(d, f, indent=1)
+            return "confirmed", "#%s" % i, code
+
+
+def device_name(headers):
+    ua = headers.get("User-Agent") or ""
+    return next((w for w in ("iPhone", "iPad", "Android", "Windows", "Macintosh", "Linux") if w in ua), "browser")
+
+
+def make_handler(here, ex, scalper, tok, say=print, auth=None):
+    auth = auth or Auth(here)
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def authed(self, q):
+            got = self.headers.get("X-Token") or (q.get("t") or [""])[0]
+            return secrets.compare_digest(str(got), tok)
+
+        def sid(self, q):
+            return self.headers.get("X-Session") or (q.get("s") or [""])[0]
+
+        def signed_in(self, q):
+            return auth.ok(self.sid(q))
+
+        def updater(self):
+            """The Call desk's updater (updater.py) - on a tester's desk only (it has version.json)."""
+            if not os.path.exists(os.path.join(here, "version.json")):
+                return None
+            try:
+                import updater
+                return updater.Updater(here)
+            except Exception:
+                return None
+
+        def auth_get(self, path, q):
+            if path == "/api/auth/status":
+                return self.send(200, json.dumps(dict(auth.status(), signed_in=auth.on and self.signed_in(q))))
+            if not (auth.on and self.signed_in(q)):
+                return self.send(401, json.dumps({"error": "login", "login": True}))
+            if path == "/api/auth/me":
+                return self.send(200, json.dumps(auth.me()))
+            if path == "/api/auth/invites" and auth.u.get("owner"):
+                return self.send(200, json.dumps(auth.invites()))
+            return self.send(404, json.dumps({"error": "no such api"}))
+
+        def auth_post(self, path, q, body):
+            dev = device_name(self.headers)
+            if path in ("/api/auth/setup", "/api/auth/login", "/api/auth/reset"):
+                if path == "/api/auth/setup":
+                    st, msg, sid = auth.setup(body.get("name"), body.get("pw"), body.get("code"), dev)
+                elif path == "/api/auth/login":
+                    st, msg, sid = auth.login(body.get("name"), body.get("pw"), dev)
+                else:
+                    st, msg, sid = auth.reset(body.get("code"), body.get("pw"), dev)
+                say("  %s login %s from %s: %s" % (time.strftime("%H:%M:%S"), path.rsplit("/", 1)[1],
+                                                   cmd_source(self.headers, self.client_address), st))
+                return self.send(200, json.dumps({"status": st, "msg": msg, "session": sid,
+                                                  "me": auth.me() if sid else None}))
+            if path == "/api/auth/logout":
+                st, msg = auth.logout(self.sid(q), bool(body.get("all")))
+                return self.send(200, json.dumps({"status": st, "msg": msg}))
+            if path == "/api/auth/invite":
+                if not self.signed_in(q):
+                    return self.send(401, json.dumps({"error": "login", "login": True}))
+                st, msg, code = auth.invite(body.get("note"), body.get("num"))
+                if st == "confirmed":
+                    say("  %s invite code made for %s (%s)" % (time.strftime("%H:%M:%S"), msg, str(body.get("note"))[:40]))
+                return self.send(200, json.dumps({"status": st, "msg": msg, "code": code}))
+            return self.send(404, json.dumps({"error": "no such api"}))
+
+        def send(self, code, body, ctype="application/json", extra=None):
+            b = body if isinstance(body, bytes) else body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(b)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            if u.path.startswith("/api/"):
+                if not self.authed(q):
+                    return self.send(401, json.dumps({"error": "bad token"}))
+                if u.path.startswith("/api/auth/"):
+                    return self.auth_get(u.path, q)
+                if not self.signed_in(q):
+                    return self.send(401, json.dumps({"error": "login", "login": True}))
+                coin = coin_of((q.get("coin") or ["BTC"])[0])
+                if u.path == "/api/update":                # 12-09: Settings -> Updates
+                    up = self.updater()
+                    return self.send(200, json.dumps(up.status())) if up else self.send(404, json.dumps({"error": "no updater"}))
+                if u.path == "/api/history":         # the scalp chart's hour, fetched once
+                    want(coin)
+                    return self.send(200, json.dumps({"coin": coin, "trail": history(here, coin)}))
+                if u.path == "/api/state":
+                    return self.send(200, json.dumps(build_state(here, ex, scalper, coin=coin)))
+                if u.path == "/api/multi":            # 12-05: the Charts page - every coin at once
+                    return self.send(200, json.dumps(multi_state(ex, time.time(), q.get("full") == ["1"])))
+                if u.path == "/api/stream":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    try:
+                        # 12-05: the whole screen once a second, and in between the prices (and the open
+                        # scalp's numbers) every PX_SECS - an "event: px" the older screens ignore
+                        full_at, last = 0.0, None
+                        for _ in range(int(3600 / PX_SECS)):    # an hour, then the app reconnects
+                            t0 = time.time()
+                            if t0 - full_at >= STREAM_SECS - 0.02:
+                                full_at = t0
+                                b = "data: %s\n\n" % json.dumps(build_state(here, ex, scalper, coin=coin))
+                            else:
+                                q_ = px_state(ex, scalper, coin, t0)
+                                key = json.dumps([q_["yes_bid"], q_["yes_ask"], q_["scalp"]])
+                                b = None if key == last else "event: px\ndata: %s\n\n" % json.dumps(q_)
+                                last = key
+                            if b:
+                                self.wfile.write(b.encode())
+                                self.wfile.flush()
+                            time.sleep(pace(t0, time.time(), PX_SECS))
+                    except Exception:
+                        pass
+                    self.close_connection = True
+                    return
+                return self.send(404, json.dumps({"error": "no such api"}))
+            path = u.path if u.path not in ("", "/") else "/index.html"
+            f = os.path.normpath(os.path.join(APP_DIR_OF(here), path.lstrip("/")))
+            if not f.startswith(APP_DIR_OF(here)) or not os.path.isfile(f):
+                return self.send(404, "not found", "text/plain")
+            with open(f, "rb") as fh:
+                b = fh.read()
+            return self.send(200, b, TYPES.get(os.path.splitext(f)[1], "application/octet-stream"))
+
+        def do_POST(self):
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            if not self.authed(q):
+                return self.send(401, json.dumps({"error": "bad token"}))
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            except Exception:
+                return self.send(400, json.dumps({"error": "bad body"}))
+            if not isinstance(body, dict):
+                return self.send(400, json.dumps({"error": "bad body"}))
+            if u.path.startswith("/api/auth/"):
+                return self.auth_post(u.path, q, body)
+            if not self.signed_in(q):
+                return self.send(401, json.dumps({"error": "login", "login": True}))
+            if u.path == "/api/cmd":
+                # 12-05 20:32 the owner: "I didn't place a call bet and now I'm in for $75" - every command
+                # is now logged with WHO sent it (the Tailscale login / device, the browser) so a trade can
+                # always be traced to the device that sent it
+                who = (auth.tag() + " " if auth.on else "") + cmd_source(self.headers, self.client_address)
+                st, msgs = send_cmd(here, body.get("text"))
+                say("  %s APP COMMAND %r from %s -> %s" % (time.strftime("%H:%M:%S"), str(body.get("text"))[:80], who, st))
+                try:
+                    with open(os.path.join(here, "app_commands.csv"), "a", encoding="utf-8") as f:
+                        f.write("%s,%s,%s,%s\n" % (datetime.now(timezone.utc).isoformat(), json.dumps(str(body.get("text"))[:120]),
+                                                  json.dumps(who), st))
+                except OSError:
+                    pass
+                return self.send(200, json.dumps({"status": st, "msgs": msgs}))
+            if u.path == "/api/update":
+                up = self.updater()
+                if not up:
+                    return self.send(404, json.dumps({"error": "no updater"}))
+                a = body.get("action")
+                st, msg = up.set_auto(bool(body.get("on"))) if a == "auto" else up.request(a)
+                say("  %s update %s from the app: %s" % (time.strftime("%H:%M:%S"), a, st))
+                return self.send(200, json.dumps({"status": st, "msg": msg, "update": up.status()}))
+            if u.path == "/api/feedback":
+                st, msg = fb_submit(here, body)
+                if st == "confirmed":
+                    say("  %s feedback from the phone (%s)" % (time.strftime("%H:%M:%S"), str(body.get("kind") or "note")))
+                return self.send(200, json.dumps({"status": st, "msg": msg}))
+            if u.path == "/api/reversal":
+                st, msgs = set_reversal(here, bool(body.get("on")))
+                if st == "confirmed":
+                    say("  %s reversal bet from the phone: %s" % (time.strftime("%H:%M:%S"), "; ".join(msgs)))
+                return self.send(200, json.dumps({"status": st, "msgs": msgs}))
+            if u.path == "/api/settings":
+                st, msgs = write_settings(os.path.join(here, "config.json"), body.get("changes"))
+                if st == "confirmed":
+                    say("  %s settings from the phone: %s" % (time.strftime("%H:%M:%S"), "; ".join(msgs)))
+                return self.send(200, json.dumps({"status": st, "msgs": msgs}))
+            if u.path == "/api/scalp":
+                a = body.get("action")
+                if a == "start":
+                    st, msg = scalper.start(body.get("side"), body.get("dollars"), body.get("coin"))
+                elif a == "beat":
+                    st, msg = ("confirmed", "") if scalper.beat() else ("refused", "No scalp open")
+                elif a == "stop":
+                    st, msg = scalper.stop("release", body.get("sent"))
+                elif a == "double":
+                    st, msg = scalper.double()
+                else:
+                    st, msg = "refused", "unknown scalp action"
+                return self.send(200, json.dumps({"status": st, "msg": msg}))
+            return self.send(404, json.dumps({"error": "no such api"}))
+    return H
+
+
+def APP_DIR_OF(here):
+    return os.path.join(here, "app")
+
+
+def make_ex():
+    """The exchange calls. Another bot supplies app_adapter.py with make_ex() returning an object
+    with ticker(close), book(ticker), strike(ticker), buy(...), sell(...) - see Ex. The owner's bot
+    uses its own kalshi_trade / martingale."""
+    try:
+        import app_adapter
+        return app_adapter.make_ex()
+    except ImportError:
+        import kalshi_trade as kt
+        import martingale as mg
+        return Ex(kt, mg, kt.load_key())
+
+
+def serve(here=HERE, say=print, cfg_reader=None):
+    """Run the server and the scalp dead-man until the process ends (a thread in martingale.py,
+    or on its own: python app_server.py)."""
+    cfgp = os.path.join(here, "config.json")
+    cfg = cfg_reader or (lambda: read_json(cfgp, {}) or {})
+    c = dict(DEFAULTS, **{k: v for k, v in cfg().items() if k in DEFAULTS})
+    ex = FastEx(make_ex(), ws_dir=os.path.join(here, "ws_data"))
+    sc = Scalper(ex, here, cfg, say=say)
+    tok = token(here)
+    auth = Auth(here)
+    srv = ThreadingHTTPServer((c["APP_BIND"], int(c["APP_PORT"])), make_handler(here, ex, sc, tok, say, auth))
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True, name="app_http").start()
+    threading.Thread(target=share_loop, args=(here, cfg, say), daemon=True, name="app_share").start()
+    threading.Thread(target=h24_loop, kwargs={"say": say}, daemon=True, name="app_h24").start()
+    threading.Thread(target=live_loop, args=(ex,), kwargs={"say": say}, daemon=True, name="app_live").start()
+    threading.Thread(target=balance_loop, args=(ex,), kwargs={"say": say}, daemon=True, name="app_balance").start()
+    threading.Thread(target=feedback_loop, args=(here,), kwargs={"say": say}, daemon=True, name="app_feedback").start()
+    say("  phone app server on http://%s:%d (open it through Tailscale; token in %s)" % (
+        c["APP_BIND"], int(c["APP_PORT"]), APP_CFG))
+    say("  login: %s" % ("on - %s" % (auth.tag() or "no account yet") if auth.on else "off (no owner.json / owner_pub.txt)"))
+    while True:
+        try:
+            sc.watchdog()
+        except Exception as e:
+            say("  scalp dead-man error: %s" % str(e)[:100])
+        time.sleep(0.25)
+
+
+# ---------------------------------------------------------------- self-test
+def selftest():
+    import tempfile
+    import hashlib
+    import urllib.request
+    ok = [0, 0]
+
+    def check(name, cond):
+        ok[0 if cond else 1] += 1
+        print("  %s %s" % ("PASS" if cond else "FAIL", name))
+
+    class Fake:
+        def __init__(self):
+            self.yb, self.ya = 0.48, 0.50
+            self.buys, self.sells = [], []
+            self.fill_buy, self.fill_sell = None, None
+
+        def ticker(self, close):
+            return "T%d" % close
+
+        def book(self, t):
+            return self.yb, self.ya
+
+        def strike(self, t):
+            return 60000.0
+
+        def buy(self, t, side, n, ref, cross):
+            self.buys.append((t, side, n, round(ref, 2), round(cross, 2)))
+            return n if self.fill_buy is None else min(n, self.fill_buy)
+
+        def sell(self, t, side, n, ref, cross):
+            self.sells.append((t, side, n, round(ref, 2), round(cross, 2)))
+            g = n if self.fill_sell is None else min(n, self.fill_sell)
+            if self.fill_sell is not None:
+                self.fill_sell -= g
+            return g
+
+    d = tempfile.mkdtemp()
+    T = [1796250000.0 + 300]                              # 5 min into a window
+    cfg = {"SCALP_ENABLED": True, "SCALP_MAX_DOLLARS": 5}
+    fx = Fake()
+    sc = Scalper(fx, d, lambda: cfg, clock=lambda: T[0], sleep=lambda s: None, say=lambda *a: None)
+
+    check("contracts: $5 at 50c = 9 (fee included)", contracts(0.50, 5) == 9 and 9 * 0.5 + kfee(9, 0.5) <= 5)
+    st, msg = sc.start("UP", 5)
+    check("start UP $5: bought 9 at the 50c ask, crossing up to 2c", st == "confirmed"
+          and fx.buys[-1] == ("T%d" % window_close(T[0]), "YES", 9, 0.50, 0.02) and sc.pos["n"] == 9)
+    check("... a second start while one is open -> refused", sc.start("DOWN", 5)[0] == "refused")
+    fx.yb, fx.ya = 0.55, 0.57
+    v = sc.view()["open"]
+    check("view: live bid 55c, break-even and P&L now", v["bid"] == 0.55 and v["break_even"] and
+          v["now_pnl"] == round(9 * 0.55 - kfee(9, 0.55) - sc.pos["cost"], 2))
+    # 12-07 11:44: a decided market - nobody sells our side's opposite, the book reads (0, 0)
+    keep_book = (fx.yb, fx.ya)
+    fx.yb, fx.ya = 0.0, 0.0
+    fx.book_any = lambda t: (0.0, 1.0)              # no YES bids, no NO bids... YES holder: bid 0
+    v = sc.view()["open"]
+    check("one-sided book: UP holder's bid reads 0c, P&L the whole cost lost (not a win)",
+          v["bid"] == 0.0 and v["now_pnl"] == round(-sc.pos["cost"], 2))
+    sc.pos["side"] = "NO"
+    fx.book_any = lambda t: (0.99, 1.0)             # UP decided: YES bid 99c, nobody bids DOWN
+    sc._one = None
+    v = sc.view()["open"]
+    check("one-sided book (the 11:44 case): DOWN holder's bid 0c, not 100c", v["bid"] == 0.0 and v["now_pnl"] < 0)
+    sc.pos["side"] = "YES"
+    sc._one = None
+    fx.book_any = lambda t: (0.99, 1.0)
+    v = sc.view()["open"]
+    check("... and an UP holder in the same market sees the 99c bid", v["bid"] == 0.99 and v["now_pnl"] > 0)
+    def boom(t):
+        raise RuntimeError("down")
+    fx.book_any = boom
+    sc._one = None
+    check("book unreadable -> no bid shown (never a made-up one)", sc.view()["open"]["bid"] is None)
+    fx.yb, fx.ya = keep_book
+    sc._one = None
+    T[0] += 1.0
+    sc.beat()
+    T[0] += 1.0
+    check("beats keep it open (no dead-man at 1 s)", sc.watchdog() is None and sc.pos)
+    st, msg = sc.stop()
+    want = round(9 * 0.55 - kfee(9, 0.55) - (9 * 0.50 + kfee(9, 0.50)), 2)
+    check("release: sold all 9 at the 55c bid -> $%+.2f" % want, st == "confirmed"
+          and fx.sells[-1][1:] == ("YES", 9, 0.55, 0.10) and sc.pos is None and sc.last["pnl"] == want)
+    check("... and says how long it took (Kalshi's part, the PC's total)", "Kalshi 0.0" in msg and "PC total" in msg)
+    import csv
+    rows = list(csv.DictReader(open(os.path.join(d, SCALP_LOG))))
+    check("... logged in scalp_app_log.csv", len(rows) == 1 and rows[0]["pnl"] == "%.2f" % want
+          and rows[0]["sold"] == "9" and rows[0]["how"] == "release")
+    # DOWN, then the phone goes quiet -> dead-man sells
+    fx.yb, fx.ya = 0.40, 0.42                              # NO ask = 60c, NO bid = 58c
+    st, msg = sc.start("DOWN", 5)
+    check("start DOWN $5: buys NO at its 60c ask (= 1 - YES bid)", st == "confirmed"
+          and fx.buys[-1][1:4] == ("NO", contracts(0.60, 5), 0.60))
+    T[0] += 1.5
+    check("1.5 s without a beat: still open", sc.watchdog() is None and sc.pos)
+    T[0] += 1.0
+    check("2.5 s without a beat: still open (12-04: the cut-off is 4 s now)", sc.watchdog() is None and sc.pos)
+    T[0] += 1.6
+    r = sc.watchdog()
+    rowdm = list(csv.DictReader(open(os.path.join(d, SCALP_LOG))))[-1]
+    check("4.1 s: the dead-man says why in the log (no check-in for 4.1 s, 0 check-ins)",
+          "no check-in from the phone for 4.1 s (0 check-ins" in rowdm["note"])
+    check("4.1 s without a beat: the DEAD-MAN sells it all at the 58c NO bid", r and r[0] == "confirmed"
+          and fx.sells[-1][1:4] == ("NO", contracts(0.60, 5), 0.58) and sc.pos is None and sc.last["how"] == "dead-man")
+    # nothing sells at first (12-03 17:10: "We definitely want it to cash out right away")
+    fx.yb, fx.ya = 0.48, 0.50
+    sc.start("UP", 5)
+    fx.fill_sell = 0
+    ns = len(fx.sells)
+    st, msg = sc.stop()
+    crosses = [x[4] for x in fx.sells[ns:]]
+    check("release, no fill -> SELLING (not riding): 3 tries, each willing to go 10c under the bid %s" % crosses,
+          st == "selling" and sc.pos and sc.pos["selling"] and sc.pos["n"] == 9 and crosses == [0.10, 0.10, 0.10])
+    T[0] += 0.5
+    check("... not tried again within the second", sc.watchdog() is None and len(fx.sells) == ns + 3)
+    fx.fill_sell = None
+    T[0] += 0.6
+    r = sc.watchdog()
+    check("... a second later it tries again and sells all 9",
+          r and r[0] == "confirmed" and fx.sells[-1][4] == 0.10 and sc.pos is None and sc.last["sold"] == 9)
+    fx.fill_sell = 4
+    sc.start("UP", 5)
+    st, msg = sc.stop()
+    c9 = 9 * 0.50 + kfee(9, 0.50)
+    check("only 4 of 9 sell -> PARTLY SOLD, still selling the other 5; P&L counts only the 4 sold's share",
+          st == "partly_sold" and sc.last["sold"] == 4 and sc.last["left"] == 5 and sc.pos["n"] == 5
+          and sc.last["pnl"] == round(4 * 0.48 - kfee(4, 0.48) - c9 * 4 / 9, 2) and "still selling" in msg)
+    fx.fill_sell = None
+    T[0] += 1.1
+    r = sc.watchdog()
+    check("... and the other 5 go a second later", r and r[0] == "confirmed" and sc.pos is None and sc.last["sold"] == 5)
+    # nothing sells and the window ends: it rides
+    fx.fill_sell = 0
+    sc.start("UP", 5)
+    sc.stop()
+    T[0] = window_close(T[0]) - 4
+    r = sc.watchdog()
+    check("still no buyers with under 5 s left -> stops trying: NOT SOLD, rides to settlement",
+          r and r[0] == "not_sold" and sc.pos is None and sc.last["left"] == 9)
+    T[0] = window_close(T[0]) + 300
+    fx.fill_sell = None
+    # refusals
+    cfg["SCALP_ENABLED"] = False
+    check("SCALP_ENABLED off -> refused", sc.start("UP", 5)[0] == "refused" and not sc.pos)
+    cfg["SCALP_ENABLED"] = True
+    check("over SCALP_MAX_DOLLARS -> refused", sc.start("UP", 6)[0] == "refused")
+    check("UP/DOWN only", sc.start("SIDEWAYS", 5)[0] == "refused")
+    T[0] = window_close(T[0]) - 10
+    check("under 20 s left in the window -> refused", sc.start("UP", 5)[0] == "refused" and not fx.sells[-1:] == [])
+    T[0] -= 600
+    fx.yb, fx.ya = None, None
+    check("no market -> refused, nothing bought", sc.start("UP", 5)[0] == "refused")
+    fx.yb, fx.ya = 0.48, 0.50
+    fx.fill_buy = 0
+    check("buy gets no fill -> refused, nothing open", sc.start("UP", 5)[0] == "refused" and not sc.pos)
+    fx.fill_buy = None
+    # restart with a scalp open -> the dead-man sells it at once
+    sc.start("UP", 5)
+    sc2 = Scalper(fx, d, lambda: cfg, clock=lambda: T[0], sleep=lambda s: None, say=lambda *a: None)
+    r = sc2.watchdog()
+    check("restarted with a scalp open: it is remembered and the dead-man sells it", r and r[0] == "confirmed"
+          and sc2.pos is None)
+
+    # commands through call_app.json
+    def answer_soon():
+        time.sleep(0.3)
+        c = json.load(open(os.path.join(d, CMD)))
+        with open(os.path.join(d, CMD_STATUS), "w") as f:
+            json.dump({"id": c["id"], "status": "confirmed", "msgs": ["CALL taken: " + c["text"]]}, f)
+    threading.Thread(target=answer_soon).start()
+    st, msgs = send_cmd(d, "CALL UP 0.45 $10.00 TP0.80", wait=3)
+    check("command -> call_app.json, the bot's answer comes back", st == "confirmed" and "TP0.80" in msgs[0])
+    check("not an app command -> refused without writing", send_cmd(d, "rm -rf /", wait=1)[0] == "refused")
+    check("no answer in time -> no_answer", send_cmd(d, "CALL CANCEL", wait=0.5)[0] == "no_answer")
+
+    # the HTTP server: token, state, files, path escape
+    os.makedirs(os.path.join(d, "app"), exist_ok=True)
+    with open(os.path.join(d, "app", "index.html"), "w") as f:
+        f.write("<html>app</html>")
+    with open(os.path.join(d, "secret.txt"), "w") as f:
+        f.write("no")
+    with open(os.path.join(d, "config.json"), "w") as f:
+        json.dump({"TP_ENABLED": True, "TP_REVERSE_PCT": 0, "REVERSAL_ENABLED": True, "CALL_MAX_DOLLARS": 30}, f)
+    tok = token(d)
+    check("token: made once, kept in app_config.json", len(tok) > 20 and token(d) == tok)
+    T[0] = 1796250000.0 + 300
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(d, fx, sc, tok))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % srv.server_address[1]
+
+    def get(path, t=None):
+        rq = urllib.request.Request(base + path, headers={"X-Token": t} if t else {})
+        try:
+            with urllib.request.urlopen(rq, timeout=5) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+    check("app page served without a token (it holds no data)", get("/")[0] == 200 and b"app" in get("/")[1])
+    check("API without the token -> 401", get("/api/state")[0] == 401 and get("/api/state", "wrong")[0] == 401)
+    code, b = get("/api/state", tok)
+    s = json.loads(b)
+    check("API with the token -> state: window, book, strike, toggles, limits, scalp",
+          code == 200 and s["yes_bid"] == 0.48 and s["strike"] == 60000.0 and s["insurance"] is True
+          and s["reversals"] is False and s["limits"]["window"] == 30 and "scalp" in s)
+    check("no escaping the app folder", get("/../secret.txt")[0] == 404 and get("/%2e%2e/secret.txt")[0] == 404)
+
+    def post(path, body, t=tok):
+        rq = urllib.request.Request(base + path, data=json.dumps(body).encode(), method="POST",
+                                    headers={"X-Token": t, "Content-Type": "application/json"} if t else {})
+        try:
+            with urllib.request.urlopen(rq, timeout=5) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, None
+    check("settings without the token -> 401, config untouched", post("/api/settings", {"changes": {"CALL_MAX_DOLLARS": 5}},
+          t="wrong")[0] == 401 and json.load(open(os.path.join(d, "config.json")))["CALL_MAX_DOLLARS"] == 30)
+    code, r = post("/api/settings", {"changes": {"CALL_MAX_DOLLARS": 40, "TP_ENABLED": False}})
+    c = json.load(open(os.path.join(d, "config.json")))
+    check("settings from the phone -> config.json changed, CONFIRMED with what changed",
+          code == 200 and r["status"] == "confirmed" and c["CALL_MAX_DOLLARS"] == 40 and c["TP_ENABLED"] is False
+          and any("$30 -> $40" in m for m in r["msgs"]))
+    s = json.loads(get("/api/state", tok)[1])
+    check("state carries the settings this config has (absent reversal-switch keys left out)",
+          s["settings"]["CALL_MAX_DOLLARS"]["v"] == 40 and "REVSW_LIVE_BTC" not in s["settings"]
+          and s["settings"]["SCALP_MAX_DOLLARS"]["v"] == 5.0)
+    srv.shutdown()
+
+    # settings: only that value changes, in place
+    cp = os.path.join(d, "cfg_t.json")
+    raw = ('{\r\n  // not json5, just spacing\r\n  "CALL_ENABLED": true,\r\n  "CALL_MAX_DOLLARS": 30,\r\n'
+           '  "CALL_MAX_ORDER_DOLLARS": 10,\r\n  "MG_CALL_MAX_DOLLARS": 7,\r\n  "TP_ENABLED": true,\r\n'
+           '  "TP_PRICE": 0.92,\r\n  "TP_TRAIL": 0.07,\r\n  "TP_REVERSE_PCT": 0.2,\r\n'
+           '  "TP_REVERSE_MAX": 25.0,\r\n  "REVERSAL_SLOTS": ["19:15", "19:30"],\r\n  "REVERSAL_ENABLED": false\r\n}')
+    raw = raw.replace('  // not json5, just spacing\r\n', '')
+    with open(cp, "w", newline="") as f:
+        f.write(raw)
+    st_, m_ = write_settings(cp, {"TP_PRICE": 0.9, "TP_ENABLED": False, "TP_REVERSE_PCT": "0.3"})
+    after = open(cp, newline="").read()
+    check("write_settings: only those three values change - every other byte (CRLF, lists, look-alike keys) the same",
+          st_ == "confirmed" and after == raw.replace('"TP_PRICE": 0.92', '"TP_PRICE": 0.9')
+          .replace('"TP_ENABLED": true', '"TP_ENABLED": false')
+          .replace('"TP_REVERSE_PCT": 0.2', '"TP_REVERSE_PCT": 0.3'))
+    check("... and says what changed in words: 92c -> 90c, ON -> OFF, 20% -> 30%",
+          "Insurance arms at: 92c -> 90c" in m_ and "Insurance: ON -> OFF" in m_ and "Reversal bet: 20% -> 30%" in m_)
+    for bad, why in [({"CALL_MAX_DOLLARS": 5000}, "between"), ({"TP_TRAIL": 0.5}, "between"),
+                     ({"TP_ENABLED": "yes"}, "on or off"), ({"CALL_MAX_DOLLARS": "x"}, "number"),
+                     ({"API_KEY": 1}, "can't be changed"), ({"CALL_MAX_ORDER_DOLLARS": 50}, "over Max $ per window"),
+                     ({"TP_LADDER_PCT": 0.1}, "isn't in this bot's"), ({}, "nothing"),
+                     ({"REVERSAL_ENABLED": True}, "can't be changed"), ({"REVSW_LIVE_XRP": True}, "can't be changed"),
+                     ({"CALL_MAX_DOLLARS": 20, "TP_PRICE": 2}, "between")]:
+        st_, m_ = write_settings(cp, bad)
+        if not (st_ == "refused" and why in m_[0] and open(cp, newline="").read() == after):
+            check("refused, nothing written: %s (%s)" % (bad, m_), False)
+            break
+    else:
+        check("refused with nothing written: out of range, not on/off, not a number, an unknown key, "
+              "order over window, a key this bot lacks, an empty request, one bad value among good ones, "
+              "the morning / XRP reversal switches (not part of the app)", True)
+    # the REVERSALS button = the reversal bet after Insurance (12-03 13:45)
+    rd = tempfile.mkdtemp()
+    with open(os.path.join(rd, "config.json"), "w", newline="") as f:
+        f.write('{\r\n  "TP_REVERSE_PCT": 0.25,\r\n  "REVERSAL_ENABLED": true\r\n}')
+    r1 = set_reversal(rd, False)
+    c1 = read_json(os.path.join(rd, "config.json"))
+    check("REVERSALS OFF -> TP_REVERSE_PCT 0, remembers 25%, the morning reversal untouched",
+          r1[0] == "confirmed" and c1["TP_REVERSE_PCT"] == 0 and read_json(os.path.join(rd, REV_MEM))["pct"] == 0.25
+          and c1["REVERSAL_ENABLED"] is True)
+    r2 = set_reversal(rd, True)
+    check("REVERSALS ON -> back to the remembered 25%", r2[0] == "confirmed"
+          and read_json(os.path.join(rd, "config.json"))["TP_REVERSE_PCT"] == 0.25 and "25%" in r2[1][0])
+    os.remove(os.path.join(rd, REV_MEM)); set_reversal(rd, False); os.remove(os.path.join(rd, REV_MEM))
+    check("nothing remembered -> ON puts 20%", set_reversal(rd, True)[0] == "confirmed"
+          and read_json(os.path.join(rd, "config.json"))["TP_REVERSE_PCT"] == 0.2)
+    check("state: reversals = the reversal bet (on while TP_REVERSE_PCT > 0), not the morning switches",
+          build_state(rd, fx, None)["reversals"] is True)
+    set_reversal(rd, False)
+    check("... off after OFF, even with REVERSAL_ENABLED true", build_state(rd, fx, None)["reversals"] is False)
+    with open(os.path.join(rd, "config.json"), "w") as f:
+        json.dump({"REVERSAL_ENABLED": True}, f)
+    check("a bot without a reversal bet -> refused, and no reversals button state",
+          set_reversal(rd, True)[0] == "refused" and build_state(rd, fx, None)["reversals"] is None)
+    st_, m_ = write_settings(cp, {"CALL_MAX_DOLLARS": 35})
+    c = json.loads(open(cp, newline="").read())
+    check("a look-alike key (MG_CALL_MAX_DOLLARS) is never touched", st_ == "confirmed"
+          and c["CALL_MAX_DOLLARS"] == 35 and c["MG_CALL_MAX_DOLLARS"] == 7)
+    write_settings(cp, {"CALL_MAX_DOLLARS": 30})
+    after = open(cp, newline="").read()
+    st_, m_ = write_settings(cp, {"SCALP_ENABLED": True, "SCALP_MAX_DOLLARS": 3})
+    c = json.loads(open(cp, newline="").read())
+    check("scalp settings this config lacks are added (still CRLF, still valid)",
+          st_ == "confirmed" and c["SCALP_ENABLED"] is True and c["SCALP_MAX_DOLLARS"] == 3
+          and c["CALL_MAX_DOLLARS"] == 30 and "\r\n" in open(cp, newline="").read()
+          and "\n" not in open(cp, newline="").read().replace("\r\n", ""))
+
+    # the shared screen: publish (the owner) and follow (everyone else), with a fake GitHub
+    import base64
+    GH = {}                                           # path -> (bytes, sha)
+    calls = []
+
+    class Resp:
+        def __init__(self, status, body, etag=None):
+            self.status, self.body = status, body
+            self.headers = {"ETag": etag} if etag else {}
+
+        def read(self):
+            return self.body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def repo_sha():
+        return hashlib.sha1(repr(sorted((k, v[1]) for k, v in GH.items())).encode()).hexdigest()
+
+    def fake_open(rq, timeout=20):
+        import urllib.error
+        url = rq.full_url
+        if "/info/refs" in url:
+            calls.append(("GIT", url, rq.get_header("Authorization"), None))
+            if "nobody/nothing" in url:
+                raise urllib.error.HTTPError(url, 404, "nf", {}, None)
+            sha = repo_sha()
+            return Resp(200, ("001e# service=git-upload-pack\n0000" "00a1%s HEAD\x00multi_ack thin-pack\n"
+                              "003f%s refs/heads/main\n0000" % (sha, sha)).encode())
+        if url.startswith("https://raw.githubusercontent.com/"):
+            calls.append(("RAW", url, rq.get_header("Authorization"), None))
+            path = url.split("/", 6)[6]
+            if url.split("/")[5] != repo_sha() or path not in GH:
+                raise urllib.error.HTTPError(url, 404, "nf", {}, None)
+            return Resp(200, GH[path][0])
+        path = url.split("/contents/")[1]
+        calls.append((rq.get_method(), path, rq.get_header("Authorization"), rq.get_header("If-none-match")))
+        if rq.get_method() == "PUT":
+            assert rq.get_header("Authorization") == "Bearer github_pat_test"
+            b = json.loads(rq.data)
+            if path in GH and b.get("sha") != GH[path][1]:
+                raise urllib.error.HTTPError(rq.full_url, 409, "conflict", {}, None)
+            raw = base64.b64decode(b["content"])
+            GH[path] = (raw, blob_sha(raw))
+            return Resp(200, json.dumps({"content": {"sha": GH[path][1]}}).encode())
+        if path not in GH:
+            raise urllib.error.HTTPError(rq.full_url, 404, "nf", {}, None)
+        raw, sha = GH[path]
+        if rq.get_header("If-none-match") == '"%s"' % sha:
+            raise urllib.error.HTTPError(rq.full_url, 304, "not modified", {}, None)
+        return Resp(200, json.dumps({"sha": sha, "content": base64.b64encode(raw).decode()}).encode(), '"%s"' % sha)
+
+    own = tempfile.mkdtemp()
+    os.makedirs(os.path.join(own, "app"))
+    with open(os.path.join(own, "app", "index.html"), "w") as f:
+        f.write("<!DOCTYPE html><html>v1</html>")
+    with open(os.path.join(own, "app", "manifest.webmanifest"), "w") as f:
+        f.write("{}")
+    with open(os.path.join(own, GH_CFG), "w") as f:
+        json.dump({"user": "u", "repo": "r", "token": "PASTE_YOUR_TOKEN_HERE"}, f)
+    check("github_config.json still holding the placeholder -> not a publisher", gh_config(own) is None)
+    with open(os.path.join(own, GH_CFG), "w") as f:
+        json.dump({"user": "u", "repo": "r", "token": "github_pat_test"}, f)
+    gh = gh_config(own)
+    known = {}
+    n = publish_once(own, gh, known, opener=fake_open, say=lambda *a: None)
+    check("publish: both screen files pushed to app/ in the repo", n == 2 and GH["app/index.html"][0].endswith(b"v1</html>"))
+    calls.clear()
+    check("... nothing changed -> nothing pushed, GitHub not even asked",
+          publish_once(own, gh, known, opener=fake_open, say=lambda *a: None) == 0 and not calls)
+    with open(os.path.join(own, "app", "index.html"), "w") as f:
+        f.write("<!DOCTYPE html><html>v2</html>")
+    check("the screen changed -> just that file pushed", publish_once(own, gh, known, opener=fake_open,
+          say=lambda *a: None) == 1 and GH["app/index.html"][0].endswith(b"v2</html>"))
+    fol = tempfile.mkdtemp()
+    os.makedirs(os.path.join(fol, "app"))
+    with open(os.path.join(fol, "app", "index.html"), "w") as f:
+        f.write("<!DOCTYPE html><html>old</html>")
+    et = {}
+    check("follow: takes the new screen", fetch_once(fol, "u/r", et, opener=fake_open, say=lambda *a: None) >= 1
+          and open(os.path.join(fol, "app", "index.html")).read().endswith("v2</html>"))
+    calls.clear()
+    check("... asks again: same commit = ONE small git request, no downloads, nothing written",
+          fetch_once(fol, "u/r", et, opener=fake_open, say=lambda *a: None) == 0
+          and [c[0] for c in calls] == ["GIT"] and not any(c[2] for c in calls))
+    check("following never uses GitHub's API (60 unsigned requests an hour)",
+          "api.github.com" not in fetch_once.__code__.co_consts.__repr__())
+    check("git ref list parsed to the default branch's commit",
+          head_sha(b"001e# service=git-upload-pack\n0000" + b"00a1" + b"a" * 40 + b" HEAD\x00caps\n0000") == "a" * 40
+          and head_sha(b"0000") is None)
+    GH["app/index.html"] = (b"<!DOCTYPE html><html>v2b</html>", blob_sha(b"<!DOCTYPE html><html>v2b</html>"))
+    check("a new commit -> the new screen taken on the next check",
+          fetch_once(fol, "u/r", et, opener=fake_open, say=lambda *a: None) == 1
+          and open(os.path.join(fol, "app", "index.html")).read().endswith("v2b</html>"))
+    GH["app/index.html"] = (b"hacked", blob_sha(b"hacked"))
+    check("something that is not the app page -> refused, ours kept",
+          fetch_once(fol, "u/r", et, opener=fake_open, say=lambda *a: None) == 0
+          and open(os.path.join(fol, "app", "index.html")).read().endswith("v2b</html>"))
+    logs = []
+    FOLLOW["status"] = None
+    saved = GH.pop("app/index.html")
+    fetch_once(fol, "nobody/nothing", {}, opener=fake_open, say=logs.append)
+    check("follow failure is LOGGED with the reason (once), not silent",
+          len(logs) == 1 and "no shared screen" in logs[0])
+    fetch_once(fol, "nobody/nothing", {}, opener=fake_open, say=logs.append)
+    check("... and not logged again while it stays the same", len(logs) == 1)
+    GH["app/index.html"] = saved
+    check("screen checked every 5 s by default; APP_UI_POLL overrides, kept within 2-60 s",
+          poll_secs(lambda: {}) == 5 and poll_secs(lambda: {"APP_UI_POLL": 10}) == 10
+          and poll_secs(lambda: {"APP_UI_POLL": 0}) == 2 and poll_secs(lambda: {"APP_UI_POLL": "x"}) == 5
+          and poll_secs(lambda: None) == 5)
+    check("HTTPS context ready (falls back to the Mac's /etc/ssl/cert.pem when Python has none)",
+          ssl_context() is not None)
+    h1 = ui_hash(fol)
+    with open(os.path.join(fol, "app", "index.html"), "w") as f:
+        f.write("<!DOCTYPE html><html>v3</html>")
+    check("ui hash in the state changes when the screen does (the app reloads)", ui_hash(fol) != h1)
+
+    # 24-hour high / low (12-02 21:12)
+    check("parse_stats: Coinbase's stats -> high / low / last",
+          parse_stats({"open": "59000", "high": "60672.14", "low": "59150.26", "last": "59460.39"})
+          == {"high": 60672.14, "low": 59150.26, "last": 59460.39})
+    check("parse_stats: junk or low > high -> None", parse_stats({"high": "x"}) is None
+          and parse_stats({"high": "1", "low": "2"}) is None and parse_stats({}) is None)
+    H24.update(high=60672.14, low=59150.26, last=59460.39, at=time.time())
+    st = build_state(fol, fx, sc)
+    check("state carries the 24-hour numbers while fresh", st["h24"]["high"] == 60672.14)
+    H24["at"] = time.time() - 120
+    check("... and drops them when over a minute old (the screen falls back)", build_state(fol, fx, sc)["h24"] is None)
+
+    # 1-second updates (12-03)
+    class Count:
+        def __init__(self):
+            self.n = {"book": 0, "strike": 0}
+            self.sk = None
+
+        def ticker(self, close):
+            return "T%d" % close
+
+        def book(self, t):
+            self.n["book"] += 1
+            return 0.5, 0.52
+
+        def strike(self, t):
+            self.n["strike"] += 1
+            return self.sk
+
+        def buy(self, *a):
+            return 7
+    clk = [1000.0]
+    cx = Count()
+    f2 = FastEx(cx, clock=lambda: clk[0])
+    f2.book("T1"); f2.book("T1"); clk[0] += 0.5; f2.book("T1")
+    check("FastEx: the book is asked once, then answered from the copy for 0.6 s", cx.n["book"] == 1)
+    clk[0] += 0.2
+    check("... and asked again once the copy is older than that", f2.book("T1") == (0.5, 0.52) and cx.n["book"] == 2)
+    f2.book("T1", max_age=0)
+    check("... a caller can ask for it fresh (max_age=0)", cx.n["book"] == 3)
+    clk[0] += 2.0
+    check("the screen takes a copy up to 3 s old without asking Kalshi", view_book(f2, "T1") == (0.5, 0.52)
+          and cx.n["book"] == 3)
+    clk[0] += 1.5
+    check("... but not older than that", view_book(f2, "T1") and cx.n["book"] == 4)
+    f2.strike("T1"); f2.strike("T1")
+    check("strike not set yet -> asked again each time", cx.n["strike"] == 2)
+    cx.sk = 61000.0
+    check("strike known -> remembered for the window", f2.strike("T1") == 61000.0 and f2.strike("T1") == 61000.0
+          and cx.n["strike"] == 3)
+    check("buys go straight to the exchange", f2.buy("T1", "YES", 7, 0.52, 0.02) == 7)
+    check("parse_ticker: Coinbase's ticker -> price; junk -> None",
+          parse_ticker({"price": "51743.52", "bid": "1"}) == 51743.52 and parse_ticker({}) is None
+          and parse_ticker({"price": "0"}) is None)
+    LIVE.update(px=None, at=0.0, trail=[])
+    t = 5000.0
+    for i in range(700):
+        live_note(51000 + i, t + i)
+    check("the live trail keeps up to an hour (700 s of prices: all 700 kept)", len(LIVE["trail"]) == 700)
+    LIVE["trail"][:] = [x for x in LIVE["trail"] if x[0] >= t + 99]
+    tr = (52000.0, 50000.0, 51500.0, [(t + i * 4, 51500.0) for i in range(30)])
+    m = merge_live(tr, t + 699.5)
+    check("merge: BTC is the 1-second price while fresh; the day high/low still come from the bot's log",
+          m[2] == 51699 and m[0] == 52000.0 and m[1] == 50000.0)
+    check("merge: the trail is the bot's older points, then the 1-second ones",
+          m[3][-1] == (t + 699, 51699) and all(a[0] < b[0] for a, b in zip(m[3], m[3][1:]))
+          and m[3][0][0] < t + 99)
+    live_note(52100.0, t + 700)
+    check("merge: a new high from the live price shows at once", merge_live(tr, t + 700.2)[0] == 52100.0)
+    check("merge: a stale live price (over 5 s) falls back to the bot's log", merge_live(tr, t + 720)[2] == 51500.0)
+    check("pace: updates every 1 s however long one takes (0.3 s -> wait 0.7; 1.4 s -> 0.05)",
+          abs(pace(10.0, 10.3) - 0.7) < 1e-9 and pace(10.0, 11.4) == 0.05)
+    clk2 = [2000.0]
+    calls = []
+
+    def fake_cb(rq, timeout=3):
+        calls.append(rq.full_url)
+        return Resp(200, b'{"price": "51800.25"}')
+    cx2 = Count()
+    f3 = FastEx(cx2, clock=lambda: clk2[0])
+    LIVE.update(px=None, at=0.0, trail=[])
+
+    def adv(s):
+        clk2[0] += s
+    live_loop(f3, opener=fake_cb, clock=lambda: clk2[0], sleep=adv, rounds=6)
+    check("live loop: the book every 0.5 s and Coinbase every 1 s (6 rounds = 3 s: 6 books, 3 prices)",
+          cx2.n["book"] == 6 and len(calls) == 3 and LIVE["px"] == 51800.25 and LIVE_URL in calls[0])
+    # every coin (12-03 13:20)
+    check("coins listed alphabetically: BTC DOGE ETH SOL XRP; anything else -> BTC",
+          list(COINS) == sorted(COINS) == ["BTC", "DOGE", "ETH", "SOL", "XRP"] and coin_of("doge") == "DOGE"
+          and coin_of("SHIB") == "BTC" and coin_of(None) == "BTC")
+    check("coin tickers from BTC's: KXDOGE15M-26DEC031345-45; not a BTC ticker -> None",
+          coin_ticker("KXBTC15M-26DEC031345-45", "DOGE") == "KXDOGE15M-26DEC031345-45"
+          and coin_ticker("KXBTC15M-26DEC031345-45", "BTC") == "KXBTC15M-26DEC031345-45"
+          and coin_ticker("T123", "ETH") is None)
+    sd = parse_settled({"markets": [
+        {"close_time": "2026-12-03T19:30:00Z", "result": "yes", "floor_strike": 0.0912, "expiration_value": "0.0915"},
+        {"close_time": "2026-12-03T19:45:00Z", "result": "no", "floor_strike": 0.0915, "expiration_value": 0.0911},
+        {"close_time": "2026-12-03T20:00:00Z", "result": "", "floor_strike": 0.0911},
+        {"close_time": "junk", "result": "yes"}]})
+    check("settled DOGE markets -> newest first, settle minus strike, unsettled / junk left out",
+          [(x[1], x[2]) for x in sd] == [("no", -0.0004), ("yes", 0.0003)] and sd[0][0] == 1796327100)
+
+    class FKT:
+        TRADE_SHARD = 2
+
+        def __init__(self):
+            self.orders, self.routes = [], []
+
+        def public(self, route):
+            self.routes.append(route)
+            if "series_ticker" in route:
+                return {"markets": [{"close_time": "2026-12-03T19:30:00Z", "result": "yes",
+                                     "floor_strike": 1.0, "expiration_value": 1.5}]}
+            return {"market": {"exchange_index": 1 if "DOGE" in route else 3}}
+
+        def taker(self, pk, t, side, n, xi, ref, cross):
+            self.orders.append((t, side, xi))
+            return n, ref, "{}"
+
+        def cents(self, v):
+            return int(round(v * 100))
+    fk = FKT()
+    exr = Ex(fk, None, None)
+    exr.buy("KXBTC15M-X", "YES", 3, 0.5, 0.02); exr.buy("KXDOGE15M-X", "YES", 3, 0.5, 0.02)
+    exr.sell("KXDOGE15M-X", "NO", 3, 0.5, 0.02); exr.buy("KXETH15M-X", "NO", 3, 0.5, 0.02)
+    check("orders go to each market's own shard: BTC 2 (as always), DOGE its 1, ETH its 3 (asked once each)",
+          [o[2] for o in fk.orders] == [2, 1, 1, 3]
+          and sum(1 for r in fk.routes if r == "/markets/KXDOGE15M-X") == 1)
+    check("a coin's last windows come from Kalshi's settled list for its series",
+          exr.recent("KXDOGE15M") == [(1796326200, "yes", 0.5)] and "series_ticker=KXDOGE15M" in fk.routes[-1])
+
+    class CF(Count):
+        def ticker(self, close):
+            return "KXBTC15M-26DEC031345-45"
+    cx3 = CF()
+    f4 = FastEx(cx3)
+    LIVE_C["DOGE"].update(px=0.0915, at=time.time(), trail=[(time.time() - 1, 0.0914), (time.time(), 0.0915)])
+    WINS_C["DOGE"] = (time.time(), [(1796326200, "yes", 0.0003)])
+    H24C["DOGE"].update(high=0.095, low=0.088, last=0.0915, at=time.time())
+    stD = build_state(fol, f4, None, coin="DOGE")
+    check("DOGE state: the DOGE market, DOGE's price / trail / 24h / windows - none of BTC's",
+          stD["coin"] == "DOGE" and stD["ticker"] == "KXDOGE15M-26DEC031345-45" and stD["btc"] == 0.0915
+          and stD["day"]["trail"][-1][1] == 0.0915 and stD["h24"]["high"] == 0.095
+          and stD["windows"] == [{"close": 1796326200, "result": "yes", "diff": 0.0003}] and stD["coins"] == list(COINS))
+    check("... and a screen on DOGE makes the live loop watch DOGE (BTC always)", "DOGE" in active_coins()
+          and active_coins(time.time() + 60) == ["BTC"])
+    cx4 = CF()
+    f5 = FastEx(cx4)
+    sc5 = Scalper(f5, fol, lambda: {"SCALP_ENABLED": True, "SCALP_MAX_DOLLARS": 5}, clock=lambda: window_close(time.time()) - 400,
+                  say=lambda *a: None)
+    cx4.buys = []
+    cx4.buy = lambda t, side, n, ref, cross: (cx4.buys.append(t), n)[1]
+    r5 = sc5.start("UP", 3, "DOGE")
+    check("a scalp on DOGE buys on KXDOGE15M and remembers its coin", r5[0] == "confirmed"
+          and cx4.buys == ["KXDOGE15M-26DEC031345-45"] and sc5.pos["coin"] == "DOGE")
+    sc5.pos = None
+    WANT.clear()
+    LIVE_C["DOGE"].update(px=None, at=0.0, trail=[])
+
+    LIVE_C["ETH"].update(px=None, at=0.0, trail=[])
+    t9 = time.time()
+    for i in range(4000):
+        live_note(3000 + i, t9 - 4000 + i, "ETH")
+    h9 = history(fol, "ETH", now=t9)
+    check("the scalp chart's history: the last hour of 1-second prices (3600), oldest first",
+          len(LIVE_C["ETH"]["trail"]) == 3601 and len(h9) == 3600 and h9[0][1] == 3400 and h9[-1][1] == 6999)
+    st9 = build_state(fol, f4 if "f4" in dir() else fx, None, coin="ETH", now=t9)
+    check("each update carries the last 2 minutes of them ('live')", len(st9["live"]) == 120
+          and st9["live"][-1][1] == 6999)
+    LIVE_C["ETH"].update(px=None, at=0.0, trail=[])
+    hd = tempfile.mkdtemp()
+    tz = time.time()
+    with open(os.path.join(hd, "spot_log.csv"), "w") as f:
+        for i in range(0, 3600, 4):
+            f.write("%.1f,%.2f\n" % (tz - 3590 + i, 50000 + i))
+    LIVE_C["BTC"].update(px=None, at=0.0, trail=[])
+    hb = history(hd, "BTC", now=tz)
+    check("BTC history right after a restart: the bot's price log fills the WHOLE hour (900 points, not 10 min)",
+          len(hb) >= 895 and hb[0][0] < tz - 3500)
+
+    # 12-03 21:49: a scalp never outlives its window
+    d7 = tempfile.mkdtemp()
+    T7 = [window_close(1796250000.0) - 100]
+    fx7 = Fake()
+    fx7.yb, fx7.ya = 0.50, 0.52
+    sc7 = Scalper(fx7, d7, lambda: {"SCALP_ENABLED": True, "SCALP_MAX_DOLLARS": 5}, clock=lambda: T7[0],
+                  sleep=lambda s: None, say=lambda *a: None)
+    sc7.start("UP", 5)
+    T7[0] = sc7.pos["close"] - 21; sc7.beat()
+    check("21 s before close, beating: still held", sc7.watchdog() is None and sc7.pos)
+    T7[0] = sc7.pos["close"] - 20; sc7.beat(); ns7 = len(fx7.sells)
+    r7 = sc7.watchdog()
+    check("20 s before close: cashed out automatically (auto-close), even while the phone is beating",
+          r7 and r7[0] == "confirmed" and sc7.pos is None and len(fx7.sells) > ns7 and sc7.last["how"] == "auto-close")
+    T7[0] = window_close(1796250000.0) + 900 - 100
+    fx7.fill_sell = 0
+    sc7.start("DOWN", 5)
+    T7[0] = sc7.pos["close"] - 20; sc7.beat()
+    r7 = sc7.watchdog()
+    check("... no buyer at -20 s: it keeps selling every second", r7[0] == "selling" and sc7.pos and sc7.pos["selling"])
+    T7[0] = sc7.pos["close"] + 1
+    check("... the window is over: no longer shown as Holding", sc7.view()["open"] is None)
+    r7 = sc7.watchdog()
+    rows7 = list(csv.DictReader(open(os.path.join(d7, SCALP_LOG))))
+    check("... and off the books as 'settles at Kalshi', logged", sc7.pos is None and sc7.last["how"] == "closed"
+          and sc7.last["left"] == sc7.last["n"] and rows7[-1]["note"].endswith("settle at Kalshi"))
+    sc8 = Scalper(fx7, d7, lambda: {"SCALP_ENABLED": True, "SCALP_MAX_DOLLARS": 5}, clock=lambda: T7[0],
+                  sleep=lambda s: None, say=lambda *a: None)
+    sc8.pos = {"ticker": "Told", "close": T7[0] - 60, "side": "YES", "dollars": 5.0, "n": 17, "buy_px": 0.28,
+               "cost": 5.0, "opened": T7[0] - 135, "coin": "BTC"}
+    sc8.last_beat = T7[0]
+    v8 = sc8.view()["open"]; r8 = sc8.watchdog()
+    check("a scalp left over from the LAST window (the 21:45 case): not shown, cleared at once, logged 'closed'",
+          v8 is None and r8[0] == "not_sold" and sc8.pos is None and sc8.last["how"] == "closed"
+          and list(csv.DictReader(open(os.path.join(d7, SCALP_LOG))))[-1]["how"] == "closed")
+
+    # 12-03 22:28 the Kalshi balance
+    b1 = parse_balance({"balance": 41235, "portfolio_value": 1250,
+                        "balance_breakdown": [{"exchange_index": 2, "balance": "400.35"},
+                                              {"exchange_index": 0, "balance": "12.00"},
+                                              {"exchange_index": 1, "balance": "0"}]})
+    check("balance: cents -> $412.35 cash, $12.50 in positions, shards in dollars (empty ones left out)",
+          b1 == {"cash": 412.35, "positions": 12.5, "shards": {2: 400.35, 0: 12.0}})
+    check("... a missing balance is None, never a confident $0.00", parse_balance({"portfolio_value": 5}) is None
+          and parse_balance(None) is None and parse_balance({"balance": "x"}) is None)
+
+    class BX:
+        calls = 0
+
+        def balance(self):
+            BX.calls += 1
+            return b1
+    WANT.clear()
+    BAL.update(cash=None, positions=None, shards={}, at=0.0)
+    balance_loop(BX(), clock=lambda: 1000.0, sleep=lambda s: None, rounds=1)
+    check("no phone watching -> Kalshi isn't asked", BX.calls == 0 and BAL["cash"] is None)
+    WANT["BTC"] = 1000.0
+    balance_loop(BX(), clock=lambda: 1000.0, sleep=lambda s: None, rounds=1)
+    bv = balance_view(1005.0)
+    check("a phone watching -> read, and every update carries it", BX.calls == 1 and bv["cash"] == 412.35
+          and bv["shards"] == {"0": 12.0, "2": 400.35} and bv["positions"] == 12.5)
+    check("... over 2 minutes old -> not shown (no stale balance)", balance_view(1000.0 + 121) is None)
+
+    class Boom:
+        def balance(self):
+            raise RuntimeError("401")
+    balance_loop(Boom(), clock=lambda: 1001.0, sleep=lambda s: None, rounds=1)
+    check("... a failed read keeps the last good one", BAL["cash"] == 412.35 and BAL["at"] == 1000.0)
+    balance_loop(object(), clock=lambda: 1001.0, sleep=lambda s: None, rounds=1)
+    check("... and a bot without balance() (app_adapter) is simply skipped", BAL["cash"] == 412.35)
+    exb = Ex(type("KT", (), {"call": staticmethod(lambda pk, m, path: {"balance": 100} if (m, path) == (
+        "GET", "/portfolio/balance") else None)})(), None, "pk")
+    check("Ex.balance: a GET of /portfolio/balance", exb.balance() == {"cash": 1.0, "positions": None, "shards": {}})
+    WANT.clear()
+    BAL.update(cash=None, positions=None, shards={}, at=0.0)
+
+    # 12-04 06:26 Michael: "sometimes it doesn't cash out right away" - the first try sells off the warm book
+    class BK:
+        def __init__(s): s.n = 0; s.sells = []
+
+        def book(s, t): s.n += 1; return (0.50, 0.52)
+
+        def ticker(s, close): return "KXBTC15M-%d" % close
+
+        def strike(s, t): return 60000.0
+
+        def buy(s, *a): return a[2]
+
+        def sell(s, t, side, n, ref, cross): s.sells.append((n, ref, cross)); return n
+    bk = BK()
+    TT = [window_close(1796250000.0) - 400]
+    fxw = FastEx(bk, clock=lambda: TT[0])
+    sw = Scalper(fxw, tempfile.mkdtemp(), lambda: {"SCALP_ENABLED": True, "SCALP_MAX_DOLLARS": 5},
+                 clock=lambda: TT[0], sleep=lambda s_: None, say=lambda *a: None)
+    sw.start("UP", 5)
+    TT[0] += 0.5
+    fxw.book(fxw.ticker(window_close(TT[0])), max_age=0)   # live_loop's refresh, 0.5 s ago
+    n0 = bk.n
+    TT[0] += 0.5
+    st, msg = sw.stop("release", sent=time.time() - 0.2)
+    check("sell: no fresh book fetched first - it sells off the one live_loop got 0.5 s ago, 10c floor",
+          st == "confirmed" and bk.n == n0 and bk.sells[-1] == (9, 0.50, 0.10))
+    check("... and the phone's trip is measured (phone->PC 0.2 s)", "phone->PC 0.2" in msg)
+    sw.start("UP", 5)
+    TT[0] += 3.0
+    n0 = bk.n
+    sw.stop("release")
+    check("... a book over 1 s old is fetched fresh before selling", bk.n == n0 + 1)
+
+    # 12-04 05:59: another bot already sold the scalp's contracts - don't try to sell them again
+    class GoneEx(BK):
+        def __init__(s, held): BK.__init__(s); s.h = held; s.asked = 0
+
+        def sell(s, t, side, n, ref, cross): s.sells.append((n, ref, cross)); return 0
+
+        def held(s, t, side): s.asked += 1; return s.h
+    for hv, want_left, label in ((0, 0, "all 9 gone"), (4, 4, "5 of 9 gone")):
+        gx = GoneEx(hv)
+        TG = [window_close(1796250000.0) - 400]
+        sg = Scalper(gx, tempfile.mkdtemp(), lambda: {"SCALP_ENABLED": True, "SCALP_MAX_DOLLARS": 5},
+                     clock=lambda: TG[0], sleep=lambda s_: None, say=lambda *a: None)
+        sg.start("UP", 5)
+        stg, msgg = sg.stop("release")
+        lg = sg.pos["n"] if sg.pos else 0
+        check("scalp's contracts sold by another bot (%s): it asks the account, stops selling what's gone (left %d)" % (label, lg),
+              gx.asked >= 1 and lg == want_left and (hv or (stg == "confirmed" and "already sold by another bot" in msgg)))
+    gy = GoneEx(None)
+    TG = [window_close(1796250000.0) - 400]
+    sy = Scalper(gy, tempfile.mkdtemp(), lambda: {"SCALP_ENABLED": True, "SCALP_MAX_DOLLARS": 5},
+                 clock=lambda: TG[0], sleep=lambda s_: None, say=lambda *a: None)
+    sy.start("UP", 5); sy.stop("release")
+    check("... account unreadable: assumes it still holds them and keeps selling", sy.pos and sy.pos["n"] == 9 and sy.pos["selling"])
+    exh = Ex(type("KT", (), {"call": staticmethod(lambda pk, m, path, query="": {"market_positions": [
+        {"ticker": "T1", "position_fp": "-23.00"}]})})(), None, "pk")
+    check("Ex.held reads Kalshi's signed position (-23 = 23 NO, 0 YES)", exh.held("T1", "NO") == 23 and exh.held("T1", "YES") == 0)
+
+    # 12-05 Double Down
+    class DX(BK):
+        def __init__(s): BK.__init__(s); s.buys = []; s.ask = 0.52
+
+        def book(s, t): s.n += 1; return (s.ask - 0.02, s.ask)
+
+        def buy(s, t, side, n, ref, cross): s.buys.append((side, n, ref)); return n
+    dcfg = {"SCALP_ENABLED": True, "SCALP_MAX_DOLLARS": 5, "CALL_MAX_DOLLARS": 30}
+    dx = DX()
+    TD = [window_close(1796250000.0) - 400]
+    sd = Scalper(dx, tempfile.mkdtemp(), lambda: dcfg, clock=lambda: TD[0], sleep=lambda s_: None, say=lambda *a: None)
+    sd.start("UP", 5)
+    n1, c1 = sd.pos["n"], sd.pos["cost"]
+    check("Double Down offered: adds the scalp's $5 again", sd.view()["open"]["dd_add"] == 5.0)
+    dx.ask = 0.40
+    st_d, m_d = sd.double()
+    check("Double Down: buys the same side again for $5 at the new ask and adds it to the scalp (%s)" % m_d,
+          st_d == "confirmed" and dx.buys[-1] == ("YES", contracts(0.40, 5), 0.40) and sd.pos["n"] == n1 + contracts(0.40, 5)
+          and sd.pos["dollars"] == 10 and abs(sd.pos["cost"] - (c1 + 11 * 0.40 + kfee(11, 0.40))) < 1e-4
+          and abs(sd.pos["buy_px"] - (0.52 * n1 + 0.40 * 11) / (n1 + 11)) < 1e-4)
+    check("... once per scalp by default", sd.double()[0] == "refused" and sd.view()["open"]["dd_add"] == 0)
+    dcfg["SCALP_DD_REPEAT"] = True
+    st2, _ = sd.double()
+    check("... SCALP_DD_REPEAT on: again ($10 more, total $20)", st2 == "confirmed" and sd.pos["dollars"] == 20)
+    st3, m3 = sd.double()
+    check("... never past the window budget: only $10 more fits under $30 (%s)" % m3, st3 == "confirmed" and sd.pos["dollars"] == 30)
+    check("... at the budget: refused", sd.double()[0] == "refused" and "budget" in sd.view()["open"]["dd_why"])
+    held_d = sd.pos["n"]
+    sd.stop("release")
+    check("... selling sells all of it (%d)" % dx.sells[-1][0], dx.sells[-1][0] == held_d and sd.pos is None)
+    dcfg["SCALP_DD_REPEAT"] = False
+    sd.start("UP", 5)
+    TD[0] = sd.pos["close"] - 15
+    check("... not in the last seconds of the window", sd.double()[0] == "refused")
+    check("... no scalp open: refused", Scalper(dx, tempfile.mkdtemp(), lambda: dcfg, clock=lambda: TD[0],
+                                               sleep=lambda s_: None, say=lambda *a: None).double()[0] == "refused")
+    # 12-05 Charts page: every coin at once
+    class MX:
+        def ticker(s, close): return "KXBTC15M-%d" % close
+
+        def book(s, t): return (0.40, 0.42) if t.startswith("KXBTC") else (0.30, 0.33)
+
+        def strike(s, t): return {"KXBTC": 60000.0, "KXETH": 3000.0}.get(t[:5], 1.0)
+    WANT.clear()
+    LIVE_C["ETH"].update(px=3001.5, at=1000.0, trail=[(1000.0 - 200, 2990.0), (1000.0 - 60, 3000.0), (1000.0, 3001.5)])
+    ms = multi_state(MX(), 1000.0)
+    me = [c for c in ms["coins"] if c["coin"] == "ETH"][0]
+    check("Charts: all 5 coins, each with its own ticker, strike and UP/DOWN prices; all marked watched",
+          [c["coin"] for c in ms["coins"]] == list(COINS) and me["ticker"].startswith("KXETH") and me["strike"] == 3000.0
+          and me["yes_bid"] == 0.30 and me["px"] == 3001.5 and set(active_coins(1000.0)) == set(COINS))
+    check("... the last 2 minutes of prices (the hour with full)", len(me["trail"]) == 2 and len(multi_state(MX(), 1000.0, True)["coins"][2]["trail"]) == 3)
+    # 12-05 13:13 "contract prices aren't loaded": one-sided books near the close, Kalshi not answering,
+    # a reason for each, and the Charts page alone never polls 5 books at the scalp chart's pace
+    class OB:
+        def __init__(s, books): s.books, s.n = books, 0
+        def public(s, route):
+            s.n += 1
+            t = route.split("/")[2]
+            if s.books.get(t) == "x": raise OSError("429 Too Many Requests")
+            return {"orderbook_fp": s.books.get(t, {})}
+    ob = OB({"A": {"yes_dollars": [["0.4100", "5"], ["0.4300", "9"]], "no_dollars": [["0.5500", "3"]]},
+             "B": {"yes_dollars": [], "no_dollars": [["0.9900", "50"]]}, "C": {}, "D": "x"})
+    rx = Ex(ob)
+    check("book_any: best yes bid / 1 - best no bid", rx.book_any("A") == (0.43, 0.45))
+    check("... decided market, no yes bids: 0/1c instead of nothing", rx.book_any("B") == (0.0, 0.01))
+    check("... empty book: (0, 1)", rx.book_any("C") == (0.0, 1.0))
+
+    class ZX:                                         # book_now's answer for a one-sided book: (0, 0)
+        def __init__(s): s.ex = rx
+        def book(s, t, max_age=None): return (0.0, 0.0)
+    CHART_BK.clear()
+    check("chart_book: a one-sided book still shows 0/1c", chart_book(ZX(), "B", 5.0)[:2] == (0.0, 0.01))
+    n0 = ob.n; chart_book(ZX(), "B", 6.0)
+    check("... read again within 2 s: from the copy", ob.n == n0)
+    check("... empty book: a reason, not a blank", chart_book(ZX(), "C", 5.0) == (None, None, "no orders on the book"))
+    try:
+        chart_book(ZX(), "D", 5.0); bad = False
+    except OSError:
+        bad = True
+    check("... Kalshi refusing: the error comes back (multi_state shows it)", bad)
+
+    class EX2(MX):
+        def book(s, t):
+            if "ETH" in t:
+                raise OSError("429 Too Many Requests")
+            return (0.40, 0.42)
+    MULTI_WHY.clear()
+    me = [c for c in multi_state(EX2(), 2000.0)["coins"] if c["coin"] == "ETH"][0]
+    check("multi_state: the reason rides along (%s)" % me["why"], me["yes_bid"] is None and "429" in me["why"])
+    WANT.clear(); WANT_CH.clear()
+    globals()["want"]("ETH", 3000.0, chart=True)
+    check("the Charts page's coins are watched but not 'on screen'", "ETH" in active_coins(3001.0) and "ETH" not in WANT)
+
+    class LX:
+        def __init__(s): s.ages = {}
+        def ticker(s, close, coin="BTC"): return coin
+        def book(s, t, max_age=None): s.ages[t] = max_age
+        def recent(s, *a): return []
+    lx = LX()
+    WANT["SOL"] = 3000.0
+    live_loop(lx, opener=lambda q, timeout: (_ for _ in ()).throw(OSError("off")), clock=lambda: 3001.0, sleep=lambda s_: None, rounds=1)
+    check("live_loop: BTC and the coin on screen every 0.4 s, Charts-only coins every 1.5 s %s" % lx.ages,
+          lx.ages.get("BTC") == 0.4 and lx.ages.get("SOL") == 0.4 and lx.ages.get("ETH") == 1.5)
+    LIVE_C["ETH"].update(px=None, at=0.0, trail=[])
+    WANT.clear(); WANT_CH.clear(); MULTI_WHY.clear(); CHART_BK.clear()
+
+    # 12-05 19:24 prices from the WebSocket recorders' live top-of-book file
+    wd = tempfile.mkdtemp()
+    WT = [5000.0]
+    class RB:
+        n = 0
+        def book(s, t):
+            RB.n += 1
+            return (0.30, 0.33)
+    fw = FastEx(RB(), clock=lambda: WT[0], ws_dir=wd)
+    check("no top file: REST as before", fw.book("KXBTC15M-X") == (0.30, 0.33) and fw.src["KXBTC15M-X"] == "rest")
+    def top(tag, at, books):
+        with open(os.path.join(wd, tag + "_top.json"), "w") as f:
+            json.dump({"at_ms": at, "books": books}, f)
+        os.utime(os.path.join(wd, tag + "_top.json"), (at / 1000.0, at / 1000.0))
+    top("ws", 4999800, {"KXBTC15M-X": [0.41, 0.42, 10, 12]})
+    n0 = RB.n
+    check("fresh WebSocket top: used, no REST call", fw.book("KXBTC15M-X") == (0.41, 0.42) and RB.n == n0
+          and fw.src["KXBTC15M-X"] == "ws")
+    top("ws", 4999900, {"KXBTC15M-X": [0.44, 0.45, 10, 12]})
+    check("... a new top 100 ms later is seen at once (no 0.6 s cache in the way)", fw.book("KXBTC15M-X") == (0.44, 0.45))
+    top("alt", 4999900, {"KXETH15M-X": [0.61, 0.63, 1, 1]})
+    check("other coins come from alt_top.json", fw.book("KXETH15M-X") == (0.61, 0.63))
+    check("a market not in the file: REST", fw.book("KXSOL15M-X") == (0.30, 0.33) and fw.src["KXSOL15M-X"] == "rest")
+    WT[0] = 5003.0
+    check("recorder silent 3 s (heartbeat old): REST", fw.book("KXBTC15M-X") == (0.30, 0.33) and fw.src["KXBTC15M-X"] == "rest")
+    WT[0] = 5000.0
+    top("ws", 4999950, {"KXBTC15M-X": [None, 0.01, None, 5]})
+    check("one side empty: (0, 0), like book_now", fw.book("KXBTC15M-X") == (0.0, 0.0))
+    with open(os.path.join(wd, "ws_top.json"), "w") as f:
+        f.write("{half")
+    os.utime(os.path.join(wd, "ws_top.json"), (4999.97, 4999.97))
+    check("half-written file: REST this once, no crash", fw.book("KXBTC15M-X") == (0.30, 0.33))
+    class SV:
+        def view(s): return {"open": None, "last": None}
+    class TX(FastEx):
+        def ticker(s, close, coin="BTC"): return "KXBTC15M-X"
+    tx = TX(RB(), clock=lambda: WT[0], ws_dir=wd)
+    top("ws", 4999990, {"KXBTC15M-X": [0.47, 0.48, 1, 1]})
+    q_ = px_state(tx, SV(), "BTC", 5000.0)
+    check("px update: bid/ask, source and the scalp panel (%s)" % q_["src"], q_["yes_bid"] == 0.47 and q_["yes_ask"] == 0.48
+          and q_["src"] == "ws" and q_["scalp"] == {"open": None, "last": None})
+
+    # 12-05 16:32 Feedback: the owner's server keeps it, the others send it to him
+    import io
+    class Resp(io.BytesIO):
+        status = 200
+        def __enter__(s): return s
+        def __exit__(s, *a): return False
+    fown, ffol = tempfile.mkdtemp(), tempfile.mkdtemp()
+    with open(os.path.join(fown, GH_CFG), "w") as f:
+        json.dump({"user": "u", "repo": "r", "token": "github_pat_test"}, f)
+    posted = []
+    def post_ok(q, timeout):
+        posted.append(json.loads(q.data.decode("utf-8")))
+        return Resp(b"{}")
+    def post_down(q, timeout):
+        raise OSError("offline")
+    check("empty feedback -> refused", fb_submit(ffol, {"text": "  "}, 1000.0)[0] == "refused")
+    check("over %d characters -> refused" % FB_MAX, fb_submit(ffol, {"text": "x" * (FB_MAX + 1)}, 1000.0)[0] == "refused")
+    st_, m_ = fb_submit(ffol, {"text": "Update didn't change my cash out", "kind": "problem", "name": "Michael",
+                               "ctx": {"coin": "ETH", "tab": "Call", "last": "REFUSED can't read 'SET'"}}, 1000.0, opener=post_ok)
+    check("Michael's server: sent to the owner's topic, kind/name/context with it (%s)" % m_,
+          st_ == "confirmed" and len(posted) == 1 and posted[0]["name"] == "Michael" and posted[0]["kind"] == "problem"
+          and posted[0]["ctx"]["coin"] == "ETH" and posted[0]["owner"] is False)
+    check("... and a copy kept on his PC (feedback_sent.jsonl)", os.path.exists(os.path.join(ffol, "feedback_sent.jsonl")))
+    st_, m_ = fb_submit(ffol, {"text": "Charts are great", "kind": "suggestion"}, 1100.0, opener=post_down)
+    ob = os.path.join(ffol, "feedback_outbox.jsonl")
+    check("internet down: kept in the outbox, the phone told so (%s)" % m_, st_ == "confirmed" and "as soon as" in m_
+          and len(open(ob).read().splitlines()) == 1)
+    check("... the outbox is sent later, then emptied", fb_flush(ffol, post_ok) == 1 and open(ob).read() == ""
+          and posted[-1]["text"] == "Charts are great")
+    # the owner reads the topic
+    lines = [json.dumps({"event": "open"}),
+             json.dumps({"event": "message", "id": "m1", "time": 1001, "message": json.dumps(posted[0])}),
+             json.dumps({"event": "message", "id": "m2", "time": 1102, "message": json.dumps(posted[1])}),
+             json.dumps({"event": "message", "id": "m3", "time": 1103, "message": "not feedback"}),
+             json.dumps({"event": "message", "id": "m4", "time": 1104, "message": json.dumps({"hello": 1})})]
+    urls = []
+    def poll(q, timeout):
+        urls.append(q.full_url)
+        return Resp(("\n".join(lines)).encode())
+    since, n = fb_pull(fown, None, poll)
+    txt = open(os.path.join(fown, "feedback.txt"), encoding="utf-8").read()
+    check("owner: both collected into feedback.txt / feedback.jsonl, the stray post skipped",
+          n == 2 and since == "m4" and "Michael  [PROBLEM]" in txt and "Update didn't change my cash out" in txt
+          and "coin ETH" in txt and "Charts are great" in txt
+          and len(open(os.path.join(fown, "feedback.jsonl"), encoding="utf-8").read().splitlines()) == 2)
+    check("... first read looks back 24 h, then from the last message", urls[0].endswith("since=24h"))
+    since, n = fb_pull(fown, "m1", poll)
+    check("... the same messages again (ntfy repeats): not added twice", n == 0
+          and len(open(os.path.join(fown, "feedback.jsonl"), encoding="utf-8").read().splitlines()) == 2)
+    st_, m_ = fb_submit(fown, {"text": "my own note", "kind": "suggestion", "name": "Owner"}, 1200.0, opener=post_down)
+    check("the owner's own feedback goes straight into his file, no internet needed (%s)" % m_,
+          st_ == "confirmed" and "my own note" in open(os.path.join(fown, "feedback.txt"), encoding="utf-8").read())
+    check("the topic is this app's own, not a guessable word", FEEDBACK_TOPIC.startswith("ou-fb-") and len(FEEDBACK_TOPIC) > 20)
+
+    # 12-03 22:46 the last window's result the moment the next strike is out
+    class SX:
+        def __init__(s, m): s.m = m
+
+        def strike(s, t): return s.m.get(t)
+
+        def ticker(s, close): return "KXBTC15M-%d" % close
+    c0 = 1796359500 + 900
+    old = [{"close": 1796359500 - 900, "result": "yes", "diff": 5.0}]
+    sx = SX({"KXBTC15M-%d" % 1796359500: 52009.10})
+    e1 = early_window(sx, list(old), c0, 51840.27)
+    check("just closed, not logged yet: shown at once from the new strike (DOWN, -$168.83)",
+          e1[0] == {"close": 1796359500, "result": "no", "diff": -168.83, "early": True} and e1[1:] == old)
+    logged = [{"close": 1796359500, "result": "no", "diff": -168.83}] + old
+    check("... once it's logged, the logged one is used (no double row)", early_window(sx, list(logged), c0, 51840.27) == logged)
+    check("... new strike not out yet -> nothing guessed", early_window(sx, list(old), c0, None) == old)
+    check("... old strike unknown -> nothing guessed", early_window(SX({}), list(old), c0, 51840.27) == old)
+    asked = []
+
+    class SXc(SX):
+        def strike(s, t): asked.append(t); return None
+    early_window(SXc({}), list(old), c0 + 900, 51840.27); early_window(SXc({}), list(old), c0 + 900, 51840.27)
+    check("... and Kalshi isn't asked again every second for it", len(asked) == 1)
+    EARLY_MISS.clear()
+    hd2 = tempfile.mkdtemp()
+    nowb = 1796359500 + 20
+    with open(os.path.join(hd2, "brti_windows.csv"), "w") as f:
+        f.write("ticker,close_ts,strike,result,our_settle_avg,our_n,our_call,agrees,k_settle_avg\n")
+        f.write("KXBTC15M-x,%d,52000.00,yes,,,,,52009.10\n" % (1796359500 - 900))
+
+    class SX2(SX):
+        def book(s, t): return (0.40, 0.42)
+    stb = build_state(hd2, SX2({"KXBTC15M-%d" % 1796359500: 52009.10, "KXBTC15M-%d" % c0: 51840.27}), None, now=nowb)
+    check("the phone gets it: 20 s after the close the 10:30-10:45 row is already on top",
+          stb["windows"][0]["close"] == 1796359500 and stb["windows"][0]["result"] == "no"
+          and stb["windows"][1]["close"] == 1796359500 - 900)
+    check("... up when the new strike is higher; still 15 rows", early_window(sx, [dict(old[0]) for _ in range(15)], c0, 52100.0)[0]["result"] == "yes"
+          and len(early_window(sx, [dict(old[0]) for _ in range(15)], c0, 52100.0)) == 15)
+
+    import inspect
+    src = inspect.getsource(serve)
+    check("the running server uses the warm book (FastEx) and starts the 1-second loop",
+          "FastEx(make_ex()" in src and "target=live_loop" in src)
+    LIVE.update(px=None, at=0.0, trail=[])
+
+    # 12-09 login: invite codes signed on the owner's PC, a local account, sessions, lockout, reset
+    import shutil
+    od, td, nd = tempfile.mkdtemp(), tempfile.mkdtemp(), tempfile.mkdtemp()
+    with open(os.path.join(od, OWNER_FILE), "w") as f:
+        json.dump({"id": "0000001"}, f)
+    clk = [1796250000.0]
+    oa = Auth(od, clock=lambda: clk[0])
+    check("owner PC: key pair made once, public half and his reset code written",
+          oa.owner_id == "0000001" and os.path.exists(os.path.join(od, OWNER_KEY))
+          and check_invite(od, open(os.path.join(od, OWNER_RESET)).read()) == "0000001")
+    k1 = open(os.path.join(od, OWNER_KEY)).read()
+    Auth(od)
+    check("owner PC: the key is never remade on a restart", open(os.path.join(od, OWNER_KEY)).read() == k1)
+    check("owner PC: login on, not set up, his number known", oa.status() == {"login": True, "set_up": False,
+          "owner_pc": True, "id": "0000001"})
+    st, msg, sid0 = oa.setup("Ryan", "short", None, "iPhone")
+    check("setup: a password under 8 characters refused", st == "refused" and "8" in msg and not oa.u)
+    st, msg, sid0 = oa.setup("<script>", "longenough1", None, "iPhone")
+    check("setup: a username with odd characters refused", st == "refused" and not oa.u)
+    st, msg, sid0 = oa.setup("Ryan", "longenough1", None, "iPhone")
+    check("owner setup: no invite code needed, he is Ryan#0000001", st == "confirmed" and oa.tag() == "Ryan#0000001"
+          and oa.ok(sid0) and oa.u["owner"] is True)
+    raw = open(os.path.join(od, USERS)).read()
+    check("users.json keeps a salted hash, never the password or the session itself",
+          "longenough1" not in raw and sid0 not in raw and '"hash"' in raw)
+    check("setup twice refused", oa.setup("Other", "longenough2", None, "x")[0] == "refused" and oa.tag() == "Ryan#0000001")
+    st, num, code2 = oa.invite("Dom")
+    st3, num3, code3 = oa.invite("Michael")
+    check("owner makes invite codes in order: Dom #0000002, Michael #0000003",
+          (st, num, st3, num3) == ("confirmed", "#0000002", "confirmed", "#0000003") and code2.startswith("0000002-"))
+    check("reissue a fresh code for a number already out; never a new number that way",
+          oa.invite("Dom again", "2")[1] == "#0000002" and oa.invite("x", "9")[0] == "refused"
+          and oa.invites()["next"] == 4)
+    shutil.copy(os.path.join(od, OWNER_PUB), td)
+    ta = Auth(td, clock=lambda: clk[0])
+    check("tester PC (public half only): login on, no owner key, can't sign",
+          ta.on and not ta.owner_id and not os.path.exists(os.path.join(td, OWNER_KEY))
+          and ta.status()["owner_pc"] is False)
+    forged = code2[:-6] + ("AAAAAA" if not code2.endswith("AAAAAA") else "BBBBBB")
+    check("a made-up or altered code is refused", check_invite(td, forged) is None
+          and check_invite(td, "0000002-abc") is None and check_invite(td, "0000009" + code2[7:]) is None)
+    check("a pasted code with spaces, a line break and a # still works",
+          check_invite(td, "#" + code2[:20] + " \n" + code2[20:]) == "0000002")
+    st, msg, sid2 = ta.setup("Dom", "domspassword", code2, "Android")
+    check("tester setup with his invite code -> Dom#0000002", st == "confirmed" and ta.tag() == "Dom#0000002"
+          and ta.u["owner"] is False and ta.ok(sid2))
+    check("a tester can't make invite codes", ta.invite("x")[0] == "refused")
+    na = Auth(nd)
+    check("no owner files -> login off, everything works on the access code as before", not na.on and na.ok(None)
+          and na.status() == {"login": False})
+    st, msg, s = ta.login("dom", "domspassword", "iPhone")
+    check("login: username any case, right password -> new session", st == "confirmed" and ta.ok(s) and ta.me()["devices"] == 2)
+    check("login with Dom#0000002 or the number works too", ta.login("Dom#0000002", "domspassword", "x")[0] == "confirmed"
+          and ta.login("#0000002", "domspassword", "x")[0] == "confirmed")
+    check("wrong password / wrong name refused, same message", ta.login("dom", "nope", "x")[1] == "Wrong username or password"
+          and ta.login("ryan", "domspassword", "x")[1] == "Wrong username or password")
+    for _ in range(3):
+        ta.login("dom", "nope", "x")
+    check("5 wrong tries -> locked 1 minute, even the right password waits", ta.locked() == 60
+          and ta.login("dom", "domspassword", "x")[0] == "refused" and "wait" in ta.login("dom", "domspassword", "x")[1])
+    clk[0] += 61
+    for _ in range(5):
+        ta.login("dom", "nope", "x")
+    check("the next lockout doubles to 2 minutes", ta.locked() == 120)
+    clk[0] += 121
+    check("after the wait the right password works and the count resets",
+          ta.login("dom", "domspassword", "x")[0] == "confirmed" and ta.u["fails"] == 0 and ta.u["lock_n"] == 0)
+    s = ta.login("dom", "domspassword", "x")[2]
+    clk[0] += SESSION_DAYS * 86400 - 100
+    check("a session lasts %d days" % SESSION_DAYS, ta.ok(s))
+    clk[0] += 200
+    check("... then it has to log in again", not ta.ok(s))
+    st, msg, s1 = ta.login("dom", "domspassword", "iPhone")
+    st, msg, s2 = ta.login("dom", "domspassword", "Windows")
+    ta.logout(s1)
+    check("log out: this device only", not ta.ok(s1) and ta.ok(s2))
+    ta.logout(s2, everywhere=True)
+    check("log out everywhere: every device", not ta.ok(s2) and ta.me()["devices"] == 0)
+    check("reset with someone else's code refused", ta.reset(code3, "newpassword1", "x")[0] == "refused")
+    st, msg, s3 = ta.reset(code2, "newpassword1", "x")
+    check("reset with his own invite code -> new password, old one dead",
+          st == "confirmed" and ta.ok(s3) and ta.login("dom", "domspassword", "x")[0] == "refused"
+          and ta.login("dom", "newpassword1", "x")[0] == "confirmed")
+    check("the owner's reset code (on his PC) resets his password",
+          oa.reset(open(os.path.join(od, OWNER_RESET)).read(), "ownernew123", "x")[0] == "confirmed"
+          and oa.login("Ryan", "ownernew123", "x")[0] == "confirmed")
+    check("the account survives a restart", Auth(td, clock=lambda: clk[0]).tag() == "Dom#0000002")
+
+    # login over HTTP
+    os.makedirs(os.path.join(td, "app"), exist_ok=True)
+    with open(os.path.join(td, "config.json"), "w") as f:
+        json.dump({"CALL_MAX_DOLLARS": 30}, f)
+    ta2 = Auth(td, clock=lambda: clk[0])
+    srv2 = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(td, fx, sc, tok, say=lambda *a: None, auth=ta2))
+    threading.Thread(target=srv2.serve_forever, daemon=True).start()
+    b2 = "http://127.0.0.1:%d" % srv2.server_address[1]
+
+    def req(path, body=None, t=tok, s=None):
+        h = {"Content-Type": "application/json"}
+        if t:
+            h["X-Token"] = t
+        if s:
+            h["X-Session"] = s
+        rq = urllib.request.Request(b2 + path, data=json.dumps(body).encode() if body is not None else None,
+                                    method="POST" if body is not None else "GET", headers=h)
+        try:
+            with urllib.request.urlopen(rq, timeout=5) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+    check("http: status needs the access code", req("/api/auth/status", t=None)[0] == 401)
+    c, j = req("/api/auth/status")
+    check("http: status says login on, set up, not signed in", c == 200 and j["login"] and j["set_up"]
+          and j["signed_in"] is False and j["id"] == "0000002")
+    c, j = req("/api/state")
+    check("http: the app's data without signing in -> 401 login", c == 401 and j.get("login") is True)
+    check("http: a trade without signing in -> 401, nothing sent", req("/api/cmd", {"text": "CALL UP 0.45 $1"})[0] == 401
+          and req("/api/scalp", {"action": "start", "side": "UP", "dollars": 1})[0] == 401
+          and req("/api/settings", {"changes": {"CALL_MAX_DOLLARS": 5}})[0] == 401)
+    c, j = req("/api/auth/login", {"name": "dom", "pw": "newpassword1"})
+    sh = j.get("session")
+    check("http: login -> a session", c == 200 and j["status"] == "confirmed" and sh and j["me"]["tag"] == "Dom#0000002")
+    c, j = req("/api/state", s=sh)
+    check("http: signed in -> the app's data", c == 200 and "yes_bid" in j)
+    c, j = req("/api/state?s=" + sh)
+    check("http: the session in the address works (the live stream can't send headers)", c == 200)
+    check("http: a session still needs the access code", req("/api/state", t="wrong", s=sh)[0] == 401)
+    check("http: a tester's owner page refused", req("/api/auth/invites", s=sh)[0] == 404
+          and req("/api/auth/invite", {"note": "x"}, s=sh)[1]["status"] == "refused")
+    c, j = req("/api/auth/me", s=sh)
+    check("http: me -> name, number, not owner", j == {"name": "Dom", "id": "0000002", "tag": "Dom#0000002",
+                                                       "owner": False, "devices": ta2.me()["devices"]})
+    req("/api/auth/logout", {}, s=sh)
+    check("http: logged out -> 401 again", req("/api/state", s=sh)[0] == 401)
+    check("http: a bad body refused", req("/api/auth/login", ["x"])[0] == 400)
+    srv2.shutdown()
+    for x in (od, td, nd):
+        shutil.rmtree(x, ignore_errors=True)
+
+    print("\napp_server self-test: %d passed, %d failed" % tuple(ok))
+    return 0 if ok[1] == 0 else 1
+
+
+if __name__ == "__main__":
+    if "--test" in sys.argv:
+        sys.exit(selftest())
+    serve()
