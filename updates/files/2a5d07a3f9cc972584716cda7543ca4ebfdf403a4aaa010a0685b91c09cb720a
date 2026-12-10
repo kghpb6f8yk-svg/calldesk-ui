@@ -1,0 +1,567 @@
+"""paper.py - paper trading for the Call desk (12-09 12:53 the owner: "Paper trading option in settings that
+also allows you to put in whatever budget you want").
+
+Settings -> Paper trading: ON with a budget you type in. While it is ON:
+  * nothing reaches Kalshi: a CALL is worked here, not by call.py, and a scalp's buy/sell fill here
+  * prices are Kalshi's live book, with Kalshi's taker fee on every buy and sell (ceil(7% n p (1-p)))
+  * a CALL waits for its window like a real one, buys when our side's ask is at or under its price
+    (the first look takes the ask, after that it fills at the CALL's price when the ask comes down to
+    it), sells at its cash-out price when the bid reaches it, and settles on Kalshi's own result
+  * what's left in a window settles on Kalshi's result: $1 a contract if it won
+  * paper_state.json keeps the paper balance, what is open and the last trades; Reset starts again
+CALL commands paper understands: CALL [coin] UP|DOWN p $d [TPx] (up to 3 orders), CALL [coin] CASHOUT,
+CALL [coin] TP k x|OFF, CALL [coin] SET k p $d [TPx], CALL [coin] CANCEL. FLIP is real-money only.
+
+    python paper.py --test       self-test (fake book, no network)
+"""
+import json
+import math
+import os
+import threading
+import time
+
+STATE = "paper_state.json"
+PERIOD = 900
+CANCEL_BEFORE = 4
+HIST_MAX = 60
+COINS = ("BTC", "DOGE", "ETH", "SOL", "XRP")
+
+
+def kfee(n, p):
+    return math.ceil(0.07 * n * p * (1 - p) * 100 - 1e-9) / 100 if n > 0 else 0.0
+
+
+def contracts(p, d):
+    if p <= 0:
+        return 0
+    n = int(d / p + 1e-9)
+    while n > 0 and n * p + kfee(n, p) > d + 1e-9:
+        n -= 1
+    return n
+
+
+def side_px(yb, ya, side):
+    """(bid, ask) for our side: YES as the book reads; NO is the mirror."""
+    return (yb, ya) if side == "YES" else (round(1 - ya, 4), round(1 - yb, 4))
+
+
+def word(side):
+    return "UP" if side == "YES" else "DOWN"
+
+
+class Paper:
+    def __init__(self, here, book=None, ticker=None, result=None, clock=time.time, say=print):
+        """book(ticker) -> (yes_bid, yes_ask); ticker(close, coin) -> ticker; result(ticker) -> "yes"/"no"/""."""
+        self.here, self.book, self.ticker, self.result, self.clock, self.say = here, book, ticker, result, clock, say
+        self.p = os.path.join(here, STATE)
+        self.lock = threading.RLock()
+        try:
+            with open(self.p) as f:
+                self.s = json.load(f)
+        except (OSError, ValueError):
+            self.s = {}
+        self.s.setdefault("on", False)
+        self.s.setdefault("budget", 100.0)
+        self.s.setdefault("cash", float(self.s["budget"]))
+        self.s.setdefault("pos", {})
+        self.s.setdefault("calls", {})
+        self.s.setdefault("hist", [])
+        self.s.setdefault("started", int(self.clock()))
+
+    # ---------------------------------------------------------------- bookkeeping
+    def on(self):
+        return bool(self.s.get("on"))
+
+    def save(self):
+        with open(self.p + ".tmp", "w") as f:
+            json.dump(self.s, f, indent=1)
+        os.replace(self.p + ".tmp", self.p)
+
+    def log(self, what, pnl=None, **kw):
+        e = dict({"at": int(self.clock()), "what": what}, **kw)
+        if pnl is not None:
+            e["pnl"] = round(pnl, 2)
+        self.s["hist"] = (self.s["hist"] + [e])[-HIST_MAX:]
+
+    def busy(self):
+        live = [c for c in self.s["calls"].values() if not c.get("settled")]
+        return bool(live or self.s["pos"])
+
+    def set(self, on=None, budget=None, reset=False, real_busy=False):
+        """Settings: turn paper on/off, set the budget, start over. Returns (status, message)."""
+        with self.lock:
+            if budget not in (None, ""):
+                try:
+                    b = round(float(budget), 2)
+                except (TypeError, ValueError):
+                    return "refused", "The budget must be a number"
+                if not 1 <= b <= 1000000:
+                    return "refused", "Pick a budget from $1 to $1,000,000"
+            else:
+                b = None
+            if on is not None and bool(on) != self.on():
+                if real_busy:
+                    return "refused", "Close the open CALL / scalp first - then switch"
+                if self.busy() and not on:
+                    return "refused", "A paper CALL or scalp is still open - wait for it to settle, or Reset"
+            if reset or (b is not None and b != self.s["budget"] and (on or self.on())):
+                if self.busy() and not reset:
+                    return "refused", "A paper trade is open - wait for it to settle, or Reset"
+                bud = b if b is not None else self.s["budget"]
+                self.s.update(budget=bud, cash=bud, pos={}, calls={}, hist=[], started=int(self.clock()))
+                self.log("start", budget=bud)
+            elif b is not None:
+                self.s["budget"] = b
+                self.s["cash"] = b
+            if on is not None:
+                self.s["on"] = bool(on)
+            self.save()
+            if on is not None:
+                return "confirmed", ("PAPER TRADING ON - $%.2f to play with. Nothing goes to Kalshi." % self.s["cash"]
+                                     if self.on() else "Paper trading OFF - back to real money")
+            return "confirmed", "Paper balance set to $%.2f" % self.s["cash"]
+
+    # ---------------------------------------------------------------- scalps (the Scalper's buy / sell)
+    def buy(self, ticker, side, n, ref, cross, close=None):
+        """Fill a scalp's buy at the ask it saw. Returns contracts bought (fewer if the cash runs out)."""
+        with self.lock:
+            n = int(n)
+            while n > 0 and n * ref + kfee(n, ref) > self.s["cash"] + 1e-9:
+                n -= 1
+            if n <= 0:
+                return 0
+            cost = n * ref + kfee(n, ref)
+            self.s["cash"] = round(self.s["cash"] - cost, 4)
+            k = "%s|%s" % (ticker, side)
+            p = self.s["pos"].get(k) or {"ticker": ticker, "side": side, "n": 0, "cost": 0.0,
+                                         "close": close or (int(self.clock()) // PERIOD + 1) * PERIOD}
+            p["n"] += n
+            p["cost"] = round(p["cost"] + cost, 4)
+            self.s["pos"][k] = p
+            self.log("scalp buy", ticker=ticker, side=side, n=n, px=ref)
+            self.save()
+            return n
+
+    def sell(self, ticker, side, n, ref, cross):
+        with self.lock:
+            k = "%s|%s" % (ticker, side)
+            p = self.s["pos"].get(k)
+            if not p or ref <= 0:
+                return 0
+            g = min(int(n), p["n"])
+            got = g * ref - kfee(g, ref)
+            paid = p["cost"] * g / p["n"]
+            self.s["cash"] = round(self.s["cash"] + got, 4)
+            p["n"] -= g
+            p["cost"] = round(p["cost"] - paid, 4)
+            if p["n"] <= 0:
+                del self.s["pos"][k]
+            self.log("scalp sell", pnl=got - paid, ticker=ticker, side=side, n=g, px=ref)
+            self.save()
+            return g
+
+    def held(self, ticker, side):
+        p = self.s["pos"].get("%s|%s" % (ticker, side))
+        return p["n"] if p else 0
+
+    # ---------------------------------------------------------------- CALLs
+    def cmd(self, text):
+        """A CALL command from the app -> (status, [messages]) like call.py's answer."""
+        t = str(text or "").strip().split()
+        if not t:
+            return "refused", ["empty"]
+        if t[0].upper() == "FLIP":
+            return "refused", ["FLIP is real money only - turn paper trading off to use it"]
+        if t[0].upper() != "CALL":
+            return "refused", ["Paper trading handles CALLs and scalps; %s is for the real bot" % t[0].upper()]
+        t = t[1:]
+        coin = "BTC"
+        if t and t[0].upper() in COINS:
+            coin = t[0].upper()
+            t = t[1:]
+        if not t:
+            return "refused", ["What CALL? e.g. CALL UP 0.45 $10"]
+        w = t[0].upper()
+        with self.lock:
+            if w in ("UP", "DOWN"):
+                return self.new_call(coin, "YES" if w == "UP" else "NO", t[1:])
+            c = self.s["calls"].get(coin)
+            if not c or c.get("settled"):
+                return "refused", ["No paper CALL working for %s" % coin]
+            if w in ("CASHOUT", "CASH"):
+                return self.cash_out(c)
+            if w == "CANCEL":
+                if any(l["n"] for l in c["legs"]):
+                    return "refused", ["Already bought - use CASH OUT"]
+                c.update(cancelled=True, settled=True)
+                self.log("call cancelled", coin=coin)
+                self.save()
+                return "confirmed", ["Paper CALL cancelled - nothing was bought"]
+            if w == "TP" and len(t) >= 3:
+                k = self.leg_no(c, t[1])
+                if k is None:
+                    return "refused", ["No order %s" % t[1]]
+                if t[2].upper() == "OFF":
+                    c["legs"][k]["tp"] = None
+                else:
+                    x = self.px(t[2])
+                    if x is None or x <= c["legs"][k]["price"]:
+                        return "refused", ["Cash out must be over the order's price"]
+                    c["legs"][k]["tp"] = x
+                self.save()
+                return "confirmed", ["Paper order %d cash out: %s" % (k + 1, "off" if c["legs"][k]["tp"] is None
+                                                                      else "%.0fc" % (c["legs"][k]["tp"] * 100))]
+            if w == "SET" and len(t) >= 4:
+                k = self.leg_no(c, t[1])
+                if k is None:
+                    return "refused", ["No order %s" % t[1]]
+                l = c["legs"][k]
+                if l["n"]:
+                    return "refused", ["Order %d already bought %d - it can't be changed" % (k + 1, l["n"])]
+                leg, err = self.parse_leg(t[2:])
+                if err:
+                    return "refused", [err]
+                c["legs"][k] = leg
+                self.save()
+                return "confirmed", ["Paper order %d changed: %.0fc $%.2f" % (k + 1, leg["price"] * 100, leg["dollars"])]
+            return "refused", ["Paper trading doesn't know %r" % " ".join(t)[:40]]
+
+    @staticmethod
+    def px(v):
+        try:
+            x = float(str(v).upper().replace("TP", "").replace("C", ""))
+        except ValueError:
+            return None
+        if x >= 1:
+            x = x / 100.0
+        return round(x, 4) if 0.01 <= x <= 0.99 else None
+
+    @staticmethod
+    def leg_no(c, v):
+        try:
+            k = int(v) - 1
+        except ValueError:
+            return None
+        return k if 0 <= k < len(c["legs"]) else None
+
+    def parse_leg(self, t):
+        if len(t) < 2:
+            return None, "An order is a price and a $ amount, e.g. 0.45 $10"
+        p = self.px(t[0])
+        try:
+            d = float(t[1].replace("$", ""))
+        except ValueError:
+            d = 0
+        if p is None or not d > 0:
+            return None, "Can't read %s %s" % (t[0], t[1])
+        tp = None
+        if len(t) > 2 and t[2].upper().startswith("TP"):
+            tp = self.px(t[2])
+            if tp is None or tp <= p:
+                return None, "Cash out must be over the %.0fc price" % (p * 100)
+        n = contracts(p, d)
+        if n < 1:
+            return None, "$%.2f buys no contracts at %.0fc" % (d, p * 100)
+        return {"price": p, "dollars": d, "tp": tp, "n_want": n, "n": 0, "cost": 0.0, "tp_sold": 0, "got": 0.0,
+                "rested": False}, None
+
+    def new_call(self, coin, side, t):
+        old = self.s["calls"].get(coin)
+        if old and not old.get("settled"):
+            return "refused", ["A paper CALL is already working for %s - CASH OUT or wait for it to settle" % coin]
+        legs, i = [], 0
+        while i < len(t) and len(legs) < 3:
+            j = i + 2 + (1 if i + 2 < len(t) and t[i + 2].upper().startswith("TP") else 0)
+            leg, err = self.parse_leg(t[i:j])
+            if err:
+                return "refused", [err]
+            legs.append(leg)
+            i = j
+        if not legs:
+            return "refused", ["CALL UP 0.45 $10 - a price and a $ amount"]
+        need = sum(l["n_want"] * l["price"] + kfee(l["n_want"], l["price"]) for l in legs)
+        if need > self.s["cash"] + 1e-9:
+            return "refused", ["Paper balance $%.2f - this CALL needs up to $%.2f" % (self.s["cash"], need)]
+        now = self.clock()
+        close = (int(now) // PERIOD + 2) * PERIOD                    # the NEXT window, like a real CALL
+        self.s["calls"][coin] = {"coin": coin, "side": side, "close": close, "legs": legs, "at": int(now),
+                                 "cashed": False, "cancelled": False, "settled": False}
+        self.log("call", coin=coin, side=side, close=close,
+                 orders=["%.0fc $%.2f" % (l["price"] * 100, l["dollars"]) for l in legs])
+        self.save()
+        hm = lambda ts: time.strftime("%H:%M", time.localtime(ts))
+        return "confirmed", ["PAPER CALL taken: %s%s %s for the window %s-%s" % (
+            "" if coin == "BTC" else coin + " ", word(side),
+            ", ".join("up to %.0fc $%.2f (%d)%s" % (l["price"] * 100, l["dollars"], l["n_want"],
+                                                    " cash out %.0fc" % (l["tp"] * 100) if l["tp"] else "")
+                      for l in legs), hm(close - PERIOD), hm(close))]
+
+    def held_n(self, c):
+        return sum(l["n"] - l["tp_sold"] for l in c["legs"])
+
+    def sell_legs(self, c, bid, why):
+        got = 0.0
+        for l in c["legs"]:
+            h = l["n"] - l["tp_sold"]
+            if h > 0:
+                g = h * bid - kfee(h, bid)
+                l["tp_sold"] += h
+                l["got"] = round(l["got"] + g, 4)
+                got += g
+        self.s["cash"] = round(self.s["cash"] + got, 4)
+        return got
+
+    def cash_out(self, c):
+        for l in c["legs"]:
+            l["n_want"] = l["n"]                                   # unfilled: cancelled
+        if self.held_n(c) <= 0:
+            c.update(cashed=True, settled=True)
+            self.save()
+            return "confirmed", ["Nothing bought - paper CALL cancelled"]
+        try:
+            yb, ya = self.book(self.ticker(c["close"], c["coin"]))
+            bid, _ = side_px(yb, ya, c["side"])
+        except Exception:
+            bid = 0
+        if not bid or bid <= 0:
+            self.save()
+            return "not_sold", ["No buyers right now - the paper CALL rides to settlement"]
+        self.sell_legs(c, bid, "cashout")
+        c["cashed"] = True
+        self.finish(c, "cashed out at %.0fc" % (bid * 100))
+        self.save()
+        return "confirmed", ["Paper CASH OUT at %.0fc: %s" % (bid * 100, self.money(c["pnl"]))]
+
+    @staticmethod
+    def money(v):
+        return ("-$" if v < 0 else "+$") + "%.2f" % abs(v)
+
+    def finish(self, c, how):
+        cost = sum(l["cost"] for l in c["legs"])
+        got = sum(l["got"] for l in c["legs"])
+        c["pnl"] = round(got - cost, 2)
+        c["settled"] = True
+        if any(l["n"] for l in c["legs"]):
+            self.log("call " + how, pnl=c["pnl"], coin=c["coin"], side=c["side"], close=c["close"],
+                     n=sum(l["n"] for l in c["legs"]))
+        else:
+            self.log("call not filled", coin=c["coin"], close=c["close"])
+
+    def step(self):
+        """Work the paper CALLs and settle what's left in closed windows. Called about twice a second."""
+        with self.lock:
+            now = self.clock()
+            changed = False
+            for c in self.s["calls"].values():
+                if c.get("settled"):
+                    continue
+                open_at, close = c["close"] - PERIOD, c["close"]
+                if now < open_at:
+                    continue
+                tk = self.ticker(close, c["coin"])
+                if now < close:
+                    try:
+                        yb, ya = self.book(tk)
+                    except Exception:
+                        continue
+                    if not (yb and ya and 0 < yb < ya < 1):
+                        continue
+                    bid, ask = side_px(yb, ya, c["side"])
+                    for l in c["legs"]:
+                        rem = l["n_want"] - l["n"]
+                        if rem > 0 and now < close - CANCEL_BEFORE and ask <= l["price"] + 1e-9:
+                            px = ask if not l["rested"] else l["price"]
+                            while rem > 0 and rem * px + kfee(rem, px) > self.s["cash"] + 1e-9:
+                                rem -= 1
+                            if rem > 0:
+                                cost = rem * px + kfee(rem, px)
+                                self.s["cash"] = round(self.s["cash"] - cost, 4)
+                                l["n"] += rem
+                                l["cost"] = round(l["cost"] + cost, 4)
+                                self.log("call bought", coin=c["coin"], side=c["side"], n=rem, px=px)
+                                changed = True
+                        if l["n_want"] > l["n"]:
+                            l["rested"] = True
+                        h = l["n"] - l["tp_sold"]
+                        if h > 0 and l.get("tp") and bid >= l["tp"] - 1e-9:
+                            g = h * l["tp"] - kfee(h, l["tp"])
+                            l["tp_sold"] += h
+                            l["got"] = round(l["got"] + g, 4)
+                            self.s["cash"] = round(self.s["cash"] + g, 4)
+                            self.log("call cash out hit", coin=c["coin"], n=h, px=l["tp"])
+                            changed = True
+                    if now >= close - CANCEL_BEFORE:
+                        for l in c["legs"]:
+                            l["n_want"] = l["n"]
+                    if not self.held_n(c) and all(l["n"] == l["n_want"] for l in c["legs"]) and any(l["n"] for l in c["legs"]):
+                        self.finish(c, "cashed out at its price")
+                        changed = True
+                    continue
+                if self.held_n(c) <= 0:
+                    self.finish(c, "done")
+                    changed = True
+                    continue
+                r = self.result(tk) if self.result else ""
+                if r in ("yes", "no"):
+                    win = (r == "yes") == (c["side"] == "YES")
+                    for l in c["legs"]:
+                        h = l["n"] - l["tp_sold"]
+                        if h > 0:
+                            g = float(h) if win else 0.0
+                            l["tp_sold"] += h
+                            l["got"] = round(l["got"] + g, 4)
+                            self.s["cash"] = round(self.s["cash"] + g, 4)
+                    self.finish(c, "settled %s" % ("WON" if win else "lost"))
+                    changed = True
+            for k, p in list(self.s["pos"].items()):                  # scalps left at the window's end
+                if now < p["close"]:
+                    continue
+                r = self.result(p["ticker"]) if self.result else ""
+                if r in ("yes", "no"):
+                    win = (r == "yes") == (p["side"] == "YES")
+                    g = float(p["n"]) if win else 0.0
+                    self.s["cash"] = round(self.s["cash"] + g, 4)
+                    self.log("scalp settled %s" % ("WON" if win else "lost"), pnl=g - p["cost"],
+                             ticker=p["ticker"], side=p["side"], n=p["n"])
+                    del self.s["pos"][k]
+                    changed = True
+            if changed:
+                self.save()
+
+    # ---------------------------------------------------------------- what the app shows
+    def call_view(self, coin, now=None):
+        now = self.clock() if now is None else now
+        c = self.s["calls"].get(coin)
+        if not c or c.get("settled") or c["close"] <= now:
+            return None
+        return {"side": c["side"], "close": c["close"], "coin": coin, "paper": True,
+                "n": sum(l["n"] for l in c["legs"]), "n_want": sum(l["n_want"] for l in c["legs"]),
+                "cancelled": bool(c.get("cancelled")), "cashed": bool(c.get("cashed")),
+                "open_now": c["close"] - PERIOD <= now,
+                "legs": [{"price": l["price"], "dollars": l["dollars"], "tp": l["tp"], "n": l["n"],
+                          "n_want": l["n_want"], "tp_sold": l["tp_sold"]} for l in c["legs"]]}
+
+    def view(self, value=None):
+        """The paper card: balance, P&L since the start, what's open, the last trades."""
+        held = 0.0
+        for p in self.s["pos"].values():
+            held += p["cost"]
+        for c in self.s["calls"].values():
+            if not c.get("settled"):
+                held += sum(l["cost"] * (l["n"] - l["tp_sold"]) / l["n"] for l in c["legs"] if l["n"])
+        hist = [h for h in self.s["hist"] if "pnl" in h]
+        return {"on": self.on(), "budget": self.s["budget"], "cash": round(self.s["cash"], 2),
+                "in_trades": round(held, 2), "pnl": round(self.s["cash"] + held - self.s["budget"], 2),
+                "trades": len(hist), "won": sum(1 for h in hist if h["pnl"] > 0),
+                "last": list(reversed(self.s["hist"][-12:])), "started": self.s.get("started")}
+
+
+# ---------------------------------------------------------------- self-test
+def selftest():
+    import tempfile
+    ok = [0, 0]
+
+    def check(name, cond):
+        ok[0 if cond else 1] += 1
+        print("  %s %s" % ("PASS" if cond else "FAIL", name))
+    d = tempfile.mkdtemp()
+    T = [1796900000.0 - 1796900000.0 % 900 + 300]          # 5 min into a window
+    B = {"book": (0.48, 0.50)}
+    R = {}
+    pp = Paper(d, book=lambda t: B["book"], ticker=lambda close, coin: "%s-%d" % (coin, close),
+               result=lambda t: R.get(t, ""), clock=lambda: T[0], say=lambda *a: None)
+    check("off by default, $100 budget", not pp.on() and pp.view()["cash"] == 100)
+    check("budget must be a number in range", pp.set(budget="abc")[0] == "refused" and pp.set(budget=0)[0] == "refused")
+    st, msg = pp.set(on=True, budget=250)
+    check("ON with a $250 budget", st == "confirmed" and pp.on() and pp.view()["cash"] == 250 and "$250.00" in msg)
+    # a scalp: buy 10 at 50c, sell at 55c
+    n = pp.buy("BTC-X", "YES", 10, 0.50, 0.02, close=T[0] + 600)
+    v = pp.view()
+    check("scalp buy: 10 at 50c + Kalshi's fee ($0.18) off the paper cash",
+          n == 10 and abs(v["cash"] - (250 - 5 - 0.18)) < 1e-6 and pp.held("BTC-X", "YES") == 10)
+    g = pp.sell("BTC-X", "YES", 10, 0.55, 0.02)
+    v = pp.view()
+    check("scalp sell at 55c: +$0.50 less both fees ($0.18 + $0.18) = +$0.14", g == 10 and abs(v["pnl"] - 0.14) < 1e-6
+          and v["last"][0]["pnl"] == 0.14 and not pp.s["pos"])
+    check("can't sell what isn't held", pp.sell("BTC-X", "YES", 5, 0.6, 0.02) == 0)
+    check("a buy bigger than the cash buys what the cash covers", pp.buy("BTC-Y", "NO", 100000, 0.5, 0.02) < 500)
+    pp.s["pos"] = {}
+    pp.s["cash"] = 250.0
+    # a CALL
+    st, m = pp.cmd("CALL UP 0.45 $10 TP0.80")
+    c = pp.s["calls"]["BTC"]
+    check("CALL taken for the NEXT window, not this one", st == "confirmed" and c["close"] == (int(T[0]) // 900 + 2) * 900
+          and "PAPER CALL taken: UP" in m[0] and c["legs"][0]["n_want"] == 21)
+    check("one paper CALL per coin at a time", pp.cmd("CALL DOWN 0.40 $5")[0] == "refused")
+    B["book"] = (0.40, 0.42)
+    pp.step()
+    check("before its window opens: nothing bought even at 42c", c["legs"][0]["n"] == 0)
+    T[0] = c["close"] - 900 + 5
+    B["book"] = (0.46, 0.48)
+    pp.step()
+    check("window open, ask 48c > 45c: waits", c["legs"][0]["n"] == 0 and c["legs"][0]["rested"])
+    s0 = pp.s["cash"]
+    B["book"] = (0.43, 0.44)
+    pp.step()
+    check("ask comes down: fills 21 at the CALL's 45c (resting bid), fee charged",
+          c["legs"][0]["n"] == 21 and abs(s0 - pp.s["cash"] - (21 * 0.45 + kfee(21, 0.45))) < 1e-6)
+    cv = pp.call_view("BTC")
+    check("the app sees it like a real CALL (open now, legs, paper)", cv["open_now"] and cv["paper"] and cv["legs"][0]["n"] == 21)
+    B["book"] = (0.81, 0.83)
+    pp.step()
+    check("bid reaches the 80c cash out: sold at 80c, CALL done with its profit",
+          c["settled"] and c["pnl"] == round(21 * 0.80 - kfee(21, 0.8) - (21 * 0.45 + kfee(21, 0.45)), 2) and c["pnl"] > 6)
+    # settle: a CALL held to the end
+    T[0] = c["close"] + 10
+    B["book"] = (0.50, 0.52)
+    st, m = pp.cmd("CALL DOWN 0.50 $5")
+    c2 = pp.s["calls"]["BTC"]
+    T[0] = c2["close"] - 900 + 1
+    pp.step()
+    check("DOWN at 50c: the DOWN ask is 1 - 50c bid = 50c, so it takes it at once", c2["legs"][0]["n"] == contracts(0.5, 5))
+    T[0] = c2["close"] - 2
+    pp.step()
+    T[0] = c2["close"] + 5
+    pp.step()
+    check("window over, Kalshi hasn't settled yet: still waiting", not c2["settled"])
+    R["BTC-%d" % c2["close"]] = "no"
+    pp.step()
+    n2 = c2["legs"][0]["n"]
+    check("settles on Kalshi's result: DOWN won -> $1 a contract", c2["settled"] and c2["pnl"] == round(n2 - c2["legs"][0]["cost"], 2))
+    T[0] += 900
+    st, m = pp.cmd("CALL ETH UP 0.30 $6")
+    c3 = pp.s["calls"]["ETH"]
+    check("other coins work too", st == "confirmed" and "ETH UP" in m[0])
+    check("cancel before anything is bought", pp.cmd("CALL ETH CANCEL")[0] == "confirmed" and c3["cancelled"])
+    pp.cmd("CALL UP 0.55 $5")
+    c4 = pp.s["calls"]["BTC"]
+    T[0] = c4["close"] - 600
+    B["book"] = (0.50, 0.52)
+    pp.step()
+    B["book"] = (0.60, 0.62)
+    st, m = pp.cmd("CALL CASHOUT")
+    check("CASH OUT sells what's held at the bid", st == "confirmed" and c4["cashed"] and c4["settled"] and c4["pnl"] > 0)
+    # a scalp left open at the window's end settles too
+    pp.buy("BTC-Z", "NO", 4, 0.30, 0.02, close=T[0] + 10)
+    T[0] += 20
+    R["BTC-Z"] = "yes"
+    pp.step()
+    check("a scalp held to the end settles (lost: $0)", not pp.s["pos"] and pp.s["hist"][-1]["what"] == "scalp settled lost")
+    check("FLIP refused in paper", pp.cmd("FLIP $5")[0] == "refused")
+    check("switch off with nothing open", pp.set(on=False)[0] == "confirmed" and not pp.on())
+    pp.set(on=True)
+    pp.cmd("CALL UP 0.45 $10")
+    check("can't switch off with a paper CALL working", pp.set(on=False)[0] == "refused")
+    check("can't switch while a real CALL/scalp is open", Paper(d).set(on=False, real_busy=True)[0] == "refused")
+    st, m = pp.set(reset=True, budget=500)
+    check("Reset with a new budget: clean slate", st == "confirmed" and pp.view()["cash"] == 500 and not pp.s["calls"]
+          and pp.view()["pnl"] == 0)
+    check("kept in paper_state.json across restarts", Paper(d).view()["cash"] == 500 and Paper(d).on())
+    print("paper self-test: %d passed, %d failed" % tuple(ok))
+    return ok[1] == 0
+
+
+if __name__ == "__main__":
+    import sys
+    if "--test" in sys.argv:
+        sys.exit(0 if selftest() else 1)
