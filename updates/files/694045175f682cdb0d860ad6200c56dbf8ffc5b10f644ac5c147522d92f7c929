@@ -1,0 +1,1617 @@
+"""takeprofit.py - sell any open position once its side's bid reaches TP_PRICE (11-24 11:35 the
+owner: "I want to set a take profit when our side hits 89 cents. The 11 cent difference is
+insurance against reversals. 89 cent take profit against ALL bets").
+
+Every TP_POLL seconds: read the account's open positions (every bot's and manual ones - Kalshi
+keeps one net position per market). For each market still open, if the side we hold can be
+sold at TP_PRICE or better (YES held: yes bid >= 0.89; NO held: yes ask <= 0.11), sell the
+whole position at once: an immediate-or-cancel order at TP_PRICE or better. Whatever does not
+fill is tried again on the next pass.
+
+Each sale is logged in takeprofit_log.csv (ticker, side, held, sold, price, fee). The bots ask
+value(ticker, side, n) when they settle a bet: their share of what was sold (sold / held of
+the account's position, the same for everyone in that market) is booked at the sale price,
+and only the rest waits for the market's result.
+
+CASHING OUT CLEARS THE MARKET (11-24 13:01 the owner: "When we cash out it needs to clear all
+resting orders. We just cashed out and lost"). In the 12:45 window the take-profit sold 9 UP
+at 89c, then UP fell back and flip30's 30c and flip40's 40c UP bids filled - and DOWN won.
+So after any sale in a market:
+  - every resting order the account has in that market is cancelled at once (all bots'
+    ladders, longshots, flip bids, CALL rests, the main bot's too); if the list cannot be
+    read, every resting order on the account is swept instead;
+  - the market stays "cashed out" until its close: it is swept again every TP_POLL, and
+    in this process kt.rest_one / kt.taker refuse new buys there from the bots (CALL and
+    manual - the owner's own orders from the phone - still go through).
+cashed_out(ticker) says whether a market has been cashed out (from takeprofit_log.csv, so
+it survives a restart).
+
+THE RATCHET (11-26 15:56 the owner): with TP_TRAIL > 0 (config.json, 0.05 live) reaching
+TP_PRICE does not sell - it ARMS the market. From then on the highest bid our side has shown is
+kept (takeprofit_state.json, so a restart keeps it), and the whole position is sold - taker,
+at the bid - once the bid is TP_TRAIL (5c) or more under that high: 89c armed, 92c seen -> sold
+at 87c or lower. A market that never drops that far is held to settlement. An armed market is
+treated like a cashed-out one at once: resting orders there are cancelled and the bots place
+nothing more there. TP_TRAIL 0 = the old rule (sell at TP_PRICE on the first touch).
+The drop has to HOLD for TP_CONFIRM (1 s - two reads at least a second apart) before it sells
+(11-26 17:06 the owner): at 16:54:54 a one-tick 89c arm and a one-tick 83c read a fraction of a
+second later sold 45 DOWN at 83c, and DOWN won. A real gap (91c -> 70c) still sells a second later.
+Replay on the 81 Insurance sales of 11-24..11-26 (1-second books): +$40 against selling at 89c.
+
+THE REVERSAL BET (11-26 16:53 the owner: "if the insurance sells I want it to immediately take
+50% of the profit from the sale and put it into the opposite side to catch a reversal"): once a
+market's position is all sold, TP_REVERSE_PCT (0.5) of the sale's profit - what Insurance got
+back minus what the account paid for those contracts (its own fills) - buys the OTHER side at
+once (taker, 1c of room). One per market, at most TP_REVERSE_MAX dollars; nothing when the sale
+made no profit. It is an ordinary position after that (the ratchet watches it too), its result
+is logged in takeprofit_reverse_log.csv and it is not part of the debt pool.
+THE LADDER (11-26 18:28 the owner: "Take an additional 10% of that profit and have it run a
+ladder from entry to 1 cent"): TP_LADDER_PCT (0.10) of the same profit rests buy orders on the
+OTHER side, one every 1c from 1c under the reversal bet's price down to 1c, the same dollars on
+each rung (so more contracts on the cheap ones; a rung worth under 1 contract is skipped). The
+cashed-out sweep leaves these orders alone; they settle with the market (logged as "ladder").
+The reversal bet's own ratchet arms at TP_REV_ARM (11-26 18:38 the owner: 50c "for now, but we
+can review that information on tuesday"): once the reversal side's bid reaches 50c the same
+5c / 1 s ratchet watches it. Replay 11-12..11-26 said 89c did better (+101% vs +32% on stake on
+our windows) - the owner chose 50c knowing that; review on Tue 12-01.
+
+TP_ENABLED / TP_PRICE / TP_TRAIL / TP_REVERSE_PCT / TP_POLL in config.json (re-read every pass). The order ids go through
+kalshi_trade's order call, so they are logged as bot orders (manual.py does not take them for
+manual trades).
+"""
+import csv
+import json
+import math
+import os
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+
+import kalshi_trade as kt
+
+LADDER_WATCH = 15.0      # s between checks that the Insurance ladder's rungs are still resting
+LOG = "takeprofit_log.csv"
+CONSOLE = "takeprofit_console.log"
+LOCK = "takeprofit.lock"
+COLS = ["at", "ticker", "side", "held", "sold", "price", "fee", "proceeds", "note"]
+DEF = {"TP_ENABLED": False, "TP_PRICE": 0.89, "TP_POLL": 2.0, "TP_NEAR": 0.05, "TP_FAST_POLL": 0.25,
+       "TP_SKIP_MARTINGALE": True, "TP_TRAIL": 0.0, "TP_REVERSE_PCT": 0.0, "TP_REVERSE_MAX": 25.0, "TP_LADDER_PCT": 0.0, "TP_REV_ARM": 0.0, "TP_REV_RIDE": False, "TP_SKIP_SERIES": "",
+       "TP_CONFIRM": 1.0, "TP_SELL_SECS": 0.0}
+REV_LOG = "takeprofit_reverse_log.csv"
+REV_COLS = ["at", "ticker", "event", "sold_side", "sale_profit", "stake", "side", "n", "price", "cost",
+            "result", "pnl", "note"]
+STATE = "takeprofit_state.json"   # the ratchet: armed markets and the high each one has shown
+# 11-25 12:04 the owner: "No insurance on martingale". A market where the 15-min or hourly
+# Martingale has an open bet is never sold. Kalshi nets each market into one position, so
+# any other bot's bet in that same market is left unsold too.
+MG_STATES = ("martingale_state.json", "martingale_1h_state.json",
+             "solflip_state.json")       # 11-25: the SOL flip holds to the close too
+
+
+def mg_tickers(states=None):
+    """Markets where a Martingale has an open bet, from its state file(s)."""
+    out = set()
+    here = os.path.dirname(os.path.abspath(__file__))
+    for f in (states or MG_STATES):
+        p = f if os.path.isabs(f) else os.path.join(here, f)
+        try:
+            with open(p) as fh:
+                st = json.load(fh)
+        except Exception:
+            continue
+        for pos in (st.get("pos"), (st.get("run") or {}).get("pos")):
+            if isinstance(pos, dict) and pos.get("ticker"):
+                out.add(pos["ticker"])
+    return out
+_LOCK = threading.Lock()
+PATH = None            # tests point this at a temp file; None = takeprofit_log.csv beside this file
+_OUT = set()           # markets cashed out in this process (the log has the rest)
+_ARMED = set()         # markets the ratchet has armed (no new bot orders there either)
+POSITIONS = None       # tests: a stand-in for the account's positions read
+
+
+def read_positions(pk):
+    """{ticker: signed contracts} for every market with a non-zero position, all pages.
+    Raises when the account cannot be read (kt.positions answers {} then, which looks like
+    'nothing held' - 11-26 12:36: Insurance never saw a 20-contract position)."""
+    if POSITIONS is not None:
+        return POSITIONS(pk)
+    out, cur = {}, ""
+    for _ in range(10):
+        q = "?count_filter=position&limit=1000" + ("&cursor=%s" % cur if cur else "")
+        d = kt.call(pk, "GET", "/portfolio/positions", query=q)
+        for mp in (d or {}).get("market_positions", []):
+            try:
+                v = float(mp.get("position_fp") or mp.get("position") or 0)
+            except (TypeError, ValueError):
+                continue
+            if v:
+                out[mp.get("ticker") or mp.get("market_ticker")] = v
+        cur = (d or {}).get("cursor") or ""
+        if not cur:
+            break
+    return out
+_CACHE = {"key": None, "set": frozenset()}
+ALLOW = ("call", "manual", "takeprofit")   # modules whose orders still go through in a cashed-out market
+
+
+def fee(n, p):
+    return math.ceil(round(0.07 * n * p * (1 - p) * 100, 6)) / 100.0
+
+
+def _rows(path):
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+    except Exception:
+        return []
+
+
+def _logpath(log=None):
+    return log or PATH or os.path.join(os.path.dirname(os.path.abspath(__file__)), LOG)
+
+
+def cashed_out(ticker, log=None):
+    """True once the take-profit has sold anything in this market."""
+    if not ticker:
+        return False
+    if ticker in _OUT or ticker in _ARMED:
+        return True
+    path = _logpath(log)
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime, st.st_size)
+    except OSError:
+        return False
+    if _CACHE["key"] != key:
+        with _LOCK:
+            _CACHE["set"] = frozenset(r.get("ticker") for r in _rows(path))
+            _CACHE["key"] = key
+    return ticker in _CACHE["set"]
+
+
+def clear(pk, ticker, xi=2, keep=()):
+    """Cancel every resting order the account has in `ticker` (but the ids in `keep` - the
+    Insurance ladder). Returns how many were cancelled, or -1 when the list could not be read
+    and the whole account was swept (only when nothing is to be kept)."""
+    try:
+        d = kt.call(pk, "GET", "/portfolio/orders", query="?ticker=%s&status=resting&limit=200" % ticker)
+        ids = [o.get("order_id") for o in (d or {}).get("orders", [])
+               if o.get("order_id") and (o.get("ticker") or o.get("market_ticker") or ticker) == ticker
+               and (o.get("status") or "resting") == "resting" and o.get("order_id") not in keep]
+    except Exception:
+        if keep:
+            return 0                     # never sweep the account while a ladder rests
+        kt.cancel_all(pk)
+        return -1
+    if ids:
+        kt.batch_cancel(pk, ids, xi)
+    return len(ids)
+
+
+def _caller():
+    try:
+        return sys._getframe(2).f_globals.get("__name__", "")
+    except Exception:
+        return ""
+
+
+def guard():
+    """Wrap kt.rest_one and kt.taker so no bot opens anything in a cashed-out market.
+    Idempotent. CALL, manual and the take-profit itself are let through."""
+    if getattr(kt.rest_one, "_tp_guard", False):
+        return
+    real_rest, real_taker = kt.rest_one, kt.taker
+
+    def rest_one(pk, ticker, side, price, n, xi, what="scalp: target"):
+        if cashed_out(ticker) and _caller() not in ALLOW:
+            kt._LAST_REFUSAL = "Insurance: %s was cashed out - no new orders there" % ticker
+            return ""
+        return real_rest(pk, ticker, side, price, n, xi, what=what)
+
+    def taker(pk, ticker, side, n, xi, ref_c, cross):
+        if cashed_out(ticker) and _caller() not in ALLOW:
+            return 0.0, ref_c, "Insurance: %s was cashed out - no new orders there" % ticker
+        return real_taker(pk, ticker, side, n, xi, ref_c, cross)
+    rest_one._tp_guard = taker._tp_guard = True
+    rest_one._tp_real, taker._tp_real = real_rest, real_taker
+    kt.rest_one, kt.taker = rest_one, taker
+
+
+def unguard():
+    if getattr(kt.rest_one, "_tp_guard", False):
+        kt.rest_one = kt.rest_one._tp_real
+    if getattr(kt.taker, "_tp_guard", False):
+        kt.taker = kt.taker._tp_real
+
+
+def value(ticker, side, n, log=None, exclude=None):
+    """(dollars from take-profit sales for these n contracts, contracts NOT sold) for a bet of
+    n contracts on `side` ("YES"/"NO") in `ticker`. (0.0, n) if nothing was sold. exclude:
+    leave out sale rows with this note (manual.py: its own scalp-outs are not its sales)."""
+    path = _logpath(log)
+    with _LOCK:
+        rs = [r for r in _rows(path) if r.get("ticker") == ticker and r.get("side") == side
+              and not (exclude and (r.get("note") or "") == exclude)]
+    if not rs or n <= 0:
+        return 0.0, n
+    left, got = float(n), 0.0
+    for r in rs:
+        try:
+            held, sold, px, fe = float(r["held"]), float(r["sold"]), float(r["price"]), float(r["fee"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if held <= 0 or sold <= 0:
+            continue
+        f = min(1.0, sold / held)
+        mine = min(left * f, sold)       # never more than was actually sold (a fill after the sale got none)
+        got += mine * px - fe * (mine / sold)
+        left -= mine
+    left = round(left, 4)
+    return round(got, 4), (0.0 if left < 1e-6 else left)
+
+
+def settle_pnl(ticker, side, n, cost, res, log=None):
+    """(pnl, won, sold_any) of a bet, take-profit sales included. won: the bet made money
+    (a take-profit counts as a win when it paid more than the bet cost)."""
+    v, left = value(ticker, side, n, log)
+    hit = res == ("yes" if side == "YES" else "no")
+    pnl = round(v + (left if hit else 0.0) - cost, 2)
+    if v > 0:
+        return pnl, pnl > 0, True
+    return pnl, hit, False
+
+
+class TakeProfit:
+    def __init__(self, pk, log=LOG, config="config.json", clock=time.time, say=print):
+        self.pk, self.logp, self.cfgp, self.clock, self.say = pk, log, config, clock, say
+        self.last = 0.0
+        self.mk = {}            # ticker -> (exchange index, close ts)
+        self.told = set()
+        self.pos, self.pos_at = {}, 0.0
+        self.hot = False        # 11-24 11:56 the owner: within TP_NEAR (5c) of the price -> check every TP_FAST_POLL
+        self.out = {}           # cashed-out market -> (exchange index, close, last sweep)
+        self.mg_states = None   # tests point this at temp Martingale state files
+        self.loaded = False
+        self.statep = os.path.join(os.path.dirname(os.path.abspath(log)), STATE)
+        self.arm = {}           # the ratchet: ticker -> {"side", "peak", "at", "close", "xi"}
+        self.rev = {}           # the reversal bet: ticker -> {"side", "n", "cost", "close", ...}
+        try:
+            with open(self.statep) as f:
+                js = json.load(f)
+            self.arm = js.get("arm") or {}
+            self.rev = js.get("rev") or {}
+        except Exception:
+            self.arm = {}
+        self.revp = os.path.join(os.path.dirname(os.path.abspath(log)), REV_LOG)
+        self.acc = {}           # ticker -> [proceeds so far, contracts sold so far] of the current sale
+        for t, a in self.arm.items():
+            _ARMED.add(t)
+            self.out[t] = (int(a.get("xi") or 2), float(a.get("close") or 0), 0.0)   # keep it swept
+        self.seen = None        # the held markets last reported in the console
+        self.pos_fail = 0.0
+
+    def c(self, k):
+        try:
+            with open(self.cfgp) as f:
+                v = json.load(f).get(k, DEF[k])
+        except Exception:
+            v = DEF[k]
+        if isinstance(DEF[k], bool):
+            return v is True
+        try:
+            return type(DEF[k])(v)
+        except (TypeError, ValueError):
+            return DEF[k]
+
+    def market(self, ticker):
+        m = self.mk.get(ticker)
+        if m:
+            return m
+        try:
+            d = kt.public("/markets/%s" % ticker)
+            x = d.get("market") or d
+            close = datetime.fromisoformat((x.get("close_time") or "").replace("Z", "+00:00")).timestamp()
+            m = (int(x.get("exchange_index", kt.TRADE_SHARD)), close)
+        except Exception:
+            return None
+        self.mk[ticker] = m
+        return m
+
+    def save_arm(self):
+        try:
+            tmp = self.statep + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"arm": self.arm, "rev": self.rev}, f)
+            os.replace(tmp, self.statep)
+        except Exception as e:
+            self.say("  Insurance: could not save %s: %s" % (self.statep, str(e)[:80]))
+
+    def rev_row(self, **kw):
+        row = dict((k, "") for k in REV_COLS)
+        row.update(at=datetime.now(timezone.utc).isoformat(), **kw)
+        with _LOCK:
+            new = not os.path.exists(self.revp)
+            with open(self.revp, "a", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=REV_COLS)
+                if new:
+                    w.writeheader()
+                w.writerow(row)
+
+    def avg_cost(self, ticker, side):
+        """What the account paid per contract of `side` in this market (its own fills, fees in)."""
+        k = "yes" if side == "YES" else "no"
+        try:
+            d = kt.call(self.pk, "GET", "/portfolio/fills", query="?ticker=%s&limit=200" % ticker)
+        except Exception:
+            return None
+        n = cost = 0.0
+        for f in (d or {}).get("fills", []):
+            if (f.get("ticker") or f.get("market_ticker")) != ticker:
+                continue
+            # the contract the fill gave us (kalshi_trade.fills_for reads it the same way: a sale of
+            # YES is filled as a NO, so it never counts toward the YES we held)
+            if (f.get("side") or f.get("outcome_side") or "").lower() != k:
+                continue
+            try:
+                q = float(f.get("count_fp") or f.get("count") or 0)
+                cost += q * float(f.get("%s_price_dollars" % k) or 0) + float(f.get("fee_cost") or 0)
+                n += q
+            except (TypeError, ValueError):
+                continue
+        return (cost / n) if n > 0 else None
+
+    def ladder_ids(self, ticker):
+        return set(x[0] for x in ((self.rev.get(ticker) or {}).get("ladder") or []))
+
+    def ladder(self, ticker, opp, entry, profit, m):
+        """TP_LADDER_PCT of the profit on the other side: a rung every 1c from entry-1c to 1c, one
+        contract a rung from the top down, repeated while the budget lasts."""
+        lp = max(0.0, min(1.0, self.c("TP_LADDER_PCT")))
+        if lp <= 0:
+            return []
+        budget = round(min(lp * profit, max(0.0, self.c("TP_REVERSE_MAX"))), 2)
+        top = int(round(entry * 100)) - 1
+        if budget <= 0 or top < 1:
+            return []
+        # one contract a rung from the top (nearest the entry) down, again and again while the
+        # budget lasts (11-26 19:15: equal dollars a rung skipped every rung near the entry on a
+        # small budget, so the only orders sat at 3c-1c)
+        rungs = list(range(top, 0, -1))
+        cnt = dict((c, 0) for c in rungs)
+        left = int(round(budget * 100))
+        while left >= 1:
+            more = False
+            for c in rungs:
+                if left >= c:
+                    cnt[c] += 1
+                    left -= c
+                    more = True
+            if not more:
+                break
+        out = []
+        for c in rungs:
+            n = cnt[c]
+            if n < 1:
+                continue
+            # buy NO at c = rest a YES sell at 100-c; buy YES at c = rest a YES bid at c
+            if opp == "NO":
+                oid = kt.rest_one(self.pk, ticker, "ask", round(1.0 - c / 100.0, 4), n, m[0], what="Insurance ladder")
+            else:
+                oid = kt.rest_one(self.pk, ticker, "bid", round(c / 100.0, 4), n, m[0], what="Insurance ladder")
+            if oid:
+                out.append([oid, c, n])
+        if out:
+            self.say("  %s Insurance: ladder in %s - %s %s ($%.2f = %.0f%% of the profit)" % (
+                time.strftime("%H:%M:%S"), ticker, "UP" if opp == "YES" else "DOWN",
+                ", ".join("%dc x%d" % (c, n) for _o, c, n in out), sum(c * n for _o, c, n in out) / 100.0,
+                lp * 100))
+            self.rev_row(ticker=ticker, event="ladder", side=opp, sale_profit="%.2f" % profit,
+                         stake="%.2f" % budget, n="%d" % sum(n for _o, _c, n in out),
+                         note=" ".join("%dc:%d" % (c, n) for _o, c, n in out))
+        return out
+
+    def watch_ladder(self, now):
+        """Every LADDER_WATCH s, note any rung that has left the book before the close - with the
+        exchange's status and fill - so a rung that vanished (11-26 19:10: three rungs gone, no
+        bot had cancelled them) says how."""
+        for t, r in list(self.rev.items()):
+            lad = r.get("ladder") or []
+            if not lad or now >= float(r.get("close") or 0) or now - float(r.get("lw") or 0) < LADDER_WATCH:
+                continue
+            r["lw"] = now
+            try:
+                d = kt.call(self.pk, "GET", "/portfolio/orders", query="?ticker=%s&status=resting&limit=200" % t)
+                live = set(o.get("order_id") for o in (d or {}).get("orders", []))
+            except Exception:
+                continue
+            gone = r.setdefault("gone", [])
+            new = [x for x in lad if x[0] not in live and x[0] not in gone]
+            if not new:
+                continue
+            yb, ya = kt.book_now(t)
+            for oid, c, n in new:
+                gone.append(oid)
+                o = kt.order_by_id(self.pk, oid)
+                q = kt.order_filled(o) if o else None
+                st = str((o or {}).get("status") or "unreadable")
+                self.say("  %s Insurance ladder: the %dc rung (x%d) in %s is off the book - %s, %s filled "
+                         "(yes bid %s)" % (time.strftime("%H:%M:%S"), c, n, t, st,
+                                           "?" if q is None else "%g" % q, "%.3f" % yb if yb else "-"))
+                self.rev_row(ticker=t, event="rung gone", side=r.get("lside") or "", n="%d" % n,
+                             price="%.2f" % (c / 100.0), note="status %s, filled %s" % (st, "?" if q is None else "%g" % q))
+            self.save_arm()
+
+    def reverse(self, ticker, side, proceeds, sold, m, now):
+        """Half the sale's profit on the other side (once per market)."""
+        pct = max(0.0, min(1.0, self.c("TP_REVERSE_PCT")))
+        if pct <= 0 or ticker in self.rev:
+            return None
+        try:
+            import quiet
+            sw = quiet.stop_why(self.cfgp)
+        except Exception:
+            sw = None
+        if sw:
+            self.say("  %s Insurance: no reversal bet in %s - %s" % (time.strftime("%H:%M:%S"), ticker, sw))
+            return None
+        self.rev[ticker] = {"side": "", "n": 0.0, "cost": 0.0, "close": m[1], "at": now}   # once, whatever happens
+        self.save_arm()
+        word = lambda sd: "UP" if sd == "YES" else "DOWN"
+        avg = self.avg_cost(ticker, side)
+        if avg is None:
+            self.say("  %s Insurance: no reversal bet in %s - could not read what the %s cost" % (
+                time.strftime("%H:%M:%S"), ticker, word(side)))
+            return None
+        profit = round(proceeds - avg * sold, 2)
+        if profit <= 0:
+            self.say("  %s Insurance: no reversal bet in %s - the sale made no profit ($%+.2f)" % (
+                time.strftime("%H:%M:%S"), ticker, profit))
+            self.rev_row(ticker=ticker, event="none", sold_side=side, sale_profit="%.2f" % profit, note="no profit")
+            return None
+        stake = round(min(pct * profit, max(0.0, self.c("TP_REVERSE_MAX"))), 2)
+        yb, ya = kt.book_now(ticker)
+        if not (yb and ya):
+            return None
+        opp = "NO" if side == "YES" else "YES"
+        if opp == "NO":      # buy NO = sell YES at the yes bid (1c of room)
+            px = round(1.0 - yb, 4)
+        else:
+            px = round(ya, 4)
+        if not (0.0 < px < 1.0):
+            return None
+        try:
+            lad = self.ladder(ticker, opp, px, profit, m)
+        except Exception as e:
+            lad = []
+            self.say("  %s Insurance: ladder failed in %s: %s" % (time.strftime("%H:%M:%S"), ticker, str(e)[:100]))
+        if lad:
+            self.rev[ticker]["ladder"] = lad
+            self.rev[ticker]["lside"] = opp
+            self.save_arm()
+        per = px + 0.01 + 0.07 * px * (1 - px)
+        k = int(stake / per)
+        if k < 1:
+            self.say("  %s Insurance: no reversal bet in %s - $%.2f buys no %s at %.0fc" % (
+                time.strftime("%H:%M:%S"), ticker, stake, word(opp), px * 100))
+            self.rev_row(ticker=ticker, event="none", sold_side=side, sale_profit="%.2f" % profit,
+                         stake="%.2f" % stake, side=opp, price="%.4f" % px, note="stake under 1 contract")
+            return None
+        if opp == "NO":
+            got, _px, resp = kt.taker(self.pk, ticker, "ask", k, m[0], max(1, int(math.floor(yb * 100 + 1e-6))), 1)
+        else:
+            got, _px, resp = kt.taker(self.pk, ticker, "bid", k, m[0], min(99, int(math.ceil(ya * 100 - 1e-6))), 1)
+        got = float(got or 0)
+        if got <= 0:
+            self.say("  %s Insurance: reversal bet %d %s in %s at %.0fc - no fill (%s)" % (
+                time.strftime("%H:%M:%S"), k, word(opp), ticker, px * 100, str(resp)[:80]))
+            self.rev_row(ticker=ticker, event="nofill", sold_side=side, sale_profit="%.2f" % profit,
+                         stake="%.2f" % stake, side=opp, n="%d" % k, price="%.4f" % px)
+            return None
+        cost = round(got * px + fee(got, px), 2)
+        self.rev[ticker] = {"side": opp, "n": got, "cost": cost, "close": m[1], "at": now,
+                            "profit": profit, "stake": stake, "px": px,
+                            "ladder": (self.rev.get(ticker) or {}).get("ladder") or [], "lside": opp}
+        self.save_arm()
+        self.rev_row(ticker=ticker, event="buy", sold_side=side, sale_profit="%.2f" % profit,
+                     stake="%.2f" % stake, side=opp, n="%g" % got, price="%.4f" % px, cost="%.2f" % cost)
+        msg = "Insurance: reversal bet %g %s at %.0fc in %s ($%.2f = %.0f%% of the $%.2f sale profit)" % (
+            got, word(opp), px * 100, ticker, cost, pct * 100, profit)
+        self.say("  %s %s" % (time.strftime("%H:%M:%S"), msg))
+        try:
+            kt.notify(msg, priority="default", title="REVERSAL BET")
+        except Exception:
+            pass
+        return got
+
+    def settle_rev(self, now):
+        for t, r in list(self.rev.items()):
+            if now < float(r.get("close") or 0) + 5:
+                continue
+            if not r.get("n") and not r.get("ladder"):
+                del self.rev[t]
+                self.save_arm()
+                continue
+            res = kt.market_result(t)
+            if not res:
+                continue
+            if r.get("ladder"):
+                ln = lc = 0.0
+                for oid, c, _n in r["ladder"]:
+                    o = kt.order_by_id(self.pk, oid)
+                    q = kt.order_filled(o) if o else None
+                    if q:
+                        ln += q
+                        lc += q * c / 100.0
+                lpnl = settle_pnl(t, r.get("lside") or r["side"], ln, round(lc, 4), res, self.logp)[0] if ln else 0.0
+                self.rev_row(ticker=t, event="ladder settled", side=r.get("lside") or r["side"], n="%g" % ln,
+                             cost="%.2f" % lc, result=res, pnl="%.2f" % lpnl)
+                self.say("  %s Insurance ladder in %s: %g filled for $%.2f -> $%+.2f" % (
+                    time.strftime("%H:%M:%S"), t, ln, lc, lpnl))
+            if not r.get("n"):
+                del self.rev[t]
+                self.save_arm()
+                continue
+            pnl, won, _s = settle_pnl(t, r["side"], r["n"], r["cost"], res, self.logp)
+            self.rev_row(ticker=t, event="settled", side=r["side"], n="%g" % r["n"], cost="%.2f" % r["cost"],
+                         result=res, pnl="%.2f" % pnl)
+            msg = "Insurance reversal bet %s: %g %s in %s -> $%+.2f" % (
+                "WON" if pnl > 0 else "lost", r["n"], "UP" if r["side"] == "YES" else "DOWN", t, pnl)
+            self.say("  %s %s" % (time.strftime("%H:%M:%S"), msg))
+            if pnl > 0:
+                try:
+                    kt.notify(msg, priority="default", title="REVERSAL BET")
+                except Exception:
+                    pass
+            del self.rev[t]
+            self.save_arm()
+
+    def tell(self, key, msg):
+        if key not in self.told:
+            self.told.add(key)
+            self.say("  %s %s" % (time.strftime("%H:%M:%S"), msg))
+
+    def step(self):
+        now = self.clock()
+        if not self.c("TP_ENABLED"):
+            self.hot = False
+            return
+        slow = max(0.5, self.c("TP_POLL"))
+        gap = min(slow, max(0.1, self.c("TP_FAST_POLL"))) if self.hot else slow
+        if now - self.last < gap:
+            return
+        self.last = now
+        self.sweep(now, slow)
+        tp = min(0.99, max(0.5, self.c("TP_PRICE")))
+        near = max(0.0, min(0.5, self.c("TP_NEAR")))
+        trail = max(0.0, min(0.3, self.c("TP_TRAIL")))
+        if now - self.pos_at >= slow or not self.hot:
+            try:
+                self.pos, self.pos_at = (read_positions(self.pk) or {}), now
+            except Exception as e:
+                # keep the last positions: an unreadable account is not an empty one
+                if now - self.pos_fail >= 60:
+                    self.pos_fail = now
+                    self.say("  %s Insurance: positions read failed (%s) - using the last read" % (
+                        time.strftime("%H:%M:%S"), str(e)[:120]))
+        pos = self.pos
+        held = sorted("%s %s%g" % (t[-14:], "UP " if q > 0 else "DOWN ", abs(q)) for t, q in pos.items() if q)
+        if held != self.seen:
+            self.seen = held
+            self.say("  %s Insurance: holding %s" % (time.strftime("%H:%M:%S"), ", ".join(held) or "nothing"))
+        for t in [t for t, a in self.arm.items() if now >= float(a.get("close") or 0)]:
+            del self.arm[t]                              # closed: settlement decided it
+            _ARMED.discard(t)
+            self.save_arm()
+        try:
+            self.settle_rev(now)
+        except Exception as e:
+            self.tell(("revsettle", int(now // 300)), "Insurance: reversal settle failed: %s" % str(e)[:100])
+        try:
+            self.watch_ladder(now)
+        except Exception as e:
+            self.tell(("ladwatch", int(now // 300)), "Insurance: ladder watch failed: %s" % str(e)[:100])
+        hot = False
+        skip = mg_tickers(self.mg_states) if self.c("TP_SKIP_MARTINGALE") else set()
+        # 11-27 08:21 the owner: no Insurance on ETH (TP_SKIP_SERIES "KXETH"; comma-separated)
+        series = [x.strip().upper() for x in self.c("TP_SKIP_SERIES").split(",") if x.strip()]
+        for ticker, q in list(pos.items()):
+            if not q:
+                continue
+            if any(ticker.upper().startswith(x) for x in series):
+                self.tell(("series", ticker), "Insurance: %s left alone - TP_SKIP_SERIES (no Insurance on "
+                          "that coin)" % ticker)
+                continue
+            if ticker in skip:
+                self.tell(("skip", ticker), "Insurance: %s left alone - a Martingale / SOL flip bet holds it"
+                          % ticker)
+                continue
+            m = self.market(ticker)
+            if not m or now >= m[1] - 1:
+                continue                                 # closed (or about to): settlement decides
+            side = "YES" if q > 0 else "NO"
+            n = abs(float(q))
+            yb, ya = kt.book_now(ticker)
+            if not (yb and ya):
+                continue
+            ours = yb if side == "YES" else round(1.0 - ya, 4)
+            tpx = tp
+            rv = self.rev.get(ticker) or {}
+            if side in (rv.get("side"), rv.get("lside")) and self.c("TP_REV_RIDE"):
+                # 11-26 19:35 the owner: the reversal bet (and its ladder fills) ride to the close
+                self.tell(("ride", ticker), "Insurance: %s %s %g is the reversal bet - riding it to the "
+                          "close, no Insurance on it" % (ticker, "UP" if side == "YES" else "DOWN", n))
+                continue
+            if side in (rv.get("side"), rv.get("lside")) and self.c("TP_REV_ARM") > 0:
+                tpx = min(0.99, max(0.05, self.c("TP_REV_ARM")))   # the reversal bet: its own arming price
+            a = self.arm.get(ticker) if trail > 0 else None
+            if a and a.get("side") != side:
+                a = None                                 # the position flipped sides: start over
+                self.arm.pop(ticker, None)
+            if trail > 0 and a is None and ours >= tpx - 1e-9:
+                # the ratchet: 89c arms it, nothing is sold yet
+                a = self.arm[ticker] = {"side": side, "peak": ours, "at": now, "close": m[1], "xi": m[0]}
+                _ARMED.add(ticker)
+                self.save_arm()
+                k = clear(self.pk, ticker, m[0])
+                self.out[ticker] = (m[0], m[1], now)
+                self.say("  %s Insurance: %s %s %g reached %.0fc - ARMED (sells if the bid drops %.0fc under "
+                         "its high); %s, no new bot orders there" % (
+                             time.strftime("%H:%M:%S"), ticker, "UP" if side == "YES" else "DOWN", n, ours * 100,
+                             trail * 100, "swept ALL resting orders" if k < 0 else
+                             "cancelled %d resting order(s)" % k))
+            if a is not None:
+                hot = True                               # armed: watch it every TP_FAST_POLL
+                if ours > float(a["peak"]) + 1e-9:
+                    a["peak"] = ours
+                    self.save_arm()
+                if not a.get("sell") and ours > float(a["peak"]) - trail + 1e-9:
+                    if a.get("drop_at") is not None:
+                        a["drop_at"] = None              # it came back: that drop was a flicker
+                        self.save_arm()
+                    continue                             # not 5c off the high: keep holding
+                sell_secs = max(0.0, self.c("TP_SELL_SECS"))
+                if not a.get("sell") and sell_secs > 0 and float(m[1]) - now > sell_secs + 1e-9:
+                    # 11-30 14:12 the owner (Dominique's rev. 2, re-checked on this PC's 182 BTC sales:
+                    # +$162 vs selling at once): armed and tracking the high, but it sells only in the
+                    # window's last TP_SELL_SECS (120 s); a drop before that is held
+                    if a.get("drop_at") is not None:
+                        a["drop_at"] = None
+                        self.save_arm()
+                    self.tell(("early", ticker), "Insurance: %s is %.0fc off its high with %.0f s left - holds "
+                              "until the last %.0f s" % (ticker, (float(a["peak"]) - ours) * 100, float(m[1]) - now,
+                                                         sell_secs))
+                    continue
+                confirm = max(0.0, min(10.0, self.c("TP_CONFIRM")))
+                if not a.get("sell") and confirm > 0:
+                    if a.get("drop_at") is None:
+                        a["drop_at"] = now               # 5c off the high: it has to hold TP_CONFIRM first
+                        a["drop_px"] = ours
+                        self.save_arm()
+                        continue
+                    if now - float(a["drop_at"]) < confirm - 1e-9:
+                        continue
+                if not a.get("sell"):
+                    a["sell"] = True                     # triggered: sell all of it, a partial fill included
+                    self.save_arm()
+                limc = int(math.floor(ours * 100 + 1e-6))
+                if side == "YES":    # sell YES at the bid
+                    got, px, resp = kt.taker(self.pk, ticker, "ask", n, m[0], max(1, limc), 0)
+                else:                # sell NO = buy YES at 1 - the NO bid
+                    got, px, resp = kt.taker(self.pk, ticker, "bid", n, m[0], min(99, 100 - limc), 0)
+            else:
+                if ours < tpx - 1e-9:
+                    if ours >= tpx - near - 1e-9:
+                        hot = True                       # close: watch it every TP_FAST_POLL
+                        self.tell(("near", ticker), "Insurance: watching %s - %s %g, bid %.0fc" % (
+                            ticker, "UP" if side == "YES" else "DOWN", n, ours * 100))
+                    continue
+                tpc = int(round(tpx * 100))
+                if side == "YES":    # sell YES at tp or better
+                    got, px, resp = kt.taker(self.pk, ticker, "ask", n, m[0], tpc, 0)
+                else:                # sell NO = buy YES at (1 - tp) or better
+                    got, px, resp = kt.taker(self.pk, ticker, "bid", n, m[0], 100 - tpc, 0)
+            got = float(got or 0)
+            self.pos_at = 0.0                            # re-read the positions next pass
+            if got <= 0:
+                hot = True
+                k = (ticker, int(now // 30))
+                if k not in self.told:
+                    self.told.add(k)
+                    self.say("  %s Insurance: %s %s bid %.2f but no fill - %s" % (
+                        time.strftime("%H:%M:%S"), ticker, side, ours, str(resp)[:100]))
+                continue
+            if a is not None:
+                p = round(max(0.01, min(ours, 0.99)), 4)  # the ratchet sells at the bid it saw
+            else:
+                p = ours if ours >= tpx else tpx        # filled at tp or better; book the price we saw
+                p = round(max(tpx, min(p, 0.99)), 4)
+            fe = fee(got, p)
+            row = {"at": datetime.now(timezone.utc).isoformat(), "ticker": ticker, "side": side,
+                   "held": "%.2f" % n, "sold": "%.2f" % got, "price": "%.4f" % p, "fee": "%.2f" % fe,
+                   "proceeds": "%.2f" % (got * p - fe),
+                   "note": ("" if got >= n - 1e-6 else "partial") + (
+                       (" ratchet: high %.0fc" % (float(a["peak"]) * 100)) if a is not None else "")}
+            with _LOCK:
+                new = not os.path.exists(self.logp)
+                with open(self.logp, "a", newline="", encoding="utf-8") as f:
+                    w = csv.DictWriter(f, fieldnames=COLS)
+                    if new:
+                        w.writeheader()
+                    w.writerow(row)
+            msg = "Insurance: sold %g %s at %.0fc in %s (+$%.2f back)%s" % (
+                got, "UP" if side == "YES" else "DOWN", p * 100, ticker, got * p - fe,
+                (" - %.0fc under its %.0fc high" % ((float(a["peak"]) - p) * 100, float(a["peak"]) * 100))
+                if a is not None else "")
+            self.say("  %s %s" % (time.strftime("%H:%M:%S"), msg))
+            _OUT.add(ticker)
+            k = clear(self.pk, ticker, m[0])
+            self.out[ticker] = (m[0], m[1], now)
+            self.say("  %s Insurance: %s cashed out - %s; no new bot orders there until the close" % (
+                time.strftime("%H:%M:%S"), ticker,
+                "swept ALL resting orders (could not list this market's)" if k < 0 else
+                "cancelled %d resting order(s) there" % k))
+            try:
+                kt.notify(msg, priority="default", title="INSURANCE")
+            except Exception:
+                pass
+            acc = self.acc.setdefault(ticker, [0.0, 0.0])
+            acc[0] += got * p - fe
+            acc[1] += got
+            if got < n - 1e-6:
+                hot = True
+            else:
+                if a is not None:
+                    self.arm.pop(ticker, None)           # all sold: cashed out from here on
+                    _ARMED.discard(ticker)
+                    self.save_arm()
+                self.acc.pop(ticker, None)
+                try:
+                    self.reverse(ticker, side, acc[0], acc[1], m, now)
+                except Exception as e:
+                    self.say("  %s Insurance: reversal bet failed in %s: %s" % (
+                        time.strftime("%H:%M:%S"), ticker, str(e)[:120]))
+                self.pos_at = 0.0
+        self.hot = hot
+
+    def sweep(self, now, slow):
+        """Keep every cashed-out market clear of resting orders until it closes."""
+        if not self.loaded:
+            self.loaded = True
+            for r in _rows(self.logp):
+                t = r.get("ticker") or ""
+                try:
+                    at = datetime.fromisoformat(r.get("at", "").replace("Z", "+00:00")).timestamp()
+                except Exception:
+                    continue
+                if t and t not in self.out and time.time() - at < 3600:
+                    m = self.market(t)
+                    if m and now < m[1]:
+                        _OUT.add(t)
+                        self.out[t] = (m[0], m[1], 0.0)
+        for t, (xi, close, last) in list(self.out.items()):
+            if now >= close:
+                del self.out[t]
+                continue
+            if now - last < slow:
+                continue
+            self.out[t] = (xi, close, now)
+            k = clear(self.pk, t, xi, keep=self.ladder_ids(t))
+            if k:
+                self.say("  %s Insurance: %s is cashed out - %s" % (
+                    time.strftime("%H:%M:%S"), t, "swept ALL resting orders" if k < 0 else
+                    "cancelled %d more resting order(s)" % k))
+
+
+def run(log=None, lock_path=LOCK):
+    import martingale as mg
+
+    def say(*a):
+        line = " ".join(str(x) for x in a)
+        if log:
+            try:
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:
+                pass
+        else:
+            print(line)
+    lock = mg.take_lock(lock_path)
+    while lock is None:
+        time.sleep(30)
+        lock = mg.take_lock(lock_path)
+    bot = TakeProfit(kt.load_key(), say=say)
+    guard()
+    say("===== Insurance started %s =====" % datetime.now(timezone.utc).isoformat())
+    if bot.c("TP_TRAIL") > 0:
+        say("  REAL MONEY (Insurance, ratchet): every open position (all bots and manual) is ARMED when its side's bid "
+            "reaches %.0fc, then sold once the bid drops %.0fc under its high (held to settlement if it never does); "
+            "TP_ENABLED %s" % (bot.c("TP_PRICE") * 100, bot.c("TP_TRAIL") * 100, "on" if bot.c("TP_ENABLED") else "OFF"))
+    else:
+        say("  REAL MONEY (Insurance): every open position (all bots and manual) is sold as soon as its side can be sold "
+            "at %.0fc or better; TP_ENABLED %s" % (bot.c("TP_PRICE") * 100, "on" if bot.c("TP_ENABLED") else "OFF"))
+    say("  after a sale every resting order in that market is cancelled and the bots place nothing more there")
+    while True:
+        try:
+            bot.step()
+        except Exception as e:
+            say("  step failed: %s" % str(e)[:200])
+            time.sleep(2)
+        time.sleep(0.05 if bot.hot else 0.5)
+
+
+def selftest():
+    import tempfile
+    ok = [True]
+
+    def check(name, cond):
+        print("  %-84s %s" % (name, "PASS" if cond else "FAIL"))
+        ok[0] &= bool(cond)
+    d = tempfile.mkdtemp()
+    names = ("public", "book_now", "taker", "positions", "notify", "call", "batch_cancel", "cancel_all", "rest_one",
+             "market_result", "order_by_id", "order_filled")
+    saved = dict((n, getattr(kt, n)) for n in names)
+    W = {"t": 1000.0, "pos": {}, "book": {}, "orders": [], "fill": None}
+    kt.public = lambda route: {"market": {"exchange_index": 2, "close_time": "2030-01-01T00:00:00Z"}}
+    kt.book_now = lambda t: W["book"].get(t, (0.5, 0.51))
+    kt.positions = lambda pk: dict(W["pos"])
+    global POSITIONS
+    POSITIONS = lambda pk: kt.positions(pk)
+    kt.notify = lambda body, priority="default", title=None: None
+    W["resting"] = {}          # ticker -> [order ids]
+    W["cancelled"], W["swept"], W["listfail"] = [], [0], [False]
+
+    W["fills"] = []
+
+    def call(pk, method, route, body=None, query=""):
+        if route == "/portfolio/fills":
+            return {"fills": list(W["fills"])}
+        if W["listfail"][0]:
+            raise RuntimeError("HTTP 500")
+        t = query.split("ticker=")[1].split("&")[0]
+        return {"orders": [{"order_id": i, "ticker": t, "status": "resting"} for i in W["resting"].get(t, [])]}
+    kt.call = call
+
+    def batch_cancel(pk, ids, xi):
+        W["cancelled"].extend(ids)
+        for t in W["resting"]:
+            W["resting"][t] = [i for i in W["resting"][t] if i not in ids]
+    kt.batch_cancel = batch_cancel
+
+    def cancel_all(pk):
+        W["swept"][0] += 1
+        W["resting"] = {}
+    kt.cancel_all = cancel_all
+    rested = []
+
+    def rest_one(pk, t, side, price, n, xi, what=""):
+        rested.append((t, what, side, price))
+        W["resting"].setdefault(t, []).append("oid-%d" % len(rested))
+        return "oid-%d" % len(rested)
+    kt.rest_one = rest_one
+    W["obi"] = {}              # order id -> what order_by_id returns
+    kt.order_by_id = lambda pk, oid: W["obi"].get(oid)
+    kt.order_filled = lambda o: float(o.get("fill_count_fp") or 0) if isinstance(o, dict) else None
+
+    def taker(pk, t, side, n, xi, ref, cross):
+        W["orders"].append((t, side, n, ref, cross))
+        got = n if W["fill"] is None else W["fill"]
+        if got:
+            W["pos"][t] = W["pos"].get(t, 0) + (-got if side == "ask" else got)
+        return got, ref, "{}"
+    kt.taker = taker
+    cfgp = os.path.join(d, "config.json")
+    logp = os.path.join(d, LOG)
+
+    def setcfg(**kw):
+        with open(cfgp, "w") as f:
+            json.dump(dict({"TP_ENABLED": True}, **kw), f)
+    setcfg()
+    out = []
+    tp = TakeProfit(None, log=logp, config=cfgp, clock=lambda: W["t"], say=out.append)
+
+    def step():
+        W["t"] += 3
+        tp.step()
+    try:
+        W["pos"] = {"A": 30.0}
+        W["book"] = {"A": (0.88, 0.90)}
+        step()
+        check("YES held, bid 88c -> nothing sold", not W["orders"])
+        W["book"] = {"A": (0.89, 0.91)}
+        step()
+        check("YES 30 held, bid 89c -> sells all 30 at 89c or better (ask side, no cross)",
+              W["orders"] == [("A", "ask", 30.0, 89, 0)] and not W["pos"].get("A"))
+        r = _rows(logp)
+        check("... logged: held 30, sold 30 at 0.89, fee %.2f" % fee(30, 0.89),
+              len(r) == 1 and r[0]["sold"] == "30.00" and r[0]["price"] == "0.8900" and r[0]["fee"] == "%.2f" % fee(30, 0.89))
+        v, left = value("A", "YES", 10, logp)
+        check("value: a bot's 10 of the 30 -> 10 x 0.89 - 1/3 of the fee, none left",
+              abs(v - (8.9 - fee(30, 0.89) / 3)) < 1e-6 and left == 0.0)
+        pnl, won, sold = settle_pnl("A", "YES", 10, 5.0, "no", logp)
+        check("settle_pnl: bought 10 for $5, sold at 89c, the market then went NO -> a WIN of $%.2f" % pnl,
+              won and sold and abs(pnl - round(8.9 - fee(30, 0.89) / 3 - 5.0, 2)) < 1e-9)
+        pnl, won, sold = settle_pnl("A", "YES", 10, 9.0, "no", logp)
+        check("... bought at 90c, sold at 89c -> a small loss, not a win", not won and pnl < 0)
+        pnl, won, sold = settle_pnl("B", "NO", 10, 5.0, "no", logp)
+        check("nothing sold in B -> settles as usual (+$5.00)", pnl == 5.0 and won and not sold)
+        W["orders"] = []
+        W["pos"] = {"C": -20.0}
+        W["book"] = {"C": (0.10, 0.11)}
+        step()
+        check("NO 20 held, yes ask 11c (NO bid 89c) -> buys YES 20 at 11c or better (closes the NO)",
+              W["orders"] == [("C", "bid", 20.0, 11, 0)])
+        v, left = value("C", "NO", 20, logp)
+        check("... value for the NO bet: 20 x 0.89 - fee", abs(v - (17.8 - fee(20, 0.89))) < 1e-6 and left == 0)
+        W["orders"] = []
+        W["pos"] = {"D": 40.0}
+        W["book"] = {"D": (0.93, 0.95)}
+        W["fill"] = 25.0
+        step()
+        W["fill"] = None
+        step()
+        r = [x for x in _rows(logp) if x["ticker"] == "D"]
+        check("partial fill (25 of 40) -> tried again next pass for the other 15",
+              len(r) == 2 and r[0]["note"] == "partial" and r[1]["held"] == "15.00" and r[1]["sold"] == "15.00")
+        v, left = value("D", "YES", 8, logp)
+        check("... a bot's 8 of the 40: all sold across the two sales (%.4f left)" % left, left == 0.0 and v > 0)
+        W["orders"] = []
+        setcfg(TP_ENABLED=False)
+        W["pos"] = {"E": 5.0}
+        W["book"] = {"E": (0.97, 0.98)}
+        step()
+        check("TP_ENABLED false -> nothing", not W["orders"])
+        setcfg(TP_PRICE=0.95)
+        step()
+        check("TP_PRICE 0.95: bid 97c -> sells", W["orders"] and W["orders"][0][3] == 95)
+        W["orders"] = []
+        tp.mk["F"] = (2, W["t"] + 0.5)
+        W["pos"] = {"F": 5.0}
+        W["book"] = {"F": (0.99, 1.0)}
+        setcfg()
+        step()
+        check("a market at its close -> left to settle", not W["orders"])
+        # 11-24 11:56 the owner: within 5c of 89c, check more often than every 2 s
+        reads = [0]
+        bk = kt.book_now
+
+        def counted(t):
+            reads[0] += 1
+            return bk(t)
+        kt.book_now = counted
+        W["orders"] = []
+        W["pos"] = {"G": 12.0}
+        W["book"] = {"G": (0.80, 0.82)}
+        W["t"] += 5
+        tp.step()
+        check("bid 80c (9c away) -> not hot", not tp.hot)
+        r0 = reads[0]
+        W["t"] += 0.3
+        tp.step()
+        check("... so nothing is read again 0.3 s later (every 2 s)", reads[0] == r0)
+        W["book"] = {"G": (0.85, 0.86)}
+        W["t"] += 2.0
+        tp.step()
+        check("bid 85c (4c away) -> hot", tp.hot and not W["orders"])
+        W["book"] = {"G": (0.89, 0.90)}
+        W["t"] += 0.3
+        tp.step()
+        check("... 0.3 s later the bid is 89c -> sold at once (not 2 s later)", W["orders"] == [("G", "ask", 12.0, 89, 0)])
+        check("... and nothing left: not hot any more", not tp.hot)
+        W["orders"] = []
+        W["pos"] = {"H": -8.0}
+        W["book"] = {"H": (0.13, 0.15)}                  # NO side: 85c
+        W["t"] += 2.0
+        tp.step()
+        check("NO held at 85c -> hot too", tp.hot)
+        setcfg(TP_NEAR=0.02)
+        W["t"] += 2.0
+        tp.step()
+        check("TP_NEAR 0.02: 85c is 4c away -> not hot", not tp.hot)
+        kt.book_now = bk
+
+        # 11-24 13:01 the owner: "When we cash out it needs to clear all resting orders"
+        W["orders"], W["cancelled"] = [], []
+        W["resting"] = {"J": ["flip30-bid", "flip40-bid", "long-1"], "K": ["other"]}
+        W["pos"] = {"J": 9.0}
+        W["book"] = {"J": (0.89, 0.90)}
+        W["t"] += 3
+        tp.step()
+        check("sale in J -> all 3 resting orders in J cancelled at once, K's left alone",
+              sorted(W["cancelled"]) == ["flip30-bid", "flip40-bid", "long-1"] and W["resting"]["K"] == ["other"])
+        check("... and J is cashed out, K is not", cashed_out("J") and not cashed_out("K"))
+        check("... told in the console", any("cancelled 3 resting order(s)" in x for x in out))
+        guard()
+        guard()
+        check("guard() twice wraps once", kt.rest_one._tp_real is rest_one)
+        g = {"__name__": "flip30", "kt": kt}
+        exec("def place():\n    return kt.rest_one(None, 'J', 'bid', 0.30, 36, 2, what='flip30')\n"
+             "def take():\n    return kt.taker(None, 'J', 'bid', 36, 2, 30, 0)\n"
+             "def other():\n    return kt.rest_one(None, 'K', 'bid', 0.30, 36, 2, what='flip30')\n", g)
+        n0, o0 = len(rested), len(W["orders"])
+        check("a bot (flip30) resting in cashed-out J -> refused, nothing sent",
+              g["place"]() == "" and len(rested) == n0 and "cashed out" in kt._LAST_REFUSAL)
+        r = g["take"]()
+        check("a bot taker buy in J -> refused (0 filled), nothing sent", r[0] == 0.0 and len(W["orders"]) == o0)
+        check("the same bot in K (not cashed out) -> goes through", g["other"]() and len(rested) == n0 + 1)
+        g2 = {"__name__": "call", "kt": kt}
+        exec("def place():\n    return kt.rest_one(None, 'J', 'bid', 0.30, 5, 2, what='CALL')\n", g2)
+        check("CALL (the owner's phone order) in J -> still goes through", g2["place"]() and len(rested) == n0 + 2)
+        W["resting"]["J"] = ["late-rest"]
+        W["t"] += 3.0
+        tp.step()
+        check("a rest that shows up in J later is swept on a later pass", "late-rest" in W["cancelled"])
+        W["resting"]["J"] = ["x"]
+        tp.out["J"] = (2, W["t"] + 1, 0.0)
+        W["t"] += 3
+        tp.step()
+        check("after J closes it is no longer swept", "J" not in tp.out and "x" not in W["cancelled"])
+        unguard()
+        check("unguard() restores kt.rest_one / kt.taker", kt.rest_one is rest_one and kt.taker is taker)
+        # the list cannot be read -> sweep the whole account
+        W["listfail"][0] = True
+        W["pos"] = {"L": 4.0}
+        W["book"] = {"L": (0.90, 0.91)}
+        W["t"] += 3
+        tp.step()
+        W["listfail"][0] = False
+        check("list fails after a sale -> every resting order on the account swept", W["swept"][0] >= 1 and cashed_out("L"))
+        # the 12:45 window: 9 UP sold, then 36 UP filled later at 30c and DOWN won
+        lp2 = os.path.join(d, "tp2.csv")
+        with open(lp2, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=COLS)
+            w.writeheader()
+            w.writerow({"at": "x", "ticker": "M", "side": "YES", "held": "9.00", "sold": "9.00",
+                        "price": "0.8900", "fee": "0.07", "proceeds": "7.94", "note": ""})
+        pnl, won, _s = settle_pnl("M", "YES", 9, 4.66, "no", lp2)
+        check("the hybrid's 9 sold at 89c -> +$3.28", pnl == 3.28 and won)
+        pnl, won, _s = settle_pnl("M", "YES", 36, 10.80, "no", lp2)
+        check("36 bought AFTER a 9-contract sale can't be credited more than the 9 sold (was +$20.96: now $%+.2f)"
+              % pnl, pnl < 0 and not won)
+        # a fresh TakeProfit picks recent cashed-out markets up again from the log (a restart)
+        _OUT.clear()
+        tp3 = TakeProfit(None, log=logp, config=cfgp, clock=lambda: W["t"], say=out.append)
+        tp3.mk["J"] = (2, W["t"] + 600)
+        W["resting"] = {"J": ["after-restart"]}
+        W["pos"] = {}
+        W["t"] += 3
+        tp3.step()
+        check("after a restart a still-open cashed-out market is swept again", "after-restart" in W["cancelled"])
+        # 11-25 12:04 the owner: "No insurance on martingale"
+        sp = os.path.join(d, "mg_state.json")
+        with open(sp, "w") as f:
+            json.dump({"run": {"level": 1, "pos": {"ticker": "Q", "side": "NO", "n": 10}}, "pos": None}, f)
+        tp3.mg_states = (sp,)
+        tp3.mk["Q"] = (2, W["t"] + 600)
+        tp3.mk["S"] = (2, W["t"] + 600)
+        W["pos"] = {"Q": -10.0, "S": 6.0}
+        W["book"] = {"Q": (0.03, 0.05), "S": (0.93, 0.94)}
+        o0 = len(W["orders"])
+        W["t"] += 3
+        tp3.step()
+        sold = [o[0] for o in W["orders"][o0:]]
+        check("Martingale's market Q at 95c+ is NOT sold; another bot's S at 93c is (%s)" % sold,
+              "Q" not in sold and "S" in sold)
+        check("mg_tickers reads run.pos and pos", mg_tickers((sp,)) == {"Q"})
+        with open(sp, "w") as f:
+            json.dump({"run": None, "pos": {"ticker": "Q2"}}, f)
+        check("... and the top-level pos", mg_tickers((sp,)) == {"Q2"})
+        # ---- the ratchet (11-26 15:56 the owner): arm at 89c, sell 5c under the high
+        d2 = tempfile.mkdtemp()
+        cfg2 = os.path.join(d2, "config.json")
+        log2 = os.path.join(d2, LOG)
+
+        def setcfg2(**kw):
+            with open(cfg2, "w") as f:
+                json.dump(dict({"TP_ENABLED": True, "TP_TRAIL": 0.05, "TP_CONFIRM": 0.0}, **kw), f)
+        setcfg2()
+        out2 = []
+        rt = TakeProfit(None, log=log2, config=cfg2, clock=lambda: W["t"], say=out2.append)
+        _OUT.clear()
+        _ARMED.clear()
+        W["orders"], W["cancelled"] = [], []
+        W["resting"] = {"R": ["flip30-bid", "long-2"]}
+        W["pos"] = {"R": 20.0}
+        W["fill"] = None
+
+        def rstep(book):
+            W["book"] = {"R": book}
+            W["t"] += 3
+            rt.step()
+        rstep((0.88, 0.89))
+        check("ratchet: bid 88c -> nothing", not W["orders"] and "R" not in rt.arm)
+        rstep((0.89, 0.90))
+        check("bid 89c -> ARMED, nothing sold", not W["orders"] and rt.arm.get("R", {}).get("peak") == 0.89)
+        check("... the market's resting orders are cancelled and bots are blocked there",
+              sorted(W["cancelled"]) == ["flip30-bid", "long-2"] and cashed_out("R"))
+        check("... told in the console", any("ARMED" in x for x in out2))
+        check("... and it is watched every TP_FAST_POLL", rt.hot)
+        rstep((0.92, 0.93))
+        check("bid 92c -> the high is 92c, still held", not W["orders"] and rt.arm["R"]["peak"] == 0.92)
+        rstep((0.88, 0.89))
+        check("bid 88c (4c under the 92c high) -> still held", not W["orders"])
+        rt2 = TakeProfit(None, log=log2, config=cfg2, clock=lambda: W["t"], say=out2.append)
+        check("a restart keeps the arm and the 92c high (takeprofit_state.json)",
+              rt2.arm.get("R", {}).get("peak") == 0.92 and "R" in rt2.out)
+        rt = rt2
+        rstep((0.87, 0.88))
+        check("bid 87c (5c under 92c) -> sells all 20 at the bid (ask side, 87c)",
+              W["orders"] == [("R", "ask", 20.0, 87, 0)] and not W["pos"].get("R"))
+        r = [x for x in _rows(log2) if x["ticker"] == "R"]
+        check("... logged at 0.87 with the high in the note",
+              len(r) == 1 and r[0]["price"] == "0.8700" and "high 92c" in r[0]["note"])
+        check("... disarmed, and the market stays cashed out", "R" not in rt.arm and cashed_out("R"))
+        # a gap: 91c -> 70c sells at 70c
+        W["orders"] = []
+        W["pos"] = {"G2": 29.0}
+        W["book"] = {"G2": (0.91, 0.92)}
+        W["t"] += 3
+        rt.step()
+        W["book"] = {"G2": (0.70, 0.72)}
+        W["t"] += 3
+        rt.step()
+        check("gap 91c -> 70c: sold at 70c (whatever is bid)", W["orders"] == [("G2", "ask", 29.0, 70, 0)])
+        # NO side, a sub-cent bid
+        W["orders"] = []
+        W["pos"] = {"N2": -13.0}
+        W["book"] = {"N2": (0.05, 0.07)}                  # NO bid 93c
+        W["t"] += 3
+        rt.step()
+        W["book"] = {"N2": (0.11, 0.123)}                 # NO bid 87.7c -> 5.3c under 93
+        W["t"] += 3
+        rt.step()
+        check("NO held: armed at 93c, NO bid 87.7c -> buys YES 13 at 13c or better (12.3c ask)",
+              W["orders"] == [("N2", "bid", 13.0, 13, 0)])
+        # a partial fill: the rest is sold even if the bid bounces back
+        W["orders"] = []
+        W["pos"] = {"P2": 30.0}
+        W["book"] = {"P2": (0.90, 0.91)}
+        W["t"] += 3
+        rt.step()
+        W["fill"] = 10.0
+        W["book"] = {"P2": (0.85, 0.86)}
+        W["t"] += 3
+        rt.step()
+        W["fill"] = None
+        W["book"] = {"P2": (0.88, 0.89)}
+        W["t"] += 3
+        rt.pos_at = 0.0
+        rt.step()
+        check("partial fill (10 of 30) -> the other 20 sold next pass, bounce or not",
+              [o[2] for o in W["orders"]] == [30.0, 20.0] and not W["pos"].get("P2"))
+        # never drops 5c -> held to settlement, disarmed at the close
+        W["orders"] = []
+        W["pos"] = {"H2": 12.0}
+        rt.mk["H2"] = (2, W["t"] + 20)
+        for b in (0.89, 0.93, 0.96, 0.99):
+            W["book"] = {"H2": (b, b + 0.005)}
+            W["t"] += 3
+            rt.step()
+        check("89c -> 99c, never 5c off the high -> nothing sold", not W["orders"] and rt.arm["H2"]["peak"] == 0.99)
+        W["t"] += 30
+        rt.step()
+        check("... after the close the arm is dropped (settlement decides)", "H2" not in rt.arm and not W["orders"])
+        # TP_TRAIL 0: the old rule
+        setcfg2(TP_TRAIL=0.0)
+        W["pos"] = {"O2": 5.0}
+        W["book"] = {"O2": (0.89, 0.90)}
+        W["t"] += 3
+        rt.step()
+        check("TP_TRAIL 0 -> sells at 89c on the first touch (the old rule)", W["orders"] == [("O2", "ask", 5.0, 89, 0)])
+        setcfg2()
+        # the positions read fails -> the last positions are kept, and it is said
+        W["orders"] = []
+        W["pos"] = {"F2": 9.0}
+        W["book"] = {"F2": (0.80, 0.81)}
+        rt.pos_at = 0.0
+        W["t"] += 3
+        rt.step()
+        keep = POSITIONS
+
+        def boom(pk):
+            raise RuntimeError("HTTP 429")
+        POSITIONS = boom
+        W["book"] = {"F2": (0.90, 0.91)}
+        rt.pos_at = 0.0
+        W["t"] += 3
+        rt.step()
+        POSITIONS = keep
+        check("positions read fails -> the last read is kept (F2 still watched: armed at 90c)", "F2" in rt.arm)
+        check("... and the failure is in the console", any("positions read failed" in x for x in out2))
+        check("the console says what is held", any("holding" in x and "F2" in x for x in out2))
+        # the real reader: count_filter=position, every page
+        pages = {"": {"market_positions": [{"ticker": "X1", "position_fp": "5.00"},
+                                           {"ticker": "X0", "position_fp": "0.00"}], "cursor": "c2"},
+                 "c2": {"market_positions": [{"ticker": "X2", "position_fp": "-3.00"}], "cursor": ""}}
+        seen_q = []
+
+        def pcall(pk, method, route, body=None, query=""):
+            seen_q.append(query)
+            cur = query.split("cursor=")[1] if "cursor=" in query else ""
+            return pages[cur]
+        kt.call = pcall
+        POSITIONS = None
+        got = read_positions(None)
+        POSITIONS = keep
+        kt.call = call
+        check("read_positions: non-zero only, both pages (%s)" % got, got == {"X1": 5.0, "X2": -3.0}
+              and "count_filter=position" in seen_q[0] and "cursor=c2" in seen_q[1])
+        # ---- TP_SELL_SECS (11-30 14:12): armed, but it sells only in the last 120 s
+        setcfg2(TP_SELL_SECS=120)
+        W["orders"] = []
+        W["pos"] = {"S1": 30.0}
+        W["fill"] = None
+        rt.mk["S1"] = (2, W["t"] + 600)
+
+        def sstep(dt, bid):
+            W["book"] = {"S1": (bid, bid + 0.01)}
+            W["t"] += dt
+            rt.last = 0.0
+            rt.pos_at = 0.0
+            rt.step()
+        sstep(3, 0.93)
+        check("TP_SELL_SECS 120: 93c arms", "S1" in rt.arm and not W["orders"])
+        sstep(3, 0.80)
+        check("... 13c off the high with ~594 s left -> held, not sold", not W["orders"] and "S1" in rt.arm)
+        sstep(3, 0.97)
+        check("... the high still climbs (97c)", rt.arm["S1"]["peak"] == 0.97)
+        sstep(470, 0.93)
+        check("... 4c off with ~121 s left -> held", not W["orders"])
+        sstep(5, 0.91)
+        check("... inside the last 120 s, 6c under the 97c high -> sold at the bid (91c)",
+              W["orders"] == [("S1", "ask", 30.0, 91, 0)])
+        W["orders"] = []
+        W["pos"] = {"S2": 10.0}
+        rt.mk["S2"] = (2, W["t"] + 600)
+        for dt, b in ((3, 0.93), (3, 0.98), (480, 0.99)):
+            W["book"] = {"S2": (b, b + 0.01)}
+            W["t"] += dt
+            rt.last = 0.0
+            rt.pos_at = 0.0
+            rt.step()
+        check("... never 5c off its high in the last 120 s -> held to the close", not W["orders"])
+        setcfg2(TP_SELL_SECS=0)
+        W["orders"] = []
+        W["pos"] = {"S3": 10.0}
+        rt.mk["S3"] = (2, W["t"] + 600)
+        for dt, b in ((3, 0.93), (3, 0.87)):
+            W["book"] = {"S3": (b, b + 0.01)}
+            W["t"] += dt
+            rt.last = 0.0
+            rt.pos_at = 0.0
+            rt.step()
+        check("TP_SELL_SECS 0: as before, sold at once with 594 s left", W["orders"] == [("S3", "ask", 10.0, 87, 0)])
+        W["pos"] = {}
+        # ---- TP_CONFIRM (11-26 17:06): the 5c drop has to hold a second before it sells
+        setcfg2(TP_CONFIRM=1.0)
+        W["orders"] = []
+        W["pos"] = {"C1": 45.0}
+        W["fill"] = None
+        rt.mk["C1"] = (2, W["t"] + 600)
+
+        def cstep(dt, bid):
+            W["book"] = {"C1": (bid, bid + 0.01)}
+            W["t"] += dt
+            rt.last = 0.0
+            rt.pos_at = 0.0
+            rt.step()
+        cstep(3, 0.89)
+        check("confirm: 89c arms", "C1" in rt.arm and not W["orders"])
+        cstep(0.3, 0.83)
+        check("a flicker to 83c 0.3 s later -> NOT sold yet (the 16:54 sale)", not W["orders"])
+        cstep(0.3, 0.88)
+        check("... back to 88c -> the drop is forgotten", not W["orders"] and rt.arm["C1"].get("drop_at") is None)
+        cstep(0.3, 0.84)
+        cstep(0.5, 0.84)
+        check("84c again, held 0.5 s -> still not sold", not W["orders"])
+        cstep(0.6, 0.84)
+        check("... held 1.1 s -> sold, at the bid then (84c)", W["orders"] == [("C1", "ask", 45.0, 84, 0)])
+        W["orders"] = []
+        W["pos"] = {"C2": 29.0}
+        rt.mk["C2"] = (2, W["t"] + 600)
+        for dt, b in ((3, 0.91), (0.3, 0.70), (1.0, 0.68)):
+            W["book"] = {"C2": (b, b + 0.01)}
+            W["t"] += dt
+            rt.last = 0.0
+            rt.pos_at = 0.0
+            rt.step()
+        check("a real gap 91c -> 70c -> sold a second later at the bid then (68c)",
+              W["orders"] == [("C2", "ask", 29.0, 68, 0)])
+        setcfg2()
+        # ---- the reversal bet (11-26 16:53): half the sale's profit on the other side
+        setcfg2(TP_REVERSE_PCT=0.5)
+        pushes = []
+        kt.notify = lambda body, priority="default", title=None: pushes.append((title, body))
+        W["orders"] = []
+        W["pos"] = {"V1": 20.0}
+        rt.mk["V1"] = (2, W["t"] + 400)
+        W["fills"] = [{"ticker": "V1", "side": "yes", "action": "buy", "count_fp": "20.00",
+                       "yes_price_dollars": "0.4000", "fee_cost": "0.34"},
+                      {"ticker": "OTHER", "side": "yes", "action": "buy", "count_fp": "99.00",
+                       "yes_price_dollars": "0.9000", "fee_cost": "0"}]
+        for b in ((0.89, 0.90), (0.92, 0.93), (0.86, 0.87)):
+            W["book"] = {"V1": b}
+            W["t"] += 3
+            rt.step()
+        prof = round(20 * 0.86 - fee(20, 0.86) - (20 * 0.40 + 0.34), 2)
+        stake = round(0.5 * prof, 2)
+        k = int(stake / (0.14 + 0.01 + 0.07 * 0.14 * 0.86))
+        check("ratchet sells 20 UP at 86c (bought at 40c) -> profit $%.2f -> reversal: %d DOWN at 14c with $%.2f"
+              % (prof, k, stake), W["orders"][:2] == [("V1", "ask", 20.0, 86, 0), ("V1", "ask", k, 86, 1)])
+        check("... the account now holds %d DOWN" % k, W["pos"].get("V1") == -k)
+        rr = [x for x in _rows(rt.revp) if x["ticker"] == "V1"]
+        check("... logged in takeprofit_reverse_log.csv", rr and rr[-1]["event"] == "buy" and rr[-1]["side"] == "NO")
+        check("... and pushed", any(t == "REVERSAL BET" for t, _b in pushes))
+        W["orders"] = []
+        W["fills"].append({"ticker": "V1", "side": "no", "action": "buy", "count_fp": "%d.00" % k,
+                           "no_price_dollars": "0.1400", "fee_cost": "0.10"})
+        for b in ((0.09, 0.10), (0.14, 0.15)):       # the DOWN bet itself: 90c, then 85c -> the ratchet sells it
+            W["book"] = {"V1": b}
+            W["t"] += 3
+            rt.pos_at = 0.0
+            rt.step()
+        check("the reversal bet is watched by the ratchet too (its %d DOWN sold at 85c)" % k,
+              W["orders"] and W["orders"][0][:3] == ("V1", "bid", float(k)))
+        check("... but one reversal bet per market: no second one", not [o for o in W["orders"] if o[4] == 1])
+        rt3 = TakeProfit(None, log=log2, config=cfg2, clock=lambda: W["t"], say=out2.append)
+        check("a restart remembers the reversal bet", rt3.rev.get("V1", {}).get("n") == k)
+        kt.market_result = lambda t: "no"
+        W["t"] = rt3.rev["V1"]["close"] + 10
+        rt3.pos = {}
+        rt3.step()
+        rr = [x for x in _rows(rt.revp) if x["ticker"] == "V1"]
+        check("the market went DOWN -> the reversal bet settles as a win, logged and dropped",
+              rr[-1]["event"] == "settled" and float(rr[-1]["pnl"]) > 0 and "V1" not in rt3.rev)
+        # no profit -> no reversal bet
+        W["orders"] = []
+        W["pos"] = {"V2": 10.0}
+        rt3.mk["V2"] = (2, W["t"] + 400)
+        W["fills"] = [{"ticker": "V2", "side": "yes", "action": "buy", "count_fp": "10.00",
+                       "yes_price_dollars": "0.9000", "fee_cost": "0.07"}]
+        for b in ((0.90, 0.91), (0.85, 0.86)):
+            W["book"] = {"V2": b}
+            W["t"] += 3
+            rt3.step()
+        check("bought at 90c, ratchet sold at 85c (a loss) -> no reversal bet",
+              W["orders"] == [("V2", "ask", 10.0, 85, 0)])
+        rr = [x for x in _rows(rt3.revp) if x["ticker"] == "V2"]
+        check("... logged as 'no profit'", rr and rr[-1]["note"] == "no profit" and float(rr[-1]["sale_profit"]) < 0)
+        # NO held -> the reversal buys YES at the yes ask
+        W["orders"] = []
+        W["pos"] = {"V3": -10.0}
+        rt3.mk["V3"] = (2, W["t"] + 400)
+        W["fills"] = [{"ticker": "V3", "side": "no", "action": "buy", "count_fp": "10.00",
+                       "no_price_dollars": "0.5000", "fee_cost": "0.18"},
+                      {"ticker": "V3", "side": "yes", "action": "buy", "count_fp": "50.00",
+                       "yes_price_dollars": "0.9500", "fee_cost": "0.17"}]   # another side's buys: not our cost
+        for b in ((0.09, 0.10), (0.14, 0.15)):       # NO bid 90c, then 85c
+            W["book"] = {"V3": b}
+            W["t"] += 3
+            rt3.step()
+        k3 = int(round(0.5 * round(10 * 0.85 - fee(10, 0.85) - 5.18, 2), 2) / (0.15 + 0.01 + 0.07 * 0.15 * 0.85))
+        check("NO held (cost 51.8c), sold at 85c -> reversal buys %d YES at the 15c ask (bid side, 1c room)" % k3,
+              len(W["orders"]) == 2 and W["orders"][1][:3] == ("V3", "bid", k3) and W["orders"][1][3] == 15
+              and W["orders"][1][4] == 1)
+        # off
+        setcfg2(TP_REVERSE_PCT=0.0)
+        W["orders"] = []
+        W["pos"] = {"V4": 10.0}
+        rt3.mk["V4"] = (2, W["t"] + 400)
+        W["fills"] = [{"ticker": "V4", "side": "yes", "action": "buy", "count_fp": "10.00",
+                       "yes_price_dollars": "0.4000", "fee_cost": "0.17"}]
+        for b in ((0.90, 0.91), (0.85, 0.86)):
+            W["book"] = {"V4": b}
+            W["t"] += 3
+            rt3.step()
+        check("TP_REVERSE_PCT 0 -> the sale only", len(W["orders"]) == 1)
+        # the cap
+        setcfg2(TP_REVERSE_PCT=0.5, TP_REVERSE_MAX=1.0)
+        W["orders"] = []
+        W["pos"] = {"V5": 100.0}
+        rt3.mk["V5"] = (2, W["t"] + 400)
+        W["fills"] = [{"ticker": "V5", "side": "yes", "action": "buy", "count_fp": "100.00",
+                       "yes_price_dollars": "0.3000", "fee_cost": "1.47"}]
+        for b in ((0.90, 0.91), (0.85, 0.86)):
+            W["book"] = {"V5": b}
+            W["t"] += 3
+            rt3.step()
+        check("TP_REVERSE_MAX $1 caps the stake (5 DOWN at 15c, not ~160)",
+              len(W["orders"]) == 2 and W["orders"][1][2] == int(1.0 / (0.15 + 0.01 + 0.07 * 0.15 * 0.85)))
+        # ---- the ladder (11-26 18:28): 10% of the profit, a rung every 1c from entry-1c to 1c
+        setcfg2(TP_REVERSE_PCT=0.2, TP_LADDER_PCT=0.10)
+        W["orders"] = []
+        del rested[:]
+        W["pos"] = {"L1": 40.0}
+        rt3.mk["L1"] = (2, W["t"] + 400)
+        W["fills"] = [{"ticker": "L1", "side": "yes", "count_fp": "40.00", "yes_price_dollars": "0.4000",
+                       "fee_cost": "0.68"}]
+        for b in ((0.89, 0.90), (0.84, 0.85)):           # sold at 84c -> the other side's ask 16c
+            W["book"] = {"L1": b}
+            W["t"] += 3
+            rt3.step()
+        prof = round(40 * 0.84 - fee(40, 0.84) - (40 * 0.40 + 0.68), 2)
+        bud = round(0.10 * prof, 2)
+        cnt, left = dict((c, 0) for c in range(15, 0, -1)), int(round(bud * 100))
+        while left >= 1:                                  # 1 a rung from 15c down, repeated
+            for c in range(15, 0, -1):
+                if left >= c:
+                    cnt[c] += 1
+                    left -= c
+        want = [(c, cnt[c]) for c in range(15, 0, -1) if cnt[c]]
+        lad = [x for x in rested if x[1] == "Insurance ladder"]
+        check("ladder: $%.2f over 15 rungs 15c..1c -> %s" % (bud, ", ".join("%dc x%d" % w for w in want)),
+              len(lad) == len(want) and want[0][0] == 15)
+        check("... spends the whole budget, top rungs at least as big as any lower one is short",
+              sum(c * n for c, n in want) == int(round(bud * 100)) and all(n >= 1 for _c, n in want[:3]))
+        led = (rt3.rev.get("L1") or {}).get("ladder") or []
+        check("... the rungs' prices and sizes", [(c, n) for _o, c, n in led] == want)
+        check("... each rung buys DOWN (rests a YES sell at 100c minus the rung)",
+              all(x[2] == "ask" and abs(x[3] - (1 - c / 100.0)) < 1e-9 for x, (c, _n) in zip(lad, want)))
+        check("... logged", any(x["event"] == "ladder" for x in _rows(rt3.revp) if x["ticker"] == "L1"))
+        # the watch: all rungs resting -> nothing said; one vanishes unfilled -> said once, with its status
+        W["t"] += LADDER_WATCH + 1
+        rt3.step()
+        check("ladder watch: every rung still resting -> no 'off the book' line",
+              not any("off the book" in x for x in out2))
+        gone_id, gone_c = led[0][0], led[0][1]
+        W["resting"]["L1"] = [i for i in W["resting"]["L1"] if i != gone_id]
+        W["obi"][gone_id] = {"order_id": gone_id, "status": "canceled", "fill_count_fp": "0.00"}
+        W["t"] += LADDER_WATCH + 1
+        rt3.step()
+        said = [x for x in out2 if "off the book" in x]
+        check("... the %dc rung vanishes -> said once: 'canceled, 0 filled'" % gone_c,
+              len(said) == 1 and ("the %dc rung" % gone_c) in said[0] and "canceled, 0 filled" in said[0])
+        check("... and logged as 'rung gone'", any(x["event"] == "rung gone" and x["ticker"] == "L1"
+                                                    for x in _rows(rt3.revp)))
+        W["t"] += LADDER_WATCH + 1
+        rt3.step()
+        check("... not said again", len([x for x in out2 if "off the book" in x]) == 1)
+        W["resting"]["L1"].append(gone_id)          # back for the sweep test below
+        # the sweep keeps the ladder
+        W["resting"] = {"L1": [o for o, _c, _n in led] + ["some-bot-order"]}
+        W["cancelled"] = []
+        W["t"] += 3
+        rt3.step()
+        check("the cashed-out sweep cancels the bots' orders but NOT the ladder",
+              W["cancelled"] == ["some-bot-order"])
+        # settlement: two rungs filled, the market reversed (DOWN won)
+        fills = {led[-1][0]: led[-1][2], led[-2][0]: led[-2][2]}
+        kt.order_by_id = lambda pk, oid: {"order_id": oid, "fill_count_fp": "%.2f" % fills.get(oid, 0)}
+        kt.order_filled = lambda o: float(o.get("fill_count_fp") or 0)
+        kt.market_result = lambda t: "no"
+        W["t"] = rt3.rev["L1"]["close"] + 10
+        rt3.pos = {}
+        rt3.step()
+        q = led[-1][2] + led[-2][2]
+        c = (led[-1][2] * led[-1][1] + led[-2][2] * led[-2][1]) / 100.0
+        rr = [x for x in _rows(rt3.revp) if x["ticker"] == "L1" and x["event"] == "ladder settled"]
+        check("ladder settles: %d filled for $%.2f, DOWN won -> $%+.2f" % (q, c, q - c),
+              rr and abs(float(rr[-1]["pnl"]) - round(q - c, 2)) < 0.011 and float(rr[-1]["n"]) == q)
+        check("... and the reversal bet settles too", any(x["event"] == "settled" for x in _rows(rt3.revp)
+                                                          if x["ticker"] == "L1") and "L1" not in rt3.rev)
+        setcfg2(TP_LADDER_PCT=0.0)
+        # ---- TP_REV_ARM (11-26 18:38): the reversal bet's ratchet arms at 50c
+        setcfg2(TP_REVERSE_PCT=0.2, TP_REV_ARM=0.50)
+        W["orders"] = []
+        W["pos"] = {"A5": 30.0}
+        rt3.mk["A5"] = (2, W["t"] + 600)
+        W["fills"] = [{"ticker": "A5", "side": "yes", "count_fp": "30.00", "yes_price_dollars": "0.4000",
+                       "fee_cost": "0.51"}]
+        for b in ((0.90, 0.91), (0.85, 0.86)):         # sold at 85c -> reversal DOWN at 15c
+            W["book"] = {"A5": b}
+            W["t"] += 3
+            rt3.step()
+        kr = W["pos"].get("A5")
+        check("TP_REV_ARM: a reversal bet was bought (%s DOWN)" % kr, kr and kr < 0)
+        W["orders"] = []
+        W["book"] = {"A5": (0.51, 0.52)}                # DOWN bid 48c: not yet
+        W["t"] += 3
+        rt3.step()
+        check("... DOWN bid 48c -> not armed", "A5" not in rt3.arm)
+        W["book"] = {"A5": (0.49, 0.50)}                # DOWN bid 50c -> armed
+        W["t"] += 3
+        rt3.step()
+        check("... DOWN bid 50c -> the reversal bet is ARMED at 50c", rt3.arm.get("A5", {}).get("peak") == 0.5)
+        W["book"] = {"A5": (0.38, 0.39)}                # DOWN 61c: the high
+        W["t"] += 3
+        rt3.step()
+        W["book"] = {"A5": (0.44, 0.45)}                # DOWN 55c (6c off)
+        W["t"] += 3
+        rt3.step()
+        W["t"] += 3
+        rt3.step()
+        check("... high 61c, then 55c for over a second -> sold at 55c",
+              W["orders"] and W["orders"][-1][:2] == ("A5", "bid") and W["orders"][-1][3] == 45)
+        # TP_REV_RIDE (11-26 19:35): no Insurance on the reversal bet at all
+        setcfg2(TP_REVERSE_PCT=0.2, TP_REV_ARM=0.50, TP_REV_RIDE=True)
+        W["orders"] = []
+        W["pos"] = {"A7": 30.0}
+        rt3.mk["A7"] = (2, W["t"] + 600)
+        W["fills"] = [{"ticker": "A7", "side": "yes", "count_fp": "30.00", "yes_price_dollars": "0.4000",
+                       "fee_cost": "0.51"}]
+        for b in ((0.90, 0.91), (0.85, 0.86)):         # sold at 85c -> reversal DOWN at 15c
+            W["book"] = {"A7": b}
+            W["t"] += 3
+            rt3.step()
+        kr = W["pos"].get("A7")
+        check("TP_REV_RIDE: the sale and the reversal bet happen as before (%s DOWN)" % kr,
+              kr and kr < 0 and len(W["orders"]) == 2)
+        W["orders"] = []
+        for b in ((0.40, 0.41), (0.05, 0.06), (0.30, 0.31), (0.30, 0.31), (0.30, 0.31)):   # DOWN 60c, 95c, 70c
+            W["book"] = {"A7": b}
+            W["t"] += 3
+            rt3.step()
+        check("... DOWN runs to 95c then drops to 70c -> never armed, never sold",
+              not W["orders"] and "A7" not in rt3.arm)
+        check("... said once: riding it to the close", len([x for x in out2 if "riding it to the close" in x and "A7" in x]) == 1)
+        W["pos"] = {"A8": 10.0}                         # an ordinary position is still insured
+        rt3.mk["A8"] = (2, W["t"] + 600)
+        W["book"] = {"A8": (0.90, 0.91)}
+        W["t"] += 3
+        rt3.step()
+        check("... an ordinary position still arms at 89c", "A8" in rt3.arm)
+        # TP_SKIP_SERIES (11-27 08:21): no Insurance on ETH
+        setcfg2(TP_REVERSE_PCT=0.2, TP_REV_ARM=0.50, TP_REV_RIDE=True, TP_SKIP_SERIES="KXETH, kxxrp")
+        W["pos"] = {"KXETH15M-E1": 10.0, "KXXRP15M-X1": 10.0, "KXBTC15M-B1": 10.0}
+        for t in W["pos"]:
+            rt3.mk[t] = (2, W["t"] + 600)
+        W["book"] = dict((t, (0.92, 0.93)) for t in W["pos"])
+        W["t"] += 3
+        rt3.step()
+        rt3.step()
+        check("TP_SKIP_SERIES 'KXETH, kxxrp': ETH and XRP at 92c not armed, BTC armed",
+              "KXETH15M-E1" not in rt3.arm and "KXXRP15M-X1" not in rt3.arm and "KXBTC15M-B1" in rt3.arm)
+        check("... said once each", len([x for x in out2 if "KXETH15M-E1 left alone - TP_SKIP_SERIES" in x]) == 1)
+        W["book"]["KXETH15M-E1"] = (0.50, 0.51)
+        W["orders"] = []
+        W["t"] += 3
+        rt3.step()
+        check("... ETH drops to 50c: not sold", not [o for o in W["orders"] if o[0] == "KXETH15M-E1"])
+        setcfg2(TP_REVERSE_PCT=0.2, TP_REV_ARM=0.50, TP_REV_RIDE=True)
+        W["pos"] = {"A8": 10.0}
+        # FULL STOP (11-26 19:57): the sale still happens, no reversal bet or ladder after it
+        import quiet as _q
+        bsp = os.path.join(os.path.dirname(os.path.abspath(cfg2)), "bot_state.json")
+        with open(bsp, "w") as f:
+            json.dump({"day": (_q.ct(time.time()) + _q.timedelta(hours=1)).strftime("%Y-%m-%d"), "stopped": True,
+                       "baseline": 235.03}, f)
+        setcfg2(TP_REVERSE_PCT=0.2, TP_LADDER_PCT=0.10)
+        W["orders"] = []
+        del rested[:]
+        W["pos"] = {"S1": 30.0}
+        rt3.mk["S1"] = (2, W["t"] + 600)
+        W["fills"] = [{"ticker": "S1", "side": "yes", "count_fp": "30.00", "yes_price_dollars": "0.4000",
+                       "fee_cost": "0.51"}]
+        for b in ((0.90, 0.91), (0.85, 0.86)):
+            W["book"] = {"S1": b}
+            W["t"] += 3
+            rt3.step()
+        check("FULL STOP: Insurance still sells (1 order), but no reversal bet and no ladder",
+              len(W["orders"]) == 1 and W["orders"][0][1] == "ask" and not [x for x in rested if x[1] == "Insurance ladder"])
+        check("... and says why", any("no reversal bet in S1 - FULL STOP" in x for x in out2))
+        os.remove(bsp)
+        setcfg2(TP_REVERSE_PCT=0.2, TP_REV_ARM=0.50)
+        # an ordinary position still arms at 89c
+        W["orders"] = []
+        W["pos"] = {"A6": 10.0}
+        rt3.mk["A6"] = (2, W["t"] + 600)
+        W["book"] = {"A6": (0.60, 0.61)}
+        W["t"] += 3
+        rt3.step()
+        check("... an ordinary bot position at 60c is NOT armed (89c still applies)", "A6" not in rt3.arm)
+        setcfg2()
+    finally:
+        unguard()
+        for n, f in saved.items():
+            setattr(kt, n, f)
+        _ARMED.clear()
+    POSITIONS = None
+    print("  takeprofit self-test: %s" % ("ALL PASSED" if ok[0] else "FAILED"))
+    return ok[0]
+
+
+if __name__ == "__main__":
+    if "--test" in sys.argv:
+        sys.exit(0 if selftest() else 1)
+    run()
