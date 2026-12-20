@@ -842,7 +842,8 @@ let DDBUSY = false;
 async function doubleDown() {
   if (DDBUSY) return; DDBUSY = true; $("dd").disabled = true;
   banner("sending", "DOUBLE DOWN…");
-  try { const r = await api("/api/scalp", {action: "double"});
+  const onBot = !(S && S.scalp && S.scalp.open) && BOTBET;       // 12-19: no scalp open -> the bot's bet
+  try { const r = await api("/api/scalp", {action: onBot ? "bot_double" : "double"});
     banner(r.status, r.status === "confirmed" ? "DOUBLED DOWN" : "NOT DOUBLED", [r.msg]);
   } catch (e) { banner("refused", "NOT DOUBLED", ["couldn't reach your PC"]); }
   DDBUSY = false; $("dd").disabled = false;
@@ -1140,8 +1141,21 @@ async function scalpStop() {
     : (HEAD[r.status] || r.status), [r.msg]);
   else banner("no_answer", "NO CONNECTION – the bot sells by itself in a few seconds");
 }
+// 12-19 08:30 the owner: "if it buys up I want the up button to give me the ability to sell" - while the bot
+// holds a bet in this window (and no scalp is open) its side's button is SELL, in Tap and Hold alike
+let BOTBET = null;
+async function botSell() {
+  banner("sending", "SELLING the bot's bet…");
+  const r = await api("/api/scalp", {action: "bot_sell", sent: Date.now() / 1000 + CLK}).catch(() => null);
+  if (r) banner(r.status, r.status === "confirmed" ? "SOLD" : r.status === "selling" ? "SELLING – trying again every second"
+    : r.status === "partly_sold" && /still selling/.test(r.msg || "") ? "PARTLY SOLD – still selling the rest"
+    : (HEAD[r.status] || r.status), [r.msg]);
+  else banner("no_answer", "NO CONNECTION to your PC – the bot's bet was not sold");
+}
 function wireScalp(btn, s) {
   const down = e => { e.preventDefault();
+    if (BOTBET && !(S && S.scalp && S.scalp.open) && !starting && !held && (BOTBET.side === "YES") === (s === "UP")) {
+      botSell(); return; }
     if (mode === "hold" && !held && S && S.scalp && S.scalp.open && !starting) { scalpStop(); return; }   // held while away: a tap sells it
     if (mode === "hold") { if (held) return; held = true; scalpStart(s); }
     else { if (S && S.scalp && S.scalp.open) scalpStop(); else scalpStart(s); } };
@@ -1208,6 +1222,8 @@ let CLK = 0;
 function livePnl(s) {
   const parts = [], o = s.scalp && s.scalp.open;
   if (o && o.now_pnl != null && (o.coin || "BTC") === COIN) parts.push({k: "Scalp", pnl: o.now_pnl, value: o.bid != null ? o.n * o.bid : 0});
+  const bb = s.scalp && s.scalp.bot;
+  if (bb && bb.now_pnl != null && (bb.coin || "BTC") === COIN) parts.push({k: "Bot", pnl: bb.now_pnl, value: bb.bid != null ? bb.n * bb.bid : 0});
   const c = callPnl(s);
   if (c) parts.push(Object.assign({k: "Call"}, c));
   if (!parts.length) return null;
@@ -1901,6 +1917,7 @@ function render(s) {
   $("tRev").textContent = "REVERSALS: " + (s.reversals == null ? "?" : s.reversals ? "ON" : "OFF");
   $("tRev").className = "grow " + (s.reversals ? "green" : s.reversals === false ? "red" : "");
   const sc = s.scalp || {}, o = sc.open;
+  const bb = BOTBET = !o && sc.bot && (sc.bot.coin || "BTC") === COIN ? sc.bot : null;
   if (o) { const sw = o.side === "YES" ? "UP" : "DOWN";
     $("scalpInfo").innerHTML = (o.selling ? `<b style="color:#ffb84d">SELLING ${o.n} ${sw}…</b> trying every second · ` : "") +
       `<b>Holding ${o.n} ${sw}</b> @ ${Math.round(o.buy_px * 100)}¢ · bid ${o.bid != null ? Math.round(o.bid * 100) + "¢" : "-"}` +
@@ -1910,6 +1927,14 @@ function render(s) {
     const dd = $("dd"), canDD = mode === "tap" && !o.selling && o.dd_add > 0 && (o.coin || "BTC") === COIN;
     dd.style.display = canDD ? "" : "none";
     if (canDD) { const a = Number(o.dd_add); dd.textContent = `⇈ DOUBLE DOWN +$${a % 1 ? a.toFixed(2) : a.toFixed(0)}`; }
+  } else if (bb) {                       // 12-19 the bot's own bet: its P&L, SELL on its side, Double Down
+    const sw = bb.side === "YES" ? "UP" : "DOWN";
+    $("scalpInfo").innerHTML = `<b>Bot bet: ${bb.n} ${sw}</b> @ ${Math.round(bb.buy_px * 100)}¢ · bid ${bb.bid != null ? Math.round(bb.bid * 100) + "¢" : "-"}` +
+      ` · break-even ${bb.break_even ? Math.round(bb.break_even * 100) + "¢" : "-"} · now <b class="${bb.now_pnl >= 0 ? "pos" : "neg"}">${bb.now_pnl != null ? money(bb.now_pnl) : "-"}</b>`;
+    $("sUp").textContent = bb.side === "YES" ? "SELL" : "▲ UP"; $("sDown").textContent = bb.side === "NO" ? "SELL" : "▼ DOWN";
+    const dd = $("dd"), canDD = bb.dd_add > 0;
+    dd.style.display = canDD ? "" : "none";
+    if (canDD) { const a = Number(bb.dd_add); dd.textContent = `⇈ DOUBLE DOWN +$${a % 1 ? a.toFixed(2) : a.toFixed(0)}`; }
   } else { $("sUp").textContent = "▲ UP"; $("sDown").textContent = "▼ DOWN"; $("dd").style.display = "none";
     const la = sc.last; $("scalpInfo").innerHTML = la ? `Last scalp: ${la.sold} of ${la.n} sold` + (la.pnl != null ? ` · <b class="${la.pnl >= 0 ? "pos" : "neg"}">${money(la.pnl)}</b>` : "") +
       (la.left ? ` · ${la.left} riding` : "") + (la.how === "dead-man" ? " · sold by the safety cut-off" : la.how === "auto-close" ? " · cashed out before the window closed"
@@ -1930,7 +1955,7 @@ function render(s) {
   STRIP = R ? {R: R, now: s.now, strike: s.strike} : null; strips();
   $("dotCall").style.display = c && !c.cancelled && !c.settled ? "block" : "none";
   fillSettings(false);
-  $("dotScalp").style.display = o ? "block" : "none";
+  $("dotScalp").style.display = o || bb ? "block" : "none";
   if (overflow() > 0) fit();                             // new text pushed something off screen: fit again now
 }
 // Kalshi-style: a smooth line that fades in from the left, a soft gradient glow under it, and a soft
