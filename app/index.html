@@ -134,11 +134,11 @@
   .sw.pos { --gc:46,230,160; } .sw.neg { --gc:255,77,94; }
   /* 12-21 22:28: "The pulse needs to be brighter. The frequency only related to how far in the process it is" -
      the same bright pulse for every run; only the speed changes: 3rd slow, 4th faster, 5th+ fastest */
-  .sw.g1 { animation:swp 1.6s ease-in-out infinite; }
-  .sw.g2 { animation:swp 1.0s ease-in-out infinite; }
-  .sw.g3 { animation:swp 0.55s ease-in-out infinite; }
-  @keyframes swp { 0%,100% { box-shadow:inset 0 0 0 1.5px rgba(var(--gc),.7), 0 0 4px 1px rgba(var(--gc),.4); background:rgba(var(--gc),.18); }
-                   50% { box-shadow:inset 0 0 0 2px rgba(var(--gc),1), 0 0 16px 5px rgba(var(--gc),1); background:rgba(var(--gc),.5); } }
+  /* 12-22 11:18 the owner: "Instead of the pulsing ... can we just have it glow" - a steady glow on the run that is
+     still going: 3 in a row a little, 4 more, 5+ the max */
+  .sw.g1 { box-shadow:inset 0 0 0 1.5px rgba(var(--gc),.75), 0 0 7px 2px rgba(var(--gc),.55); background:rgba(var(--gc),.24); }
+  .sw.g2 { box-shadow:inset 0 0 0 1.5px rgba(var(--gc),.9), 0 0 11px 3px rgba(var(--gc),.75); background:rgba(var(--gc),.34); }
+  .sw.g3 { box-shadow:inset 0 0 0 2px rgba(var(--gc),1), 0 0 16px 5px rgba(var(--gc),.95); background:rgba(var(--gc),.46); }
   canvas { width:100%; flex:1; min-height:40px; display:block; margin:3px 0; }
   #login { display:none; margin-top:20px; }
   #auth { display:none; margin-top:20px; flex-direction:column; gap:8px; }
