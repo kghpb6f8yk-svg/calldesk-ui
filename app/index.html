@@ -112,6 +112,14 @@
   .win .t { color:var(--dim); width:96px; } .win .a { width:24px; text-align:center; }
   .win .v { width:92px; text-align:right; font-weight:600; }
   .stripbox { display:flex; flex-direction:column; min-height:0; }
+  /* 12-21 22:19 the owner: "It is so convenient to see the windows tab while scalping. Is there a way we could
+     see both in the scalp tab?" - the last windows as a row of chips, newest on the left; tap for the full list */
+  .swins { display:flex; gap:4px; overflow-x:auto; scrollbar-width:none; padding:5px 6px !important; cursor:pointer; flex:none; }
+  .swins::-webkit-scrollbar { display:none; }
+  .sw { flex:1 0 40px; display:flex; flex-direction:column; align-items:center; border-radius:8px; padding:2px 1px; line-height:1.15; }
+  .sw .t { font-size:10px; color:var(--dim); } .sw .a { font-size:13px; font-weight:800; } .sw .v { font-size:10px; font-weight:600; }
+  .sw.pos { background:rgba(22,196,127,.13); box-shadow:inset 0 0 0 1px rgba(46,230,160,.25); }
+  .sw.neg { background:rgba(255,77,94,.12); box-shadow:inset 0 0 0 1px rgba(255,77,94,.25); }
   canvas { width:100%; flex:1; min-height:40px; display:block; margin:3px 0; }
   #login { display:none; margin-top:20px; }
   #auth { display:none; margin-top:20px; flex-direction:column; gap:8px; }
@@ -728,6 +736,7 @@ having a close button" -->
           <button id="dd" class="ddb orange" style="display:none" onclick="doubleDown()">⇈ DOUBLE DOWN</button></div>
         <div id="scalpInfo" style="margin-top:6px; min-height:34px" class="dim">-</div>
       </div>
+      <div class="card swins" id="swins" onclick="tab('Wins')" title="Last windows - tap for the full list"></div>
       <div class="card stripbox" style="flex:0 1 170px">
         <div class="head" style="align-items:center">
           <div class="seg rng" id="rng"><button data-r="120">LIVE</button><button data-r="300">5M</button><button data-r="900">15M</button><button data-r="3600">1H</button></div>
@@ -1942,6 +1951,10 @@ function render(s) {
   $("wins").innerHTML = (s.windows || []).map(w => `<div class="win"><span class="t">${hm(w.close - 900)}–${hm(w.close)}</span>
     <span class="a ${w.result === "yes" ? "pos" : "neg"}">${w.result === "yes" ? "▲" : "▼"}</span>
     <span class="v ${w.result === "yes" ? "pos" : "neg"}">${w.diff == null ? "" : moneyP(w.diff)}</span></div>`).join("");
+  const shortP = v => { const a = Math.abs(v); return (v < 0 ? "-" : "+") + (a >= 10 ? Math.round(a) : a.toFixed(a >= 1 ? 1 : dec())); };
+  $("swins").innerHTML = (s.windows || []).map(w => { const c = w.result === "yes" ? "pos" : "neg";   // the same windows, as chips
+    return `<div class="sw ${c}"><span class="t">${hm(w.close - 900)}</span><span class="a ${c}">${w.result === "yes" ? "▲" : "▼"}</span>` +
+      `<span class="v ${c}">${w.diff == null ? "" : shortP(w.diff)}</span></div>`; }).join("") || '<span class="dim">no windows yet</span>';
   // the ACTUAL 24-hour high / low (Coinbase, every 5 s by the server); without it, today's from the bot's log
   const h = s.h24 || H24web, d = s.day;
   const R = h ? {high: h.high, low: h.low, last: (d && d.last) || h.last, trail: d ? d.trail : []}
