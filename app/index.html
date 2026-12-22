@@ -1952,9 +1952,14 @@ function render(s) {
     <span class="a ${w.result === "yes" ? "pos" : "neg"}">${w.result === "yes" ? "▲" : "▼"}</span>
     <span class="v ${w.result === "yes" ? "pos" : "neg"}">${w.diff == null ? "" : moneyP(w.diff)}</span></div>`).join("");
   const shortP = v => { const a = Math.abs(v); return (v < 0 ? "-" : "+") + (a >= 10 ? Math.round(a) : a.toFixed(a >= 1 ? 1 : dec())); };
-  $("swins").innerHTML = (s.windows || []).map(w => { const c = w.result === "yes" ? "pos" : "neg";   // the same windows, as chips
+  // 12-21 22:22 the owner: read left to right - oldest on the left, newest on the right (scrolled into view)
+  const swW = (s.windows || []).slice().reverse(), swBox = $("swins"), swKey = swW.length ? swW[swW.length - 1].close + "|" + swW.length : "";
+  const swHtml = swW.map(w => { const c = w.result === "yes" ? "pos" : "neg";   // the same windows, as chips
     return `<div class="sw ${c}"><span class="t">${hm(w.close - 900)}</span><span class="a ${c}">${w.result === "yes" ? "▲" : "▼"}</span>` +
       `<span class="v ${c}">${w.diff == null ? "" : shortP(w.diff)}</span></div>`; }).join("") || '<span class="dim">no windows yet</span>';
+  if (swBox.innerHTML !== swHtml) swBox.innerHTML = swHtml;
+  if (swBox.dataset.k !== swKey || swBox.dataset.c !== COIN) {      // a new window (or coin): jump to the newest, otherwise leave a swipe alone
+    swBox.dataset.k = swKey; swBox.dataset.c = COIN; requestAnimationFrame(() => { swBox.scrollLeft = swBox.scrollWidth; }); }
   // the ACTUAL 24-hour high / low (Coinbase, every 5 s by the server); without it, today's from the bot's log
   const h = s.h24 || H24web, d = s.day;
   const R = h ? {high: h.high, low: h.low, last: (d && d.last) || h.last, trail: d ? d.trail : []}
