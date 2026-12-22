@@ -107,6 +107,11 @@
   .seg button.on { background:#5f6368; }
   .scalpbtns { flex:1; min-height:110px; display:flex; gap:8px; }
   .scalpbtns button { flex:1; font-size:24px; border-radius:14px; }
+  /* 12-21 22:37 the owner: "I'd rather you smush the up and down buttons over smushing the graph" - on a short
+     screen the UP/DOWN buttons give up their height first (down to 64px); the chart keeps 170px and both share
+     any extra room on a tall screen */
+  #pgScalp #scalpChart { flex:1 0 170px; }
+  #pgScalp .scalpbtns { flex:1 1 110px; min-height:64px; }
   .wins { flex:1; min-height:0; display:flex; flex-direction:column; justify-content:space-between; }
   .win { display:flex; justify-content:space-between; align-items:center; flex:1; max-height:30px; font-size:13px; }
   .win .t { color:var(--dim); width:96px; } .win .a { width:24px; text-align:center; }
@@ -751,7 +756,7 @@ having a close button" -->
         <div id="scalpInfo" style="margin-top:6px; min-height:34px" class="dim">-</div>
       </div>
       <div class="card swins" id="swins" onclick="tab('Wins')" title="Last windows - tap for the full list"></div>
-      <div class="card stripbox" style="flex:0 1 170px">
+      <div class="card stripbox" id="scalpChart">
         <div class="head" style="align-items:center">
           <div class="seg rng" id="rng"><button data-r="120">LIVE</button><button data-r="300">5M</button><button data-r="900">15M</button><button data-r="3600">1H</button></div>
           <span class="legend"><i class="lk"></i>Kalshi 60s <i class="lc"></i>Coinbase <i class="lm"></i>20 MA</span></div>
