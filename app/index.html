@@ -120,6 +120,15 @@
   .sw .t { font-size:10px; color:var(--dim); } .sw .a { font-size:13px; font-weight:800; } .sw .v { font-size:10px; font-weight:600; }
   .sw.pos { background:rgba(22,196,127,.13); box-shadow:inset 0 0 0 1px rgba(46,230,160,.25); }
   .sw.neg { background:rgba(255,77,94,.12); box-shadow:inset 0 0 0 1px rgba(255,77,94,.25); }
+  /* 12-21 22:24 the owner: "if it's a third window in a row going in the same direction make it glow a little,
+     4th a little more, and 5th the max" - g1 / g2 / g3 (5th and beyond) */
+  .swins { padding-top:7px !important; padding-bottom:7px !important; }
+  .sw.pos.g1 { box-shadow:inset 0 0 0 1px rgba(46,230,160,.45), 0 0 5px 0 rgba(46,230,160,.45); }
+  .sw.pos.g2 { box-shadow:inset 0 0 0 1px rgba(46,230,160,.7), 0 0 8px 1px rgba(46,230,160,.65); background:rgba(22,196,127,.22); }
+  .sw.pos.g3 { box-shadow:inset 0 0 0 1.5px rgba(46,230,160,.95), 0 0 12px 2px rgba(46,230,160,.9); background:rgba(22,196,127,.32); }
+  .sw.neg.g1 { box-shadow:inset 0 0 0 1px rgba(255,77,94,.45), 0 0 5px 0 rgba(255,77,94,.45); }
+  .sw.neg.g2 { box-shadow:inset 0 0 0 1px rgba(255,77,94,.7), 0 0 8px 1px rgba(255,77,94,.65); background:rgba(255,77,94,.2); }
+  .sw.neg.g3 { box-shadow:inset 0 0 0 1.5px rgba(255,77,94,.95), 0 0 12px 2px rgba(255,77,94,.9); background:rgba(255,77,94,.3); }
   canvas { width:100%; flex:1; min-height:40px; display:block; margin:3px 0; }
   #login { display:none; margin-top:20px; }
   #auth { display:none; margin-top:20px; flex-direction:column; gap:8px; }
@@ -1954,8 +1963,11 @@ function render(s) {
   const shortP = v => { const a = Math.abs(v); return (v < 0 ? "-" : "+") + (a >= 10 ? Math.round(a) : a.toFixed(a >= 1 ? 1 : dec())); };
   // 12-21 22:22 the owner: read left to right - oldest on the left, newest on the right (scrolled into view)
   const swW = (s.windows || []).slice().reverse(), swBox = $("swins"), swKey = swW.length ? swW[swW.length - 1].close + "|" + swW.length : "";
-  const swHtml = swW.map(w => { const c = w.result === "yes" ? "pos" : "neg";   // the same windows, as chips
-    return `<div class="sw ${c}"><span class="t">${hm(w.close - 900)}</span><span class="a ${c}">${w.result === "yes" ? "▲" : "▼"}</span>` +
+  let swRun = 0;                                                    // how many in a row this chip makes, counting from the oldest shown
+  const swHtml = swW.map((w, i) => { const c = w.result === "yes" ? "pos" : "neg";   // the same windows, as chips
+    swRun = i && swW[i - 1].result === w.result ? swRun + 1 : 1;
+    const g = swRun >= 5 ? " g3" : swRun === 4 ? " g2" : swRun === 3 ? " g1" : "";
+    return `<div class="sw ${c}${g}"><span class="t">${hm(w.close - 900)}</span><span class="a ${c}">${w.result === "yes" ? "▲" : "▼"}</span>` +
       `<span class="v ${c}">${w.diff == null ? "" : shortP(w.diff)}</span></div>`; }).join("") || '<span class="dim">no windows yet</span>';
   if (swBox.innerHTML !== swHtml) swBox.innerHTML = swHtml;
   if (swBox.dataset.k !== swKey || swBox.dataset.c !== COIN) {      // a new window (or coin): jump to the newest, otherwise leave a swipe alone
