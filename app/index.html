@@ -2180,7 +2180,14 @@ async function authStatus() {             // null: the PC isn't answering; {logi
     return r.ok ? await r.json() : null; } catch (e) { return null; } }
 function showAuth(mode, msg) {
   if (es) { es.close(); es = null; }
-  AMODE = mode || (AUTH && AUTH.set_up === false ? "setup" : "login");
+  // 12-22 09:11 the owner: "Every time I try to type in my password it backspaces the character" - after a sign-out the
+  // app's timers (scalp heartbeat, chart polls) keep getting 401 and each one called showAuth(), which wiped the
+  // password box. Already on this screen in this mode: keep what's typed, at most update the message.
+  const want = mode || (AUTH && AUTH.set_up === false ? "setup" : "login");
+  if ($("auth").style.display === "flex" && want === AMODE) {
+    if (msg) { $("aMsg").className = "hint"; $("aMsg").textContent = msg; }
+    return; }
+  AMODE = want;
   $("main").style.display = "none"; $("login").style.display = "none"; $("auth").style.display = "flex";
   const a = AUTH || {}, setup = AMODE === "setup", reset = AMODE === "reset";
   $("aTitle").textContent = setup ? "Set up your account" : reset ? "Reset your password" : "Log in";
