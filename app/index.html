@@ -1968,10 +1968,12 @@ function render(s) {
   const shortP = v => { const a = Math.abs(v); return (v < 0 ? "-" : "+") + (a >= 10 ? Math.round(a) : a.toFixed(a >= 1 ? 1 : dec())); };
   // 12-21 22:22 the owner: read left to right - oldest on the left, newest on the right (scrolled into view)
   const swW = (s.windows || []).slice().reverse(), swBox = $("swins"), swKey = swW.length ? swW[swW.length - 1].close + "|" + swW.length : "";
-  let swRun = 0;                                                    // how many in a row this chip makes, counting from the oldest shown
+  // 12-21 22:30 the owner: "highlight the group instead of just the last one" - every chip of the run that is
+  // still going (ending at the window that just closed) pulses together, at that run's speed
+  let swLen = 0; for (let k = swW.length - 1; k >= 0 && swW[k].result === swW[swW.length - 1].result; k--) swLen++;
+  const swG = swLen >= 5 ? " g3" : swLen === 4 ? " g2" : swLen === 3 ? " g1" : "";
   const swHtml = swW.map((w, i) => { const c = w.result === "yes" ? "pos" : "neg";   // the same windows, as chips
-    swRun = i && swW[i - 1].result === w.result ? swRun + 1 : 1;
-    const g = i !== swW.length - 1 ? "" : swRun >= 5 ? " g3" : swRun === 4 ? " g2" : swRun === 3 ? " g1" : "";   // newest chip only
+    const g = swG && i >= swW.length - swLen ? swG : "";
     return `<div class="sw ${c}${g}"><span class="t">${hm(w.close - 900)}</span><span class="a ${c}">${w.result === "yes" ? "▲" : "▼"}</span>` +
       `<span class="v ${c}">${w.diff == null ? "" : shortP(w.diff)}</span></div>`; }).join("") || '<span class="dim">no windows yet</span>';
   if (swBox.innerHTML !== swHtml) swBox.innerHTML = swHtml;
