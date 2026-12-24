@@ -661,6 +661,12 @@
   #themeBox .th[data-t="space"] i { background:radial-gradient(circle at 50% 50%, transparent 0 11px, #fff 11px 12px, transparent 12.5px), #000; }
   #themeBox .th[data-t="retro"] i { background:linear-gradient(160deg, #fbf7ef 0 38%, #e3b23c 38% 52%, #e2622b 52% 66%, #8b6e53 66% 80%, #fbf7ef 80%); }
   html[data-theme="retro"] .stripbox .pos { color:#9fd36a; } html[data-theme="retro"] .stripbox .neg { color:#ff8a66; }
+  /* 12-24 17:15 the owner: on the desktop app the coin menu "drops a white box and you can't read the coins
+     until you move your cursor over it" - Windows draws a <select>'s list in the system's white, with our light
+     text on it. Give the list the theme's own background and text. */
+  select option, select optgroup { background-color:var(--bg); color:var(--fg); }
+  html, html[data-theme="synth"], html[data-theme="space"] { color-scheme:dark; }
+  html[data-theme="retro"], html[data-theme="mandala"] { color-scheme:light; }
 </style>
 </head>
 <body>
