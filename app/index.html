@@ -871,7 +871,7 @@ async function doubleDown() {
   if (DDBUSY) return; DDBUSY = true; $("dd").disabled = true;
   banner("sending", "DOUBLE DOWN…");
   const onBot = !(S && S.scalp && S.scalp.open) && BOTBET;       // 12-19: no scalp open -> the bot's bet
-  try { const r = await api("/api/scalp", {action: onBot ? "bot_double" : "double"});
+  try { const r = await api("/api/scalp", {action: onBot ? "bot_double" : "double", coin: COIN});
     banner(r.status, r.status === "confirmed" ? "DOUBLED DOWN" : "NOT DOUBLED", [r.msg]);
   } catch (e) { banner("refused", "NOT DOUBLED", ["couldn't reach your PC"]); }
   DDBUSY = false; $("dd").disabled = false;
@@ -1145,6 +1145,9 @@ function toggle(what) {
 }
 
 // ---- scalp
+// 12-24 14:21 the owner: one scalp per coin - each coin's buttons, P&L and Double Down are its own; the
+// check-ins keep every open scalp alive, and the other coins' open scalps are listed under this one's
+const otherScalps = () => (S && S.scalp && S.scalp.others) || [];
 let beat = null, held = false, starting = null;
 function beats(on) { if (on && !beat) beat = setInterval(() => api("/api/scalp", {action: "beat"}).catch(() => {}), 500);
   if (!on && beat) { clearInterval(beat); beat = null; } }
@@ -1162,8 +1165,8 @@ async function scalpStop() {
   banner("sending", "SCALP – selling…");
   if (starting) { const st = await starting; starting = null; if (st !== "confirmed") return; }
   // 12-04: the phone says when it sent the sell, so the PC can log how long the trip took
-  const r = await api("/api/scalp", {action: "stop", sent: Date.now() / 1000 + CLK}).catch(() => null);
-  beats(false);
+  const r = await api("/api/scalp", {action: "stop", sent: Date.now() / 1000 + CLK, coin: COIN}).catch(() => null);
+  if (!otherScalps().length) beats(false);        // 12-24: another coin's scalp still needs the check-ins
   if (r) banner(r.status, r.status === "confirmed" ? "SOLD" : r.status === "selling" ? "SELLING – trying again every second"
     : r.status === "partly_sold" && /still selling/.test(r.msg || "") ? "PARTLY SOLD – still selling the rest"
     : (HEAD[r.status] || r.status), [r.msg]);
@@ -1229,7 +1232,7 @@ function maybeReload(s) {           // a new shared screen: reload, but never mi
   if (UI0 === null) { UI0 = s.ui; return; }
   if (s.ui === UI0) return;
   const typing = document.activeElement && document.activeElement.tagName === "INPUT";
-  const open = s.scalp && s.scalp.open;
+  const open = (s.scalp && s.scalp.open) || (s.scalp && (s.scalp.others || []).length);
   if (held && !open && !starting) { HELDX = (HELDX || 0) + 1; if (HELDX > 5) { held = false; HELDX = 0; } } else HELDX = 0;
   if (held || beat || starting || open || typing || SETDIRTY) {
     // 12-03 17:14 the owner didn't get the new price tiles: something kept the reload waiting.
@@ -1252,6 +1255,8 @@ function livePnl(s) {
   if (o && o.now_pnl != null && (o.coin || "BTC") === COIN) parts.push({k: "Scalp", pnl: o.now_pnl, value: o.bid != null ? o.n * o.bid : 0});
   const bb = s.scalp && s.scalp.bot;
   if (bb && bb.now_pnl != null && (bb.coin || "BTC") === COIN) parts.push({k: "Bot", pnl: bb.now_pnl, value: bb.bid != null ? bb.n * bb.bid : 0});
+  ((s.scalp && s.scalp.others) || []).forEach(x => { if (x.now_pnl != null)       // 12-24 the other coins' scalps
+    parts.push({k: "Scalp " + x.coin, pnl: x.now_pnl, value: x.bid != null ? x.n * x.bid : 0}); });
   const c = callPnl(s);
   if (c) parts.push(Object.assign({k: "Call"}, c));
   if (!parts.length) return null;
@@ -1380,7 +1385,7 @@ function heldAway(s) {                     // 12-09 Hold While Away: say so once
     [`Now ${o.now_pnl != null ? money(o.now_pnl) : "-"}. Tap UP or DOWN on the Scalp page to sell.`]);
 }
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden" && S && S.scalp && S.scalp.open && TOKEN)
+  if (document.visibilityState === "hidden" && S && S.scalp && (S.scalp.open || otherScalps().length) && TOKEN)
     fetch("/api/scalp", {method: "POST", keepalive: true, headers: {"X-Token": TOKEN, "X-Session": SESSION,
       "Content-Type": "application/json"}, body: JSON.stringify({action: "away"})}).catch(() => {});
 });
@@ -1967,6 +1972,11 @@ function render(s) {
     const la = sc.last; $("scalpInfo").innerHTML = la ? `Last scalp: ${la.sold} of ${la.n} sold` + (la.pnl != null ? ` · <b class="${la.pnl >= 0 ? "pos" : "neg"}">${money(la.pnl)}</b>` : "") +
       (la.left ? ` · ${la.left} riding` : "") + (la.how === "dead-man" ? " · sold by the safety cut-off" : la.how === "auto-close" ? " · cashed out before the window closed"
       : la.how === "closed" ? " · window closed before it sold – settles at Kalshi" : "") : "no scalp yet"; }
+  const othS = sc.others || [];
+  if (othS.length) $("scalpInfo").innerHTML += `<div class="dim" style="margin-top:3px">Also open: ` + othS.map(x =>
+    `<b>${x.coin} ${x.n} ${x.side === "YES" ? "UP" : "DOWN"}</b>${x.selling ? " (selling)" : ""} <b class="${(x.now_pnl || 0) >= 0 ? "pos" : "neg"}">${x.now_pnl != null ? money(x.now_pnl) : "-"}</b>`)
+    .join(" · ") + ` – switch to that coin to sell it</div>`;
+  if (o || othS.length) beats(true); else if (!starting && !held) beats(false);
   $("wins").innerHTML = (s.windows || []).map(w => `<div class="win"><span class="t">${hm(w.close - 900)}–${hm(w.close)}</span>
     <span class="a ${w.result === "yes" ? "pos" : "neg"}">${w.result === "yes" ? "▲" : "▼"}</span>
     <span class="v ${w.result === "yes" ? "pos" : "neg"}">${w.diff == null ? "" : moneyP(w.diff)}</span></div>`).join("");
