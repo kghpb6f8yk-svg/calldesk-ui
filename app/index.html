@@ -844,7 +844,8 @@ having a close button" -->
     <!-- CALLERS (12-25 the owner) -->
     <div class="page" id="pgCallers">
       <div class="card"><div class="head"><h2>Callers</h2><span class="dim" id="clStat">-</span></div>
-        <div class="dim" id="clNote" style="font-size:13px">Loading…</div></div>
+        <div class="dim" id="clNote" style="font-size:13px">Loading…</div>
+        <div id="clNow" style="font-size:15px; margin-top:4px"></div></div>
       <div id="clList" style="display:flex; flex-direction:column; gap:6px"></div>
       <div class="card clbets" id="clBets" style="display:none"></div>
     </div>
@@ -2435,6 +2436,11 @@ function renderCallers(v, force) {
     (bf.days_left != null ? bf.days_left + " day(s) left" : "") + (bf.msgs ? " · " + bf.msgs.toLocaleString() + " messages" : "")}.`;
   if (!v.enabled) note += ` <b class="neg">Match Caller bets are OFF in Settings.</b>`;
   $("clNote").innerHTML = note;
+  // 01:04 the owner: when a matched call is bet, "(Caller) called UP/DOWN" right under the explanation
+  const live = (v.bets || []).filter(b => b.close > v.at);
+  $("clNow").innerHTML = live.map(b => `<b>${clEsc(b.user)}</b> called <b class="${b.side === "YES" ? "pos" : "neg"}">${b.side === "YES" ? "UP" : "DOWN"}</b>` +
+    `<span class="dim" style="font-size:13px"> · ${b.state === "resting" && b.rest ? `resting ${b.rest.n}/${b.rest.n_want} at ${Math.round(b.rest.price * 100)}¢`
+      : `${b.n} at ${Math.round(b.entry * 100)}¢`}${b.dd && b.dd.n ? ` + DD ${b.dd.n} at ${Math.round(b.dd.price * 100)}¢` : ""}</span>`).join("<br>");
   const box = $("clList"), act = document.activeElement;
   if (!force && ((act && box.contains(act) && act.tagName === "INPUT") || Date.now() - CLTOUCH < 8000)) return;   // in use
   // 12-25 22:45 the owner: "organize the callers with the active ones at the top and the verified ones at the very top"
