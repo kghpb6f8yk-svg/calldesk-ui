@@ -679,6 +679,12 @@
   .ccard.matched { box-shadow:inset 0 0 0 2px rgba(29,155,240,.55); }
   .cnow { font-size:13px; }
   .clbets { font-size:13px; line-height:1.5; }
+  .adot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:7px; vertical-align:2px; }
+  .adot.on { background:#2ee6a0; box-shadow:0 0 6px 2px rgba(46,230,160,.75); animation:aglow 2.4s ease-in-out infinite; }
+  .adot.off { background:#ff4d5e; }
+  @keyframes aglow { 50% { box-shadow:0 0 10px 4px rgba(46,230,160,.95); } }
+  .clhead { margin:6px 2px 0; font-weight:700; color:var(--dim); letter-spacing:.5px; font-size:13px; }
+  .ccard.inact { opacity:.72; }
 </style>
 </head>
 <body>
@@ -2400,7 +2406,7 @@ start();
 let CL = null, CLBUSY = false;
 const clEsc = t => String(t == null ? "" : t).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
 const VCHK = `<svg class="vchk" viewBox="0 0 24 24" aria-label="Verified"><path fill="#1d9bf0" d="M22.25 12c0-1.43-.88-2.67-2.19-3.34.46-1.39.2-2.9-.81-3.91s-2.52-1.27-3.91-.81c-.66-1.31-1.91-2.19-3.34-2.19s-2.67.88-3.33 2.19c-1.4-.46-2.91-.2-3.92.81s-1.26 2.52-.8 3.91C2.63 9.33 1.75 10.57 1.75 12s.88 2.67 2.2 3.34c-.46 1.39-.21 2.9.8 3.91s2.52 1.26 3.91.81c.67 1.31 1.91 2.19 3.34 2.19s2.68-.88 3.34-2.19c1.39.45 2.9.2 3.91-.81s1.27-2.52.81-3.91c1.31-.67 2.19-1.91 2.19-3.34z"/><path fill="#fff" d="M10.54 16.2l-3.8-3.8 1.42-1.42 2.38 2.38 5.3-5.3 1.42 1.42z"/></svg>`;
-const ago = s => s < 60 ? Math.round(s) + "s ago" : Math.round(s / 60) + "m ago";
+const ago = s => s < 60 ? Math.round(s) + "s ago" : s < 5400 ? Math.round(s / 60) + "m ago" : s < 172800 ? Math.round(s / 3600) + "h ago" : Math.round(s / 86400) + "d ago";
 async function fillCallers(force) {
   if (TAB !== "Callers" || CLBUSY) return;
   let v; try { v = await api("/api/callers"); } catch (e) { return; }
@@ -2420,13 +2426,13 @@ function renderCallers(v, force) {
   $("clNote").innerHTML = note;
   const box = $("clList"), act = document.activeElement;
   if (!force && act && box.contains(act) && act.tagName === "INPUT" && act.type !== "checkbox") return;   // typing
-  const cs = v.callers || [];
-  if (!cs.length) { box.innerHTML = v.starting ? "" : `<div class="card dim">No one is at ${v.list_acc}%+ over ${v.min_calls}+ calls yet.</div>`; }
-  else box.innerHTML = cs.map((c, i) => {
+  const cs = v.callers || [], ina = v.inactive || [];
+  v.all = cs.concat(ina); CL = v;
+  const card = (c, i) => {
     const m = c.match || {}, now = c.now, b = c.bets;
     const ed = c.edge == null ? "" : ` · market gave ${Math.round(c.odds)}¢ → <b class="${c.edge >= 0 ? "pos" : "neg"}">${c.edge >= 0 ? "+" : ""}${c.edge} edge</b>`;
-    return `<div class="card ccard${m.on ? " matched" : ""}">
-      <div class="head"><div><b class="cname">${clEsc(c.user)}</b>${c.verified ? VCHK : ""}</div><span class="acc pos">${c.acc}%</span></div>
+    return `<div class="card ccard${m.on ? " matched" : ""}${c.inactive ? " inact" : ""}">
+      <div class="head"><div><span class="adot ${c.active ? "on" : "off"}" title="${c.active ? "Active in the last hour" : "Last seen " + ago(v.at - c.seen)}"></span><b class="cname">${clEsc(c.user)}</b>${c.verified ? VCHK : ""}</div><span class="acc pos">${c.acc}%</span></div>
       <div class="dim" style="font-size:13px">${c.k} of ${c.n} calls right${ed}</div>
       ${now ? `<div class="cnow">Calling <b class="${now.side === "YES" ? "pos" : "neg"}">${now.side === "YES" ? "UP" : "DOWN"}</b> this window · ${ago(v.at - now.at)}</div>` : ""}
       <div class="mrow"><label><input type="checkbox" id="mOn${i}" ${m.on ? "checked" : ""} ${v.owner ? "" : "disabled"} onchange="saveMatch(${i}, true)">Match Caller</label>
@@ -2434,7 +2440,12 @@ function renderCallers(v, force) {
         <span class="dim">Double Down</span><input id="mDd${i}" inputmode="decimal" value="${m.dd == null ? "" : "." + String(Math.round(m.dd * 100)).padStart(2, "0")}" placeholder=".30">
         <button class="small blue" onclick="saveMatch(${i})" ${v.owner ? "" : "disabled"}>Save</button></div>
       ${b ? `<div class="dim" style="font-size:13px">Matched ${b[0]} bet${b[0] === 1 ? "" : "s"}, ${b[1]} won · <b class="${b[2] >= 0 ? "pos" : "neg"}">${money(b[2])}</b></div>` : ""}
-    </div>`; }).join("");
+      ${c.inactive ? `<div class="dim" style="font-size:12px">Last seen ${ago(v.at - c.seen)} · record from their last ${v.days} days of calls</div>` : ""}
+    </div>`; };
+  let html = cs.length ? cs.map((c, i) => card(c, i)).join("")
+    : (v.starting ? "" : `<div class="card dim">No active caller is at ${v.list_acc}%+ over ${v.min_calls}+ calls yet.</div>`);
+  if (ina.length) html += `<div class="clhead">INACTIVE · quiet over ${v.inactive_days} days</div>` + ina.map((c, j) => card(c, cs.length + j)).join("");
+  box.innerHTML = html;
   const off = v.matched_off_list || [], ob = v.bets || [], rb = (v.recent_bets || []).slice(-8).reverse();
   let h = "";
   if (ob.length) h += `<b>Open</b><br>` + ob.map(x => `${clEsc(x.user)} · ${x.side === "YES" ? "UP" : "DOWN"} ${x.n} at ${Math.round(x.entry * 100)}¢` +
@@ -2444,7 +2455,7 @@ function renderCallers(v, force) {
   $("clBets").innerHTML = h; $("clBets").style.display = h ? "block" : "none";
 }
 async function saveMatch(i, fromBox) {
-  const c = CL && CL.callers && CL.callers[i]; if (!c) return;
+  const c = CL && CL.all && CL.all[i]; if (!c) return;
   const on = $("mOn" + i).checked, stake = $("mSt" + i).value.replace(/[$\s]/g, ""), dd = $("mDd" + i).value.replace(/[¢\s]/g, "");
   CLBUSY = true; let j;
   try { j = await api("/api/callers", {user_id: c.user_id, user: c.user, on, stake: stake === "" ? null : stake, dd}); }
