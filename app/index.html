@@ -2437,7 +2437,9 @@ function renderCallers(v, force) {
   $("clNote").innerHTML = note;
   const box = $("clList"), act = document.activeElement;
   if (!force && ((act && box.contains(act) && act.tagName === "INPUT") || Date.now() - CLTOUCH < 8000)) return;   // in use
-  const cs = v.callers || [], ina = v.inactive || [];
+  // 12-25 22:45 the owner: "organize the callers with the active ones at the top and the verified ones at the very top"
+  const order = (x, y) => (y.verified - x.verified) || (y.active - x.active) || (y.acc - x.acc) || (y.n - x.n);
+  const cs = (v.callers || []).slice().sort(order), ina = (v.inactive || []).slice().sort(order);
   v.all = cs.concat(ina); CL = v;                 // only here: the cards below are built from exactly this list
   const card = (c, i) => {
     const m = c.match || {}, now = c.now, b = c.bets, dr = CLDRAFT[c.user_id] || {};
