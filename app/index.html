@@ -667,6 +667,18 @@
   select option, select optgroup { background-color:var(--bg); color:var(--fg); }
   html, html[data-theme="synth"], html[data-theme="space"] { color-scheme:dark; }
   html[data-theme="retro"], html[data-theme="mandala"] { color-scheme:light; }
+  /* 12-25 the owner: Callers tab */
+  .ccard { display:flex; flex-direction:column; gap:4px; }
+  .ccard .cname { font-size:16px; }
+  .vchk { display:inline-block; width:16px; height:16px; vertical-align:-3px; margin-left:4px; }
+  .ccard .acc { font-size:20px; font-weight:700; }
+  .mrow { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:3px; }
+  .mrow input[type=text], .mrow input:not([type]) { width:64px; }
+  .mrow label { display:flex; align-items:center; gap:5px; font-weight:600; }
+  .mrow input[type=checkbox] { width:20px; height:20px; accent-color:#1d9bf0; }
+  .ccard.matched { box-shadow:inset 0 0 0 2px rgba(29,155,240,.55); }
+  .cnow { font-size:13px; }
+  .clbets { font-size:13px; line-height:1.5; }
 </style>
 </head>
 <body>
@@ -822,12 +834,21 @@ having a close button" -->
         <div class="head"><span class="dim" id="loL">24hr Low</span><b id="lo" class="neg">-</b></div>
       </div>
     </div>
+
+    <!-- CALLERS (12-25 the owner) -->
+    <div class="page" id="pgCallers">
+      <div class="card"><div class="head"><h2>Callers</h2><span class="dim" id="clStat">-</span></div>
+        <div class="dim" id="clNote" style="font-size:13px">Loading…</div></div>
+      <div id="clList" style="display:flex; flex-direction:column; gap:6px"></div>
+      <div class="card clbets" id="clBets" style="display:none"></div>
+    </div>
   </div>
 
   <div id="tabs"><span id="hl"></span><div class="trow">
     <button id="tbCall" onclick="tab('Call')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg>CALL<span class="dot" id="dotCall"></span></button>
     <button id="tbScalp" onclick="tab('Scalp')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>SCALP<span class="dot" id="dotScalp"></span></button>
-    <button id="tbWins" onclick="tab('Wins')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="12" width="4" height="9" rx="1"/><rect x="10" y="7" width="4" height="14" rx="1"/><rect x="17" y="3" width="4" height="18" rx="1"/></svg>WINDOWS</button></div>
+    <button id="tbWins" onclick="tab('Wins')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="12" width="4" height="9" rx="1"/><rect x="10" y="7" width="4" height="14" rx="1"/><rect x="17" y="3" width="4" height="18" rx="1"/></svg>WINDOWS</button>
+    <button id="tbCallers" onclick="tab('Callers')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11v2a1 1 0 0 0 1 1h3l5 4V6L7 10H4a1 1 0 0 0-1 1z"/><path d="M16 9a3 3 0 0 1 0 6"/><path d="M19 6a7 7 0 0 1 0 12"/></svg>CALLERS<span class="dot" id="dotCallers"></span></button></div>
     <button id="tbSet" class="setrow" onclick="tab(TAB === 'Set' ? LASTTAB : 'Set')" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>SETTINGS</span></button>
   </div>
 </div>
@@ -994,9 +1015,9 @@ function banner(status, head, msgs) {
   clearTimeout(bTimer);                 // good news fades quickly, problems stay longer; tap to close
   if (status !== "sending") bTimer = setTimeout(hideBanner, status === "confirmed" ? 4000 : 12000);
 }
-const TABS = ["Call", "Scalp", "Wins", "Set"];
+const TABS = ["Call", "Scalp", "Wins", "Callers", "Set"];
 let TAB = "Call", LASTTAB = "Call";
-const STRIPTABS = ["Call", "Scalp", "Wins"];
+const STRIPTABS = ["Call", "Scalp", "Wins", "Callers"];
 function tab(t) {
   if (!TABS.includes(t)) t = "Call";
   TAB = t; if (t !== "Set") LASTTAB = t;
@@ -1009,6 +1030,7 @@ function tab(t) {
   moveHL();
   if (S) render(S);
   if (t === "Set") { fillPaper(); fillMg(); fillAccount(); fillUpdates(); }
+  if (t === "Callers") fillCallers(true);
 }
 let HLAT = null, HLANIM = null;
 function moveHL(instant) {                                   // the glass droplet moves to the chosen button
@@ -1557,6 +1579,7 @@ const SETUI = [
   ["Insurance"], ["TP_ENABLED"], ["TP_PRICE", "¢"], ["TP_TRAIL", "¢"],
   ["Reversal bet (after Insurance)"], ["TP_REVERSE_PCT", "%"], ["TP_REVERSE_MAX", "$"], ["TP_LADDER_PCT", "%"],
   ["Scalping"], ["SCALP_ENABLED"], ["SCALP_MAX_DOLLARS", "$"], ["SCALP_DD_REPEAT"], ["SCALP_HOLD_AWAY"],
+  ["Callers"], ["CALLERS_ENABLED"], ["CALLERS_MAX_PRICE", "¢"],
 ];
 let SETDIRTY = false, SETBUILT = "";
 // 12-03 13:38 the owner: 'the little "i" ... so users can have an explanation of each function'
@@ -1573,13 +1596,15 @@ const INFO = {
   SCALP_HOLD_AWAY: "ON: if you leave the app (or it loses touch with your PC) with a scalp open, the bot does NOT sell it - it rides until you come back and tap UP or DOWN to sell, or settles at Kalshi when the window ends. OFF: the bot sells a few seconds after the app goes away, and cashes out 20 s before the window ends.",
   SCALP_DD_REPEAT: "Double Down (Tap mode, while a scalp is open) buys the same side again for the scalp's current $, so the bet doubles - never past Max $ per window. OFF: once per scalp. ON: it can double again ($5 → $10 → $20 …) until the window budget is reached.",
   SCALP_MAX_DOLLARS: "The most one scalp can spend. The Size $ on the SCALP tab can't go over this.",
+  CALLERS_ENABLED: "Lets Match Caller bet. ON: when a caller you match makes a call (with 3+ minutes left), the bot buys that side right away for your stake. OFF: nothing is bought - the Callers tab still tracks everyone.",
+  CALLERS_MAX_PRICE: "The most Match Caller pays for a contract. 70 means if the called side costs more than 70¢, that call is skipped.",
 };
 function info(k) { const m = S && S.settings && S.settings[k];
   banner("info", (m ? m.label : k) + " ⓘ", [INFO[k] || "No description yet."]); }
-const shown = (k, v) => v == null ? "" : k.endsWith("_PCT") || k === "TP_PRICE" || k === "TP_TRAIL"
+const shown = (k, v) => v == null ? "" : k.endsWith("_PCT") || k === "TP_PRICE" || k === "TP_TRAIL" || k === "CALLERS_MAX_PRICE"
   ? String(Math.round(v * 10000) / 100) : String(v);
 const stored = (k, t) => { const x = parseFloat(String(t).replace(/[$¢%]/g, ""));
-  return isNaN(x) ? NaN : (k.endsWith("_PCT") || k === "TP_PRICE" || k === "TP_TRAIL") ? Math.round(x * 100) / 10000 : x; };
+  return isNaN(x) ? NaN : (k.endsWith("_PCT") || k === "TP_PRICE" || k === "TP_TRAIL" || k === "CALLERS_MAX_PRICE") ? Math.round(x * 100) / 10000 : x; };
 function fillSettings(force) {
   const st = S && S.settings;
   if (!st) { if (S && SETBUILT !== "old") { SETBUILT = "old"; $("setBox").innerHTML =
@@ -2368,6 +2393,67 @@ buildRows(); setSide("UP"); setMode(mode); tab(localStorage.getItem("calldesk_ta
 wireScalp($("sUp"), "UP"); wireScalp($("sDown"), "DOWN");
 document.querySelectorAll("#rng button").forEach(b => b.onclick = () => setRange(+b.dataset.r)); setRange(RANGE);
 start();
+
+// ---------------------------------------------------------------- 12-25 the owner: Callers
+// "Callers with more than a 67% accuracy will be listed ... more than 50 calls ... a "verified" checkmark ...
+// Something like twitter. All callers listed will have a "Match Caller" box"
+let CL = null, CLBUSY = false;
+const clEsc = t => String(t == null ? "" : t).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
+const VCHK = `<svg class="vchk" viewBox="0 0 24 24" aria-label="Verified"><path fill="#1d9bf0" d="M22.25 12c0-1.43-.88-2.67-2.19-3.34.46-1.39.2-2.9-.81-3.91s-2.52-1.27-3.91-.81c-.66-1.31-1.91-2.19-3.34-2.19s-2.67.88-3.33 2.19c-1.4-.46-2.91-.2-3.92.81s-1.26 2.52-.8 3.91C2.63 9.33 1.75 10.57 1.75 12s.88 2.67 2.2 3.34c-.46 1.39-.21 2.9.8 3.91s2.52 1.26 3.91.81c.67 1.31 1.91 2.19 3.34 2.19s2.68-.88 3.34-2.19c1.39.45 2.9.2 3.91-.81s1.27-2.52.81-3.91c1.31-.67 2.19-1.91 2.19-3.34z"/><path fill="#fff" d="M10.54 16.2l-3.8-3.8 1.42-1.42 2.38 2.38 5.3-5.3 1.42 1.42z"/></svg>`;
+const ago = s => s < 60 ? Math.round(s) + "s ago" : Math.round(s / 60) + "m ago";
+async function fillCallers(force) {
+  if (TAB !== "Callers" || CLBUSY) return;
+  let v; try { v = await api("/api/callers"); } catch (e) { return; }
+  CL = v; renderCallers(v, force);
+}
+setInterval(() => { if (TAB === "Callers" && !document.hidden) fillCallers(); }, 3000);
+function renderCallers(v, force) {
+  const r = v.reading || {}, bf = v.backfill || {};
+  $("clStat").innerHTML = v.starting ? "starting…" : (r.live ? `<span class="pos">● live</span>` : `<span class="neg">● polling</span>`) +
+    (r.lag != null ? ` · ${r.lag}s behind` : "");
+  let note = v.starting ? "The bot hasn't started reading the chat yet - it starts with the next restart."
+    : `Tracking ${(v.tracked || 0).toLocaleString()} people, ${(v.calls_week || 0).toLocaleString()} calls in the last ${v.days} days. ` +
+      `Listed: ${v.list_acc}%+ right over ${v.min_calls}+ calls. ${VCHK} over ${v.verified_calls} calls.`;
+  if (bf.state && bf.state !== "done") note += ` <b>Reading last week's chat:</b> ${bf.state === "scoring" ? "scoring " + (bf.scored || "") :
+    (bf.days_left != null ? bf.days_left + " day(s) left" : "") + (bf.msgs ? " · " + bf.msgs.toLocaleString() + " messages" : "")}.`;
+  if (!v.enabled) note += ` <b class="neg">Match Caller bets are OFF in Settings.</b>`;
+  $("clNote").innerHTML = note;
+  const box = $("clList"), act = document.activeElement;
+  if (!force && act && box.contains(act) && act.tagName === "INPUT" && act.type !== "checkbox") return;   // typing
+  const cs = v.callers || [];
+  if (!cs.length) { box.innerHTML = v.starting ? "" : `<div class="card dim">No one is at ${v.list_acc}%+ over ${v.min_calls}+ calls yet.</div>`; }
+  else box.innerHTML = cs.map((c, i) => {
+    const m = c.match || {}, now = c.now, b = c.bets;
+    const ed = c.edge == null ? "" : ` · market gave ${Math.round(c.odds)}¢ → <b class="${c.edge >= 0 ? "pos" : "neg"}">${c.edge >= 0 ? "+" : ""}${c.edge} edge</b>`;
+    return `<div class="card ccard${m.on ? " matched" : ""}">
+      <div class="head"><div><b class="cname">${clEsc(c.user)}</b>${c.verified ? VCHK : ""}</div><span class="acc pos">${c.acc}%</span></div>
+      <div class="dim" style="font-size:13px">${c.k} of ${c.n} calls right${ed}</div>
+      ${now ? `<div class="cnow">Calling <b class="${now.side === "YES" ? "pos" : "neg"}">${now.side === "YES" ? "UP" : "DOWN"}</b> this window · ${ago(v.at - now.at)}</div>` : ""}
+      <div class="mrow"><label><input type="checkbox" id="mOn${i}" ${m.on ? "checked" : ""} ${v.owner ? "" : "disabled"} onchange="saveMatch(${i}, true)">Match Caller</label>
+        <span class="dim">Stake $</span><input id="mSt${i}" inputmode="decimal" value="${m.stake == null ? "" : m.stake}" placeholder="10">
+        <span class="dim">Double Down</span><input id="mDd${i}" inputmode="decimal" value="${m.dd == null ? "" : "." + String(Math.round(m.dd * 100)).padStart(2, "0")}" placeholder=".30">
+        <button class="small blue" onclick="saveMatch(${i})" ${v.owner ? "" : "disabled"}>Save</button></div>
+      ${b ? `<div class="dim" style="font-size:13px">Matched ${b[0]} bet${b[0] === 1 ? "" : "s"}, ${b[1]} won · <b class="${b[2] >= 0 ? "pos" : "neg"}">${money(b[2])}</b></div>` : ""}
+    </div>`; }).join("");
+  const off = v.matched_off_list || [], ob = v.bets || [], rb = (v.recent_bets || []).slice(-8).reverse();
+  let h = "";
+  if (ob.length) h += `<b>Open</b><br>` + ob.map(x => `${clEsc(x.user)} · ${x.side === "YES" ? "UP" : "DOWN"} ${x.n} at ${Math.round(x.entry * 100)}¢` +
+    (x.dd ? ` · DD ${x.dd.n}/${x.dd.n_want} at ${Math.round(x.dd.price * 100)}¢` : "")).join("<br>") + "<br>";
+  if (rb.length) h += `<b>Last matched bets</b><br>` + rb.map(x => `${hm(+x.close)} ${clEsc(x.user)} ${x.side === "YES" ? "UP" : "DOWN"} · <span class="${+x.pnl >= 0 ? "pos" : "neg"}">${money(+x.pnl)}</span>`).join("<br>");
+  if (off.length) h += `${h ? "<br>" : ""}<span class="dim">Matched but off the list (not betting until they're back): ${off.map(x => clEsc(x.user)).join(", ")}</span>`;
+  $("clBets").innerHTML = h; $("clBets").style.display = h ? "block" : "none";
+}
+async function saveMatch(i, fromBox) {
+  const c = CL && CL.callers && CL.callers[i]; if (!c) return;
+  const on = $("mOn" + i).checked, stake = $("mSt" + i).value.replace(/[$\s]/g, ""), dd = $("mDd" + i).value.replace(/[¢\s]/g, "");
+  CLBUSY = true; let j;
+  try { j = await api("/api/callers", {user_id: c.user_id, user: c.user, on, stake: stake === "" ? null : stake, dd}); }
+  catch (e) { CLBUSY = false; return; }
+  CLBUSY = false;
+  banner(j.status, j.status === "confirmed" ? c.user : "NOT SAVED", [j.msg || ""]);
+  if (j.status !== "confirmed" && fromBox) $("mOn" + i).checked = !on;
+  fillCallers(true);
+}
 </script>
 </body>
 </html>
