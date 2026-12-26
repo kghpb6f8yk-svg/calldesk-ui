@@ -2447,12 +2447,12 @@ function renderCallers(v, force) {
     const stV = dr.stake != null ? dr.stake : (m.stake == null ? "" : m.stake);
     const ddV = dr.dd != null ? dr.dd : (m.dd == null ? "" : "." + String(Math.round(m.dd * 100)).padStart(2, "0"));
     const rsV = dr.rest != null ? dr.rest : (m.rest == null ? "" : "." + String(Math.round(m.rest * 100)).padStart(2, "0"));
-    const ed = c.edge == null ? "" : ` · market gave ${Math.round(c.odds)}¢ → <b class="${c.edge >= 0 ? "pos" : "neg"}">${c.edge >= 0 ? "+" : ""}${c.edge} edge</b>`;
+    const ed = c.edge == null ? "" : ` · cost ~${Math.round(c.odds)}¢ → <b class="${c.edge >= 0 ? "pos" : "neg"}">${c.edge >= 0 ? "+" : ""}${c.edge} edge</b>`;
     return `<div class="card ccard${m.on ? " matched" : ""}${c.inactive ? " inact" : ""}">
       <div class="head"><div><span class="adot ${c.active ? "on" : "off"}" title="${c.active ? "Active in the last hour" : "Last seen " + ago(v.at - c.seen)}"></span><b class="cname">${clEsc(c.user)}</b>${c.verified ? VCHK : ""}</div><span class="acc pos">${c.acc}%</span></div>
       <div class="dim" style="font-size:13px"><b>${v.days}d:</b> ${c.k} of ${c.n} calls right${ed}</div>
       <div class="dim" style="font-size:13px"><b>24h:</b> ${c.d1 ? `${c.d1.k} of ${c.d1.n} right · <b class="${c.d1.acc >= (v.list_acc || 67) ? "pos" : "neg"}">${c.d1.acc}%</b>` +
-        (c.d1.edge != null ? ` · market gave ${Math.round(c.d1.odds)}¢ → <b class="${c.d1.edge >= 0 ? "pos" : "neg"}">${c.d1.edge >= 0 ? "+" : ""}${c.d1.edge} edge</b>` : "") : "no calls"}</div>
+        (c.d1.edge != null ? ` · cost ~${Math.round(c.d1.odds)}¢ → <b class="${c.d1.edge >= 0 ? "pos" : "neg"}">${c.d1.edge >= 0 ? "+" : ""}${c.d1.edge} edge</b>` : "") : "no calls"}</div>
       ${now ? `<div class="cnow">Calling <b class="${now.side === "YES" ? "pos" : "neg"}">${now.side === "YES" ? "UP" : "DOWN"}</b> this window · ${ago(v.at - now.at)}</div>` : ""}
       <div class="mrow"><label><input type="checkbox" id="mOn${i}" ${m.on ? "checked" : ""} ${v.owner ? "" : "disabled"} onchange="saveMatch(${i}, true)">Match Caller</label>
         <span class="dim">Stake $</span><input id="mSt${i}" inputmode="decimal" value="${clEsc(stV)}" placeholder="10" oninput="clDraft(${i}, 'stake', this.value)">
