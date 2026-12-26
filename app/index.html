@@ -2443,6 +2443,7 @@ function renderCallers(v, force) {
     const m = c.match || {}, now = c.now, b = c.bets, dr = CLDRAFT[c.user_id] || {};
     const stV = dr.stake != null ? dr.stake : (m.stake == null ? "" : m.stake);
     const ddV = dr.dd != null ? dr.dd : (m.dd == null ? "" : "." + String(Math.round(m.dd * 100)).padStart(2, "0"));
+    const rsV = dr.rest != null ? dr.rest : (m.rest == null ? "" : "." + String(Math.round(m.rest * 100)).padStart(2, "0"));
     const ed = c.edge == null ? "" : ` · market gave ${Math.round(c.odds)}¢ → <b class="${c.edge >= 0 ? "pos" : "neg"}">${c.edge >= 0 ? "+" : ""}${c.edge} edge</b>`;
     return `<div class="card ccard${m.on ? " matched" : ""}${c.inactive ? " inact" : ""}">
       <div class="head"><div><span class="adot ${c.active ? "on" : "off"}" title="${c.active ? "Active in the last hour" : "Last seen " + ago(v.at - c.seen)}"></span><b class="cname">${clEsc(c.user)}</b>${c.verified ? VCHK : ""}</div><span class="acc pos">${c.acc}%</span></div>
@@ -2451,8 +2452,9 @@ function renderCallers(v, force) {
       <div class="mrow"><label><input type="checkbox" id="mOn${i}" ${m.on ? "checked" : ""} ${v.owner ? "" : "disabled"} onchange="saveMatch(${i}, true)">Match Caller</label>
         <span class="dim">Stake $</span><input id="mSt${i}" inputmode="decimal" value="${clEsc(stV)}" placeholder="10" oninput="clDraft(${i}, 'stake', this.value)">
         <span class="dim">Double Down</span><input id="mDd${i}" inputmode="decimal" value="${clEsc(ddV)}" placeholder=".30" oninput="clDraft(${i}, 'dd', this.value)">
+        <span class="dim">Over ${Math.round((v.max_price || 0.7) * 100)}¢: rest at</span><input id="mRs${i}" inputmode="decimal" value="${clEsc(rsV)}" placeholder=".65" oninput="clDraft(${i}, 'rest', this.value)">
         <button class="small blue" onclick="saveMatch(${i})" ${v.owner ? "" : "disabled"}>Save</button></div>
-      <div style="font-size:13px">${m.on ? `<b class="pos">✓ Matching ON</b> · $${m.stake} a call${m.dd ? ` · Double Down at ${Math.round(m.dd * 100)}¢` : ""}`
+      <div style="font-size:13px">${m.on ? `<b class="pos">✓ Matching ON</b> · $${m.stake} a call${m.dd ? ` · Double Down at ${Math.round(m.dd * 100)}¢` : ""}${m.rest ? ` · over max: rest at ${Math.round(m.rest * 100)}¢` : ""}`
         : m.stake ? `<span class="dim">Saved $${m.stake}${m.dd ? ` · Double Down ${Math.round(m.dd * 100)}¢` : ""} · not matching - check Match Caller to start</span>`
         : `<span class="dim">Type a stake, then check Match Caller - that saves it</span>`}</div>
       ${b ? `<div class="dim" style="font-size:13px">Matched ${b[0]} bet${b[0] === 1 ? "" : "s"}, ${b[1]} won · <b class="${b[2] >= 0 ? "pos" : "neg"}">${money(b[2])}</b></div>` : ""}
@@ -2464,7 +2466,8 @@ function renderCallers(v, force) {
   box.innerHTML = html;
   const off = v.matched_off_list || [], ob = v.bets || [], rb = (v.recent_bets || []).slice(-8).reverse();
   let h = "";
-  if (ob.length) h += `<b>Open</b><br>` + ob.map(x => `${clEsc(x.user)} · ${x.side === "YES" ? "UP" : "DOWN"} ${x.n} at ${Math.round(x.entry * 100)}¢` +
+  if (ob.length) h += `<b>Open</b><br>` + ob.map(x => `${clEsc(x.user)} · ${x.side === "YES" ? "UP" : "DOWN"} ` +
+    (x.state === "resting" && x.rest ? `resting ${x.rest.n}/${x.rest.n_want} at ${Math.round(x.rest.price * 100)}¢` : `${x.n} at ${Math.round(x.entry * 100)}¢`) +
     (x.dd ? ` · DD ${x.dd.n}/${x.dd.n_want} at ${Math.round(x.dd.price * 100)}¢` : "")).join("<br>") + "<br>";
   if (rb.length) h += `<b>Last matched bets</b><br>` + rb.map(x => `${hm(+x.close)} ${clEsc(x.user)} ${x.side === "YES" ? "UP" : "DOWN"} · <span class="${+x.pnl >= 0 ? "pos" : "neg"}">${money(+x.pnl)}</span>`).join("<br>");
   if (off.length) h += `${h ? "<br>" : ""}<span class="dim">Matched but off the list (not betting until they're back): ${off.map(x => clEsc(x.user)).join(", ")}</span>`;
@@ -2472,9 +2475,10 @@ function renderCallers(v, force) {
 }
 async function saveMatch(i, fromBox) {
   const c = CL && CL.all && CL.all[i]; if (!c) return;
-  const on = $("mOn" + i).checked, stake = $("mSt" + i).value.replace(/[$\s]/g, ""), dd = $("mDd" + i).value.replace(/[¢\s]/g, "");
+  const on = $("mOn" + i).checked, stake = $("mSt" + i).value.replace(/[$\s]/g, ""), dd = $("mDd" + i).value.replace(/[¢\s]/g, ""),
+    rest = $("mRs" + i).value.replace(/[¢\s]/g, "");
   CLBUSY = true; CLTOUCH = Date.now(); let j;
-  try { j = await api("/api/callers", {user_id: c.user_id, user: c.user, on, stake: stake === "" ? null : stake, dd}); }
+  try { j = await api("/api/callers", {user_id: c.user_id, user: c.user, on, stake: stake === "" ? null : stake, dd, rest}); }
   catch (e) { CLBUSY = false; banner("refused", "NOT SAVED", ["Couldn't reach your PC - try again"]);
     if (fromBox) $("mOn" + i).checked = !on; return; }
   CLBUSY = false; CLTOUCH = 0;
