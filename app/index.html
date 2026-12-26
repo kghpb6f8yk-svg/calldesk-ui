@@ -2404,6 +2404,12 @@ start();
 // "Callers with more than a 67% accuracy will be listed ... more than 50 calls ... a "verified" checkmark ...
 // Something like twitter. All callers listed will have a "Match Caller" box"
 let CL = null, CLBUSY = false;
+// 12-25 22:22 the owner's video: typed Stake/Double Down values were wiped by the 3 s refresh as soon as the
+// keyboard closed, so the checkbox then went out with no stake and was refused. Unsaved values now live here
+// (by caller) until they're saved, and every redraw puts them back.
+const CLDRAFT = {};
+function clDraft(i, k, val) { const c = CL && CL.all && CL.all[i]; if (!c) return;
+  (CLDRAFT[c.user_id] = CLDRAFT[c.user_id] || {})[k] = val; }
 const clEsc = t => String(t == null ? "" : t).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
 const VCHK = `<svg class="vchk" viewBox="0 0 24 24" aria-label="Verified"><path fill="#1d9bf0" d="M22.25 12c0-1.43-.88-2.67-2.19-3.34.46-1.39.2-2.9-.81-3.91s-2.52-1.27-3.91-.81c-.66-1.31-1.91-2.19-3.34-2.19s-2.67.88-3.33 2.19c-1.4-.46-2.91-.2-3.92.81s-1.26 2.52-.8 3.91C2.63 9.33 1.75 10.57 1.75 12s.88 2.67 2.2 3.34c-.46 1.39-.21 2.9.8 3.91s2.52 1.26 3.91.81c.67 1.31 1.91 2.19 3.34 2.19s2.68-.88 3.34-2.19c1.39.45 2.9.2 3.91-.81s1.27-2.52.81-3.91c1.31-.67 2.19-1.91 2.19-3.34z"/><path fill="#fff" d="M10.54 16.2l-3.8-3.8 1.42-1.42 2.38 2.38 5.3-5.3 1.42 1.42z"/></svg>`;
 const ago = s => s < 60 ? Math.round(s) + "s ago" : s < 5400 ? Math.round(s / 60) + "m ago" : s < 172800 ? Math.round(s / 3600) + "h ago" : Math.round(s / 86400) + "d ago";
@@ -2429,15 +2435,17 @@ function renderCallers(v, force) {
   const cs = v.callers || [], ina = v.inactive || [];
   v.all = cs.concat(ina); CL = v;
   const card = (c, i) => {
-    const m = c.match || {}, now = c.now, b = c.bets;
+    const m = c.match || {}, now = c.now, b = c.bets, dr = CLDRAFT[c.user_id] || {};
+    const stV = dr.stake != null ? dr.stake : (m.stake == null ? "" : m.stake);
+    const ddV = dr.dd != null ? dr.dd : (m.dd == null ? "" : "." + String(Math.round(m.dd * 100)).padStart(2, "0"));
     const ed = c.edge == null ? "" : ` · market gave ${Math.round(c.odds)}¢ → <b class="${c.edge >= 0 ? "pos" : "neg"}">${c.edge >= 0 ? "+" : ""}${c.edge} edge</b>`;
     return `<div class="card ccard${m.on ? " matched" : ""}${c.inactive ? " inact" : ""}">
       <div class="head"><div><span class="adot ${c.active ? "on" : "off"}" title="${c.active ? "Active in the last hour" : "Last seen " + ago(v.at - c.seen)}"></span><b class="cname">${clEsc(c.user)}</b>${c.verified ? VCHK : ""}</div><span class="acc pos">${c.acc}%</span></div>
       <div class="dim" style="font-size:13px">${c.k} of ${c.n} calls right${ed}</div>
       ${now ? `<div class="cnow">Calling <b class="${now.side === "YES" ? "pos" : "neg"}">${now.side === "YES" ? "UP" : "DOWN"}</b> this window · ${ago(v.at - now.at)}</div>` : ""}
       <div class="mrow"><label><input type="checkbox" id="mOn${i}" ${m.on ? "checked" : ""} ${v.owner ? "" : "disabled"} onchange="saveMatch(${i}, true)">Match Caller</label>
-        <span class="dim">Stake $</span><input id="mSt${i}" inputmode="decimal" value="${m.stake == null ? "" : m.stake}" placeholder="10">
-        <span class="dim">Double Down</span><input id="mDd${i}" inputmode="decimal" value="${m.dd == null ? "" : "." + String(Math.round(m.dd * 100)).padStart(2, "0")}" placeholder=".30">
+        <span class="dim">Stake $</span><input id="mSt${i}" inputmode="decimal" value="${clEsc(stV)}" placeholder="10" oninput="clDraft(${i}, 'stake', this.value)">
+        <span class="dim">Double Down</span><input id="mDd${i}" inputmode="decimal" value="${clEsc(ddV)}" placeholder=".30" oninput="clDraft(${i}, 'dd', this.value)">
         <button class="small blue" onclick="saveMatch(${i})" ${v.owner ? "" : "disabled"}>Save</button></div>
       ${b ? `<div class="dim" style="font-size:13px">Matched ${b[0]} bet${b[0] === 1 ? "" : "s"}, ${b[1]} won · <b class="${b[2] >= 0 ? "pos" : "neg"}">${money(b[2])}</b></div>` : ""}
       ${c.inactive ? `<div class="dim" style="font-size:12px">Last seen ${ago(v.at - c.seen)} · record from their last ${v.days} days of calls</div>` : ""}
@@ -2462,6 +2470,7 @@ async function saveMatch(i, fromBox) {
   catch (e) { CLBUSY = false; return; }
   CLBUSY = false;
   banner(j.status, j.status === "confirmed" ? c.user : "NOT SAVED", [j.msg || ""]);
+  if (j.status === "confirmed") delete CLDRAFT[c.user_id];
   if (j.status !== "confirmed" && fromBox) $("mOn" + i).checked = !on;
   fillCallers(true);
 }
