@@ -2441,6 +2441,12 @@ function renderCallers(v, force) {
   $("clNow").innerHTML = live.map(b => `<b>${clEsc(b.user)}</b> called <b class="${b.side === "YES" ? "pos" : "neg"}">${b.side === "YES" ? "UP" : "DOWN"}</b>` +
     `<span class="dim" style="font-size:13px"> · ${b.state === "resting" && b.rest ? `resting ${b.rest.n}/${b.rest.n_want} at ${Math.round(b.rest.price * 100)}¢`
       : `${b.n} at ${Math.round(b.entry * 100)}¢`}${b.dd && b.dd.n ? ` + DD ${b.dd.n} at ${Math.round(b.dd.price * 100)}¢` : ""}</span>`).join("<br>");
+  // 01:10 the owner: under it, how many called each way - the listed callers' calls this window
+  const cur = (v.callers || []).concat(v.inactive || []).filter(c => c.now && c.now.close > v.at);
+  const nu = cur.filter(c => c.now.side === "YES").length, nd = cur.length - nu;
+  if (cur.length) $("clNow").innerHTML += (live.length ? "<br>" : "") +
+    `<span style="font-size:14px"><b class="pos">${nu} called UP</b> / <b class="neg">${nd} called DOWN</b></span>` +
+    `<span class="dim" style="font-size:12px"> · listed callers, this window</span>`;
   const box = $("clList"), act = document.activeElement;
   if (!force && ((act && box.contains(act) && act.tagName === "INPUT") || Date.now() - CLTOUCH < 8000)) return;   // in use
   // 12-25 22:45 the owner: "organize the callers with the active ones at the top and the verified ones at the very top"
