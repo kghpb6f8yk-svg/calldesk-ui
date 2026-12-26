@@ -1990,7 +1990,7 @@ function render(s) {
   const bb = BOTBET = !o && sc.bot && (sc.bot.coin || "BTC") === COIN ? sc.bot : null;
   if (o) { const sw = o.side === "YES" ? "UP" : "DOWN";
     $("scalpInfo").innerHTML = (o.selling ? `<b style="color:#ffb84d">SELLING ${o.n} ${sw}…</b> trying every second · ` : "") +
-      `<b>Holding ${o.n} ${sw}</b> @ ${Math.round(o.buy_px * 100)}¢ · bid ${o.bid != null ? Math.round(o.bid * 100) + "¢" : "-"}` +
+      `<b>Holding ${o.n} ${sw}</b> @ ${Math.round(o.buy_px * 100)}¢${o.cost != null ? ` · cost <b>$${Number(o.cost).toFixed(2)}</b>` : ""} · bid ${o.bid != null ? Math.round(o.bid * 100) + "¢" : "-"}` +
       ` · break-even ${o.break_even ? Math.round(o.break_even * 100) + "¢" : "-"} · now <b class="${o.now_pnl >= 0 ? "pos" : "neg"}">${o.now_pnl != null ? money(o.now_pnl) : "-"}</b>`;
     if (mode === "tap") { const b = o.side === "YES" ? $("sUp") : $("sDown"); b.textContent = "SELL"; }
     // 12-05 the owner: Double Down - Tap mode only, while a scalp is open and there's room in the window budget
@@ -1999,7 +1999,7 @@ function render(s) {
     if (canDD) { const a = Number(o.dd_add); dd.textContent = `⇈ DOUBLE DOWN +$${a % 1 ? a.toFixed(2) : a.toFixed(0)}`; }
   } else if (bb) {                       // 12-19 the bot's own bet: its P&L, SELL on its side, Double Down
     const sw = bb.side === "YES" ? "UP" : "DOWN";
-    $("scalpInfo").innerHTML = `<b>Bot bet: ${bb.n} ${sw}</b> @ ${Math.round(bb.buy_px * 100)}¢ · bid ${bb.bid != null ? Math.round(bb.bid * 100) + "¢" : "-"}` +
+    $("scalpInfo").innerHTML = `<b>Bot bet: ${bb.n} ${sw}</b> @ ${Math.round(bb.buy_px * 100)}¢${bb.cost != null ? ` · cost <b>$${Number(bb.cost).toFixed(2)}</b>` : ""} · bid ${bb.bid != null ? Math.round(bb.bid * 100) + "¢" : "-"}` +
       ` · break-even ${bb.break_even ? Math.round(bb.break_even * 100) + "¢" : "-"} · now <b class="${bb.now_pnl >= 0 ? "pos" : "neg"}">${bb.now_pnl != null ? money(bb.now_pnl) : "-"}</b>`;
     $("sUp").textContent = bb.side === "YES" ? "SELL" : "▲ UP"; $("sDown").textContent = bb.side === "NO" ? "SELL" : "▼ DOWN";
     const dd = $("dd"), canDD = bb.dd_add > 0;
