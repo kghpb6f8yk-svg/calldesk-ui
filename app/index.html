@@ -2447,6 +2447,9 @@ function renderCallers(v, force) {
         <span class="dim">Stake $</span><input id="mSt${i}" inputmode="decimal" value="${clEsc(stV)}" placeholder="10" oninput="clDraft(${i}, 'stake', this.value)">
         <span class="dim">Double Down</span><input id="mDd${i}" inputmode="decimal" value="${clEsc(ddV)}" placeholder=".30" oninput="clDraft(${i}, 'dd', this.value)">
         <button class="small blue" onclick="saveMatch(${i})" ${v.owner ? "" : "disabled"}>Save</button></div>
+      <div style="font-size:13px">${m.on ? `<b class="pos">✓ Matching ON</b> · $${m.stake} a call${m.dd ? ` · Double Down at ${Math.round(m.dd * 100)}¢` : ""}`
+        : m.stake ? `<span class="dim">Saved $${m.stake}${m.dd ? ` · Double Down ${Math.round(m.dd * 100)}¢` : ""} · not matching - check Match Caller to start</span>`
+        : `<span class="dim">Type a stake, then check Match Caller - that saves it</span>`}</div>
       ${b ? `<div class="dim" style="font-size:13px">Matched ${b[0]} bet${b[0] === 1 ? "" : "s"}, ${b[1]} won · <b class="${b[2] >= 0 ? "pos" : "neg"}">${money(b[2])}</b></div>` : ""}
       ${c.inactive ? `<div class="dim" style="font-size:12px">Last seen ${ago(v.at - c.seen)} · record from their last ${v.days} days of calls</div>` : ""}
     </div>`; };
