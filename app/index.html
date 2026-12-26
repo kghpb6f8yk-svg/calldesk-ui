@@ -2421,7 +2421,14 @@ const VCHK = `<svg class="vchk" viewBox="0 0 24 24" aria-label="Verified"><path 
 const ago = s => s < 60 ? Math.round(s) + "s ago" : s < 5400 ? Math.round(s / 60) + "m ago" : s < 172800 ? Math.round(s / 3600) + "h ago" : Math.round(s / 86400) + "d ago";
 async function fillCallers(force) {
   if (TAB !== "Callers" || CLBUSY) return;
-  let v; try { v = await api("/api/callers"); } catch (e) { return; }
+  let v; try { v = await api("/api/callers"); } catch (e) { v = null; }
+  // 12-26: a desk still on an older version gets this screen (shared) but its server has no Callers yet
+  if (!v || (!v.starting && !v.reading)) {
+    $("clStat").textContent = ""; $("clNow").innerHTML = ""; $("clList").innerHTML = ""; $("clBets").style.display = "none";
+    $("clNote").innerHTML = `<b>This Call Desk needs its update for Callers.</b> Go to Settings &gt; Updates and tap Check now - ` +
+      `after it restarts, Callers reads the chat (last week's history takes about 80 minutes).`;
+    return;
+  }
   renderCallers(v, force);          // CL changes only when the cards are rebuilt, so a tap always finds its caller
 }
 setInterval(() => { if (TAB === "Callers" && !document.hidden) fillCallers(); }, 3000);
