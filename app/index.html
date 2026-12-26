@@ -2408,6 +2408,11 @@ let CL = null, CLBUSY = false;
 // keyboard closed, so the checkbox then went out with no stake and was refused. Unsaved values now live here
 // (by caller) until they're saved, and every redraw puts them back.
 const CLDRAFT = {};
+// 12-25 22:32: a tap on Match Caller was lost - the 3 s refresh rebuilt the card in the middle of the tap. The list
+// is now left alone for 8 s after any touch in it (and while a save is on its way).
+let CLTOUCH = 0;
+["pointerdown", "focusin", "input", "touchstart"].forEach(ev => addEventListener(ev, e => {
+  if (e.target && e.target.closest && e.target.closest("#clList")) CLTOUCH = Date.now(); }, {passive: true, capture: true}));
 function clDraft(i, k, val) { const c = CL && CL.all && CL.all[i]; if (!c) return;
   (CLDRAFT[c.user_id] = CLDRAFT[c.user_id] || {})[k] = val; }
 const clEsc = t => String(t == null ? "" : t).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
@@ -2416,7 +2421,7 @@ const ago = s => s < 60 ? Math.round(s) + "s ago" : s < 5400 ? Math.round(s / 60
 async function fillCallers(force) {
   if (TAB !== "Callers" || CLBUSY) return;
   let v; try { v = await api("/api/callers"); } catch (e) { return; }
-  CL = v; renderCallers(v, force);
+  renderCallers(v, force);          // CL changes only when the cards are rebuilt, so a tap always finds its caller
 }
 setInterval(() => { if (TAB === "Callers" && !document.hidden) fillCallers(); }, 3000);
 function renderCallers(v, force) {
@@ -2431,9 +2436,9 @@ function renderCallers(v, force) {
   if (!v.enabled) note += ` <b class="neg">Match Caller bets are OFF in Settings.</b>`;
   $("clNote").innerHTML = note;
   const box = $("clList"), act = document.activeElement;
-  if (!force && act && box.contains(act) && act.tagName === "INPUT" && act.type !== "checkbox") return;   // typing
+  if (!force && ((act && box.contains(act) && act.tagName === "INPUT") || Date.now() - CLTOUCH < 8000)) return;   // in use
   const cs = v.callers || [], ina = v.inactive || [];
-  v.all = cs.concat(ina); CL = v;
+  v.all = cs.concat(ina); CL = v;                 // only here: the cards below are built from exactly this list
   const card = (c, i) => {
     const m = c.match || {}, now = c.now, b = c.bets, dr = CLDRAFT[c.user_id] || {};
     const stV = dr.stake != null ? dr.stake : (m.stake == null ? "" : m.stake);
@@ -2468,10 +2473,11 @@ function renderCallers(v, force) {
 async function saveMatch(i, fromBox) {
   const c = CL && CL.all && CL.all[i]; if (!c) return;
   const on = $("mOn" + i).checked, stake = $("mSt" + i).value.replace(/[$\s]/g, ""), dd = $("mDd" + i).value.replace(/[¢\s]/g, "");
-  CLBUSY = true; let j;
+  CLBUSY = true; CLTOUCH = Date.now(); let j;
   try { j = await api("/api/callers", {user_id: c.user_id, user: c.user, on, stake: stake === "" ? null : stake, dd}); }
-  catch (e) { CLBUSY = false; return; }
-  CLBUSY = false;
+  catch (e) { CLBUSY = false; banner("refused", "NOT SAVED", ["Couldn't reach your PC - try again"]);
+    if (fromBox) $("mOn" + i).checked = !on; return; }
+  CLBUSY = false; CLTOUCH = 0;
   banner(j.status, j.status === "confirmed" ? c.user : "NOT SAVED", [j.msg || ""]);
   if (j.status === "confirmed") delete CLDRAFT[c.user_id];
   if (j.status !== "confirmed" && fromBox) $("mOn" + i).checked = !on;
