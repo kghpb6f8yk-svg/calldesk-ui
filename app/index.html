@@ -1220,8 +1220,13 @@ async function botSell() {
 }
 function wireScalp(btn, s) {
   const down = e => { e.preventDefault();
-    if (BOTBET && !(S && S.scalp && S.scalp.open) && !starting && !held && (BOTBET.side === "YES") === (s === "UP")) {
+    // 12-26 08:43: a button that SAYS "SELL" always sells - a state refresh between the screen and the tap had
+    // left BOTBET empty, so the tap went out as a BUY (refused at 100c, nothing bought - but never again)
+    const saysSell = btn.textContent.trim() === "SELL";
+    if (!(S && S.scalp && S.scalp.open) && !starting && !held &&
+        ((BOTBET && (BOTBET.side === "YES") === (s === "UP")) || (saysSell && (BOTBET || (S && S.scalp && S.scalp.bot))))) {
       botSell(); return; }
+    if (saysSell && !(S && S.scalp && S.scalp.open) && !starting) { banner("refused", "NOT SENT", ["The bot's bet just changed - look again and tap"]); return; }
     if (mode === "hold" && !held && S && S.scalp && S.scalp.open && !starting) { scalpStop(); return; }   // held while away: a tap sells it
     if (mode === "hold") { if (held) return; held = true; scalpStart(s); }
     else { if (S && S.scalp && S.scalp.open) scalpStop(); else scalpStart(s); } };
