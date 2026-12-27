@@ -667,6 +667,11 @@
   select option, select optgroup { background-color:var(--bg); color:var(--fg); }
   html, html[data-theme="synth"], html[data-theme="space"] { color-scheme:dark; }
   html[data-theme="retro"], html[data-theme="mandala"] { color-scheme:light; }
+  /* 12-26: screenshots in Feedback */
+  .fbshot { display:inline-block; padding:8px 12px; border-radius:10px; border:1px solid var(--line, rgba(255,255,255,.2)); cursor:pointer; font-weight:600; }
+  .fbthumb { position:relative; width:52px; height:52px; border-radius:8px; overflow:hidden; border:1px solid rgba(255,255,255,.25); }
+  .fbthumb img { width:100%; height:100%; object-fit:cover; display:block; }
+  .fbthumb b { position:absolute; top:0; right:0; background:rgba(0,0,0,.65); color:#fff; font-size:12px; line-height:16px; width:16px; text-align:center; cursor:pointer; }
   /* 12-25 the owner: Callers tab */
   .ccard { display:flex; flex-direction:column; gap:4px; }
   .ccard .cname { font-size:16px; }
@@ -821,7 +826,11 @@ having a close button" -->
           <div class="seg" id="fbKind"><button data-k="problem" class="on">Problem</button><button data-k="suggestion">Suggestion</button></div>
           <input id="fbName" placeholder="Your name" maxlength="40" autocomplete="name">
           <textarea id="fbText" rows="5" maxlength="2500" placeholder="What happened, or what would make the app better?"></textarea>
-          <div class="hint" id="fbHint">Sent with your name, the coin, the screen and the last message you saw.</div>
+          <div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
+            <label class="fbshot" for="fbFile">📎 Add screenshot</label>
+            <input id="fbFile" type="file" accept="image/*" multiple style="display:none" onchange="fbPick(this)">
+            <div id="fbThumbs" style="display:flex;gap:6px;flex-wrap:wrap"></div></div>
+          <div class="hint" id="fbHint">Sent with your name, the coin, the screen and the last message you saw. Up to 3 screenshots.</div>
           <button class="grow blue" id="fbSend" onclick="fbSend()">SEND FEEDBACK</button>
         </div>
       </div>
@@ -1570,6 +1579,31 @@ function fbToggle(force) {
 }
 $("fbKind").addEventListener("click", e => { const k = e.target.dataset && e.target.dataset.k; if (!k) return;
   FBKIND = k; [...$("fbKind").children].forEach(b => b.classList.toggle("on", b.dataset.k === k)); });
+// 12-26 19:38 the owner: "Users need the ability to attach screenshots in the feedback button" - up to 3, shrunk
+// here (longest side 1600 px, JPEG) so they travel fast
+let FBIMGS = [];
+function fbThumbs() {
+  $("fbThumbs").innerHTML = FBIMGS.map((u, i) => `<div class="fbthumb"><img src="${u}"><b onclick="fbDrop(${i})">×</b></div>`).join("");
+}
+function fbDrop(i) { FBIMGS.splice(i, 1); fbThumbs(); }
+function fbShrink(file) {
+  return new Promise(res => {
+    const rd = new FileReader();
+    rd.onload = () => { const im = new Image();
+      im.onload = () => { const k = Math.min(1, 1600 / Math.max(im.width, im.height));
+        const c = document.createElement("canvas"); c.width = Math.round(im.width * k); c.height = Math.round(im.height * k);
+        c.getContext("2d").drawImage(im, 0, 0, c.width, c.height); res(c.toDataURL("image/jpeg", 0.82)); };
+      im.onerror = () => res(null); im.src = rd.result; };
+    rd.onerror = () => res(null); rd.readAsDataURL(file); });
+}
+async function fbPick(inp) {
+  const files = [...(inp.files || [])];
+  for (const f of files) {
+    if (FBIMGS.length >= 3) { banner("refused", "3 SCREENSHOTS MAX", ["Remove one to add another"]); break; }
+    const u = await fbShrink(f); if (u) FBIMGS.push(u);
+  }
+  inp.value = ""; fbThumbs();
+}
 async function fbSend() {
   const text = $("fbText").value.trim(), name = $("fbName").value.trim();
   if (!text) { banner("refused", "NOT SENT", ["type your feedback first"]); return; }
@@ -1578,8 +1612,8 @@ async function fbSend() {
   const ctx = {coin: COIN, tab: LASTTAB || TAB, last: FBLAST, mode: typeof mode !== "undefined" ? mode : "",
                screen: innerWidth + "x" + innerHeight, app: (navigator.userAgent.match(/(iPhone|Android|iPad|Windows|Mac)/) || ["?"])[0]};
   try {
-    const r = await api("/api/feedback", {text, name, kind: FBKIND, ctx});
-    if (r && r.status === "confirmed") { banner("confirmed", "FEEDBACK SENT", [r.msg]); $("fbText").value = ""; fbToggle(false); }
+    const r = await api("/api/feedback", {text, name, kind: FBKIND, ctx, images: FBIMGS});
+    if (r && r.status === "confirmed") { banner("confirmed", "FEEDBACK SENT", [r.msg]); $("fbText").value = ""; FBIMGS = []; fbThumbs(); fbToggle(false); }
     else banner("refused", "NOT SENT", [(r && r.msg) || "the PC's app server needs the newest update for Feedback"]);
   } catch (e) { banner("refused", "NOT SENT", ["the PC's app server needs the newest update for Feedback"]); }
   $("fbSend").disabled = false;
