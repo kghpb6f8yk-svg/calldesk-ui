@@ -702,6 +702,14 @@
   .ccard.inact { opacity:.72; }
   .clrow { cursor:pointer; } .clrow:active { transform:scale(.99); }
   .clrow .chev { font-size:22px; color:var(--dim); margin-left:8px; line-height:1; }
+  .clhd { display:flex; align-items:center; gap:4px; min-width:0; }
+  .clhd .cname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+  .clhd .sp { flex:1; }
+  .mtag { font-size:12px; font-weight:700; color:#2ee6a0; border:1px solid rgba(46,230,160,.5); border-radius:999px; padding:1px 8px; white-space:nowrap; }
+  .clgrid { display:grid; grid-template-columns:38px 1fr 1fr 1fr 1fr; column-gap:6px; row-gap:2px; font-size:13px;
+    font-variant-numeric:tabular-nums; margin-top:4px; }
+  .clgrid > * { text-align:right; } .clgrid > :nth-child(5n+1) { text-align:left; }
+  .clgrid > :nth-child(-n+5) { font-size:11px; text-transform:uppercase; letter-spacing:.4px; }
 </style>
 </head>
 <body>
@@ -2532,13 +2540,19 @@ function renderCallers(v, force) {
   const head = c => `<div class="head"><div><span class="adot ${c.active ? "on" : "off"}" title="${c.active ? "Active in the last hour" : "Last seen " + ago(v.at - c.seen)}"></span>` +
     `<b class="cname">${clEsc(c.user)}</b>${c.verified ? VCHK : ""}</div><span class="acc pos">${c.acc}%</span></div>`;
   const nowTxt = c => c.now ? `<div class="cnow">Calling <b class="${c.now.side === "YES" ? "pos" : "neg"}">${c.now.side === "YES" ? "UP" : "DOWN"}</b> this window · ${ago(v.at - c.now.at)}</div>` : "";
+  // 12-27 00:30 the owner: "straighten the data up so it looks cleaner" - the numbers in fixed columns, the same in
+  // every card: period · right/calls · accuracy · cost · edge
+  const sg = (e) => e == null ? `<span class="dim">–</span>` : `<b class="${e >= 0 ? "pos" : "neg"}">${e >= 0 ? "+" : ""}${e}</b>`;
+  const statRow = (lab, d) => d ? `<span class="dim">${lab}</span><span>${d.k}/${d.n}</span><b class="${d.acc >= (v.list_acc || 67) ? "pos" : "neg"}">${d.acc}%</b>` +
+      `<span>${d.odds == null ? "–" : Math.round(d.odds) + "¢"}</span>${sg(d.edge)}`
+    : `<span class="dim">${lab}</span><span class="dim" style="grid-column:2 / span 4">no calls</span>`;
   const row = c => { const m = c.match || {};
     return `<div class="card ccard clrow${m.on ? " matched" : ""}${c.inactive ? " inact" : ""}" data-u="${clEsc(c.user_id)}" onclick="clOpen(this.dataset.u)">
-      ${head(c).replace('</span></div>', '</span><span class="chev">›</span></div>')}
-      <div class="dim" style="font-size:13px"><b>${v.days}d:</b> ${c.k}/${c.n}${edgeTxt(c.edge, c.odds)}</div>
-      <div class="dim" style="font-size:13px"><b>24h:</b> ${c.d1 ? `${c.d1.k}/${c.d1.n} · <b class="${c.d1.acc >= (v.list_acc || 67) ? "pos" : "neg"}">${c.d1.acc}%</b>${edgeTxt(c.d1.edge, c.d1.odds)}` : "no calls"}</div>
+      <div class="clhd"><span class="adot ${c.active ? "on" : "off"}"></span><b class="cname">${clEsc(c.user)}</b>${c.verified ? VCHK : ""}
+        <span class="sp"></span>${m.on ? `<span class="mtag">✓ $${m.stake}</span>` : ""}<span class="chev">›</span></div>
+      <div class="clgrid"><span></span><span class="dim">right</span><span class="dim">acc</span><span class="dim">cost</span><span class="dim">edge</span>
+        ${statRow(v.days + "d", {k: c.k, n: c.n, acc: c.acc, odds: c.odds, edge: c.edge})}${statRow("24h", c.d1)}</div>
       ${nowTxt(c)}
-      ${m.on ? `<div style="font-size:13px"><b class="pos">✓ Matching</b> · $${m.stake} a call</div>` : ""}
     </div>`; };
   if (CLSEL) {                                     // one caller's page
     const c = v.all.find(x => x.user_id === CLSEL), off = (v.matched_off_list || []).find(x => x.user_id === CLSEL);
