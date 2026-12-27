@@ -2549,9 +2549,12 @@ function renderCallers(v, force) {
   // 01:10 the owner: under it, how many called each way - the listed callers' calls this window
   const cur = (v.callers || []).concat(v.inactive || []).filter(c => c.now && c.now.close > v.at);
   const nu = cur.filter(c => c.now.side === "YES").length, nd = cur.length - nu;
-  if (cur.length) $("clNow").innerHTML += (live.length ? "<br>" : "") +
-    `<span style="font-size:14px"><b class="pos">${nu} ${BW ? "on" : "called"} UP</b> / <b class="neg">${nd} ${BW ? "on" : "called"} DOWN</b></span>` +
-    `<span class="dim" style="font-size:12px"> · listed ${W.ones}, this window</span>`;
+  // 12-27 13:06 the owner: instead of "listed bettors, this window", the average accuracy and edge of each side's group
+  const grp = (side, cls, word) => { const g = cur.filter(c => c.now.side === side), eg = g.filter(c => c.edge != null);
+    const acc = g.length ? g.reduce((t, c) => t + c.acc, 0) / g.length : null, ed = eg.length ? eg.reduce((t, c) => t + c.edge, 0) / eg.length : null;
+    return `<div style="font-size:14px"><b class="${cls}">${g.length} ${BW ? "on" : "called"} ${word}</b>` + (g.length ? `<span class="dim" style="font-size:13px"> · avg ${acc.toFixed(1)}%` +
+      (ed == null ? "" : ` · <b class="${ed >= 0 ? "pos" : "neg"}">${ed >= 0 ? "+" : ""}${ed.toFixed(1)} edge</b>`) + `</span>` : "") + `</div>`; };
+  if (cur.length) $("clNow").innerHTML += grp("YES", "pos", "UP") + grp("NO", "neg", "DOWN");
   const box = $("clList"), act = document.activeElement;
   if (!force && ((act && box.contains(act) && act.tagName === "INPUT") || Date.now() - CLTOUCH < 8000)) return;   // in use
   // 12-25 22:45 the owner: "organize the callers with the active ones at the top and the verified ones at the very top"
