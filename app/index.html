@@ -705,6 +705,7 @@
   .clhd { display:flex; align-items:center; gap:4px; min-width:0; }
   .clhd .cname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
   .clhd .sp { flex:1; }
+  .bigacc { font-size:26px; font-weight:800; margin-left:8px; line-height:1; font-variant-numeric:tabular-nums; }
   .mtag { font-size:12px; font-weight:700; color:#2ee6a0; border:1px solid rgba(46,230,160,.5); border-radius:999px; padding:1px 8px; white-space:nowrap; }
   .clgrid { display:grid; grid-template-columns:38px 1fr 1fr 1fr 1fr; column-gap:6px; row-gap:2px; font-size:13px;
     font-variant-numeric:tabular-nums; margin-top:4px; }
@@ -2549,7 +2550,7 @@ function renderCallers(v, force) {
   const row = c => { const m = c.match || {};
     return `<div class="card ccard clrow${m.on ? " matched" : ""}${c.inactive ? " inact" : ""}" data-u="${clEsc(c.user_id)}" onclick="clOpen(this.dataset.u)">
       <div class="clhd"><span class="adot ${c.active ? "on" : "off"}"></span><b class="cname">${clEsc(c.user)}</b>${c.verified ? VCHK : ""}
-        <span class="sp"></span>${m.on ? `<span class="mtag">✓ $${m.stake}</span>` : ""}<span class="chev">›</span></div>
+        <span class="sp"></span>${m.on ? `<span class="mtag">✓ $${m.stake}</span>` : ""}<b class="bigacc ${c.acc >= (v.list_acc || 67) ? "pos" : "neg"}">${c.acc}%</b><span class="chev">›</span></div>
       <div class="clgrid"><span></span><span class="dim">right</span><span class="dim">acc</span><span class="dim">cost</span><span class="dim">edge</span>
         ${statRow(v.days + "d", {k: c.k, n: c.n, acc: c.acc, odds: c.odds, edge: c.edge})}${statRow("24h", c.d1)}</div>
       ${nowTxt(c)}
