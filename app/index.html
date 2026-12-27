@@ -1613,7 +1613,11 @@ async function fbSend() {
                screen: innerWidth + "x" + innerHeight, app: (navigator.userAgent.match(/(iPhone|Android|iPad|Windows|Mac)/) || ["?"])[0]};
   try {
     const r = await api("/api/feedback", {text, name, kind: FBKIND, ctx, images: FBIMGS});
-    if (r && r.status === "confirmed") { banner("confirmed", "FEEDBACK SENT", [r.msg]); $("fbText").value = ""; FBIMGS = []; fbThumbs(); fbToggle(false); }
+    if (r && r.status === "confirmed") {
+      // a desk without the update takes the words but drops the pictures - say so instead of letting it look sent
+      const lost = FBIMGS.length && !/screenshot/i.test(r.msg || "");
+      banner("confirmed", "FEEDBACK SENT", lost ? [r.msg, "The screenshots weren't sent - this Call Desk needs its update (Settings > Updates)"] : [r.msg]);
+      $("fbText").value = ""; FBIMGS = []; fbThumbs(); fbToggle(false); }
     else banner("refused", "NOT SENT", [(r && r.msg) || "the PC's app server needs the newest update for Feedback"]);
   } catch (e) { banner("refused", "NOT SENT", ["the PC's app server needs the newest update for Feedback"]); }
   $("fbSend").disabled = false;
