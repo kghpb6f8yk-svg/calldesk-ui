@@ -1066,7 +1066,6 @@ function tab(t) {
   if (!TABS.includes(t)) t = "Call";
   TAB = t; if (t !== "Set") LASTTAB = t;
   localStorage.setItem("calldesk_tab", t);
-  if (t === "Callers" || t === "Bettors") clKind(t === "Bettors" ? "bettors" : "callers");
   const under0 = t === "Set" ? LASTTAB : t, under = under0 === "Bettors" ? "Callers" : under0, ai = STRIPTABS.indexOf(under);
   STRIPTABS.forEach((x, i) => { const p = $("pg" + x);       // the three pages sit side by side and slide to `under`
     p.style.transform = `translateX(${(i - ai) * 104}%)`; p.classList.toggle("on", x === under); });
@@ -1075,7 +1074,10 @@ function tab(t) {
   moveHL();
   if (S) render(S);
   if (t === "Set") { fillPaper(); fillMg(); fillAccount(); fillUpdates(); }
-  if (t === "Callers" || t === "Bettors") fillCallers(true);
+  // 12-27 13:08 the owner saw only the background: at start-up tab() runs before the Callers code below is defined,
+  // and clKind threw - so it waits for the rest of the page when it has to
+  if (t === "Callers" || t === "Bettors") { const go = () => { clKind(t === "Bettors" ? "bettors" : "callers"); fillCallers(true); };
+    try { go(); } catch (e) { setTimeout(go, 0); } }
 }
 let HLAT = null, HLANIM = null;
 function moveHL(instant) {                                   // the glass droplet moves to the chosen button
