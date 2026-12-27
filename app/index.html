@@ -1054,7 +1054,8 @@ function banner(status, head, msgs) {
   if (!b.classList.contains("show")) { void b.offsetWidth; b.classList.add("show"); }   // drops down from the top
   b.innerHTML = head + (msgs && msgs.length ? `<small>${msgs.join(" | ").replace(/</g, "&lt;")}</small>` : "");
   clearTimeout(bTimer);                 // good news fades quickly, problems stay longer; tap to close
-  if (status !== "sending") bTimer = setTimeout(hideBanner, status === "confirmed" ? 4000 : 12000);
+  // 12-27: a "…ing" message never stays up for good - if nothing answers in 20 s it goes
+  bTimer = setTimeout(hideBanner, status === "sending" ? 20000 : status === "confirmed" ? 4000 : 12000);
 }
 const TABS = ["Call", "Scalp", "Wins", "Callers", "Set"];
 let TAB = "Call", LASTTAB = "Call";
@@ -1232,7 +1233,9 @@ async function scalpStart(s) {
 }
 async function scalpStop() {
   banner("sending", "SCALP – selling…");
-  if (starting) { const st = await starting; starting = null; if (st !== "confirmed") return; }
+  // 12-27 Dom: "SCALP – selling…" stuck at the top - a buy that didn't go through left it up for good
+  if (starting) { const st = await starting; starting = null;
+    if (st !== "confirmed") { banner(st === "x" ? "no_answer" : "refused", "NOTHING TO SELL", ["The buy didn't go through"]); return; } }
   // 12-04: the phone says when it sent the sell, so the PC can log how long the trip took
   const r = await api("/api/scalp", {action: "stop", sent: Date.now() / 1000 + CLK, coin: COIN}).catch(() => null);
   if (!otherScalps().length) beats(false);        // 12-24: another coin's scalp still needs the check-ins
