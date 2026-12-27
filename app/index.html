@@ -705,6 +705,10 @@
   .clhd { display:flex; align-items:center; gap:4px; min-width:0; }
   .clhd .cname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
   .clhd .sp { flex:1; }
+  .cltags { display:flex; gap:6px; flex-wrap:wrap; margin-top:3px; } .cltags .ptag { margin-left:0; }
+  .ptag { font-size:12px; font-weight:700; border:1px solid rgba(255,255,255,.25); border-radius:999px; padding:1px 8px; white-space:nowrap; margin-left:4px; }
+  .paper .pbal { font-size:15px; margin-top:6px; } .paper .pbal b { font-size:20px; }
+  .pgrid { grid-template-columns:repeat(5, 1fr); } .pgrid > * { text-align:right !important; }
   .bigacc { font-size:26px; font-weight:800; margin-left:8px; line-height:1; font-variant-numeric:tabular-nums; }
   .mtag { font-size:12px; font-weight:700; color:#2ee6a0; border:1px solid rgba(46,230,160,.5); border-radius:999px; padding:1px 8px; white-space:nowrap; }
   .clgrid { display:grid; grid-template-columns:38px 1fr 1fr 1fr 1fr; column-gap:6px; row-gap:2px; font-size:13px;
@@ -2547,24 +2551,58 @@ function renderCallers(v, force) {
   const statRow = (lab, d) => d ? `<span class="dim">${lab}</span><span>${d.k}/${d.n}</span><b class="${d.acc >= (v.list_acc || 67) ? "pos" : "neg"}">${d.acc}%</b>` +
       `<span>${d.odds == null ? "–" : Math.round(d.odds) + "¢"}</span>${sg(d.edge)}`
     : `<span class="dim">${lab}</span><span class="dim" style="grid-column:2 / span 4">no calls</span>`;
+  const PP = v.paper || {};
+  const paperTag = uid => { const p = PP[uid]; if (!p || !p.on) return "";
+    return `<span class="ptag">📝 Paper ${p.bets ? `<b class="${p.pnl >= 0 ? "pos" : "neg"}">${money(p.pnl)}</b> · ${p.bets} bets` : "· waiting for a call"}</span>`; };
   const row = c => { const m = c.match || {};
     return `<div class="card ccard clrow${m.on ? " matched" : ""}${c.inactive ? " inact" : ""}" data-u="${clEsc(c.user_id)}" onclick="clOpen(this.dataset.u)">
       <div class="clhd"><span class="adot ${c.active ? "on" : "off"}"></span><b class="cname">${clEsc(c.user)}</b>${c.verified ? VCHK : ""}
-        <span class="sp"></span>${m.on ? `<span class="mtag">✓ $${m.stake}</span>` : ""}<b class="bigacc ${c.acc >= (v.list_acc || 67) ? "pos" : "neg"}">${c.acc}%</b><span class="chev">›</span></div>
+        <span class="sp"></span><b class="bigacc ${c.acc >= (v.list_acc || 67) ? "pos" : "neg"}">${c.acc}%</b><span class="chev">›</span></div>
+      ${m.on || paperTag(c.user_id) ? `<div class="cltags">${m.on ? `<span class="mtag">✓ Matching $${m.stake}</span>` : ""}${paperTag(c.user_id)}</div>` : ""}
       <div class="clgrid"><span></span><span class="dim">right</span><span class="dim">acc</span><span class="dim">cost</span><span class="dim">edge</span>
         ${statRow(v.days + "d", {k: c.k, n: c.n, acc: c.acc, odds: c.odds, edge: c.edge})}${statRow("24h", c.d1)}</div>
       ${nowTxt(c)}
     </div>`; };
+  // 12-27 01:00 the owner: "For each caller let's add a paper trading option. Basically we can say how much we'll bet
+  // with a budget and can check in on the paper results over time."
+  const paperCard = (uid, user) => {
+    const p = PP[uid] || {}, dr = (CLDRAFT[uid] || {}), cents = x => x == null ? "" : "." + String(Math.round(x * 100)).padStart(2, "0");
+    const g = (k, dflt) => dr["p_" + k] != null ? dr["p_" + k] : dflt;
+    let h = `<div class="card ccard paper"><b>📝 Paper trading</b> <span class="dim" style="font-size:12px">no money - same rules as Match Caller</span>
+      <div class="mrow"><label><input type="checkbox" id="pOn" ${p.on ? "checked" : ""} onchange="savePaper(true)">Paper trade this caller</label></div>
+      <div class="mrow"><span class="dim" style="width:150px">Budget $</span><input id="pBu" inputmode="decimal" value="${clEsc(g("budget", p.budget == null ? "" : p.budget))}" placeholder="100" oninput="clDraft('p_budget', this.value)"></div>
+      <div class="mrow"><span class="dim" style="width:150px">Stake $ per call</span><input id="pSt" inputmode="decimal" value="${clEsc(g("stake", p.stake == null ? "" : p.stake))}" placeholder="10" oninput="clDraft('p_stake', this.value)"></div>
+      <div class="mrow"><span class="dim" style="width:150px">Double Down at</span><input id="pDd" inputmode="decimal" value="${clEsc(g("dd", cents(p.dd)))}" placeholder=".30" oninput="clDraft('p_dd', this.value)"></div>
+      <div class="mrow"><span class="dim" style="width:150px">Over ${Math.round((v.max_price || 0.7) * 100)}¢: rest at</span><input id="pRs" inputmode="decimal" value="${clEsc(g("rest", cents(p.rest)))}" placeholder=".65" oninput="clDraft('p_rest', this.value)"></div>
+      <div class="mrow"><button class="small blue" onclick="savePaper()">Save</button>
+        ${p.started ? `<button class="small" id="pReset" onclick="resetPaper(this)">Start over</button>` : ""}</div>`;
+    if (p.started) {
+      const days = Math.max(0, (v.at - p.started) / 86400);
+      const skips = Object.entries(p.skips || {});
+      h += `<div class="pbal"><span class="dim">Balance</span> <b class="${p.balance >= p.budget ? "pos" : "neg"}">$${(+p.balance).toFixed(2)}</b>
+          <span class="dim">of $${p.budget} · ${p.on ? "running" : "<b>paused</b>"} ${days < 1 ? Math.round(days * 24) + "h" : days.toFixed(1) + " days"}</span></div>
+        <div class="clgrid pgrid"><span class="dim">bets</span><span class="dim">won</span><span class="dim">P&amp;L</span><span class="dim">ROI</span><span class="dim">worst dip</span>
+          <span>${p.bets}</span><span>${p.won}${p.bets ? ` <span class="dim">(${Math.round(p.won / p.bets * 100)}%)</span>` : ""}</span>
+          <b class="${p.pnl >= 0 ? "pos" : "neg"}">${money(p.pnl)}</b><span>${p.roi == null ? "–" : (p.roi >= 0 ? "+" : "") + p.roi + "%"}</span><span class="neg">${p.max_dd ? "-$" + p.max_dd.toFixed(2) : "–"}</span></div>
+        ${skips.length ? `<div class="dim" style="font-size:12px">Skipped: ${skips.map(([k, n]) => `${n} ${clEsc(k)}`).join(" · ")}</div>` : ""}
+        ${(p.open || []).map(x => `<div style="font-size:13px">Open: ${x.side === "YES" ? "UP" : "DOWN"} ${x.how === "resting" ? `resting at ${Math.round(x.entry * 100)}¢` : `${x.n} at ${Math.round(x.entry * 100)}¢`}${x.dd ? (x.dd.n ? ` + DD ${x.dd.n} at ${Math.round(x.dd.price * 100)}¢` : ` · DD waiting at ${Math.round(x.dd.price * 100)}¢`) : ""}</div>`).join("")}
+        ${(p.last || []).map(x => `<div style="font-size:13px">${hm(x.close)} ${x.side === "YES" ? "UP" : "DOWN"} ${x.n} at ${Math.round(x.entry * 100)}¢${x.how === "rested" ? " (rested)" : ""}${x.dd_n ? ` + DD ${x.dd_n}` : ""} · <span class="${x.pnl >= 0 ? "pos" : "neg"}">${money(x.pnl)}</span></div>`).join("")}
+        ${!p.bets && !(p.open || []).length ? `<div class="dim" style="font-size:13px">No paper bets yet - it bets their next call.</div>` : ""}`;
+    } else h += `<div class="dim" style="font-size:12px">Type a budget and a stake, then tick the box. It bets their first call each window with 3+ minutes left, at the price when the call was read, and you can check back on how it's doing.</div>`;
+    return h + `</div>`;
+  };
   if (CLSEL) {                                     // one caller's page
     const c = v.all.find(x => x.user_id === CLSEL), off = (v.matched_off_list || []).find(x => x.user_id === CLSEL);
+    const pOff = !c && !off && PP[CLSEL] ? {user: PP[CLSEL].user} : null;
     const mine = (v.recent_bets || []).filter(x => x.user_id === CLSEL).slice(-12).reverse();
     const open = (v.bets || []).filter(x => x.user_id === CLSEL);
     let h = `<button class="small" onclick="clBack()" style="align-self:flex-start">‹ All callers</button>`;
     if (!c) {
-      h += `<div class="card ccard"><b class="cname">${clEsc(off ? off.user : "This caller")}</b>
-        <div class="dim" style="font-size:13px">Not on the list right now (under ${v.list_acc}% or under ${v.min_calls} calls), so no bets are placed for them.
+      h += `<div class="card ccard"><b class="cname">${clEsc(off ? off.user : pOff ? pOff.user : "This caller")}</b>
+        <div class="dim" style="font-size:13px">Not on the list right now (under ${v.list_acc}% or under ${v.min_calls} calls)${off ? ", so no real bets are placed for them" : ""}. Paper trading keeps going either way.
         ${off ? "Matching stays saved and starts again if they come back." : ""}</div>
         ${off ? `<button class="small" onclick="clStop('${clEsc(CLSEL)}', '${clEsc(off.user)}')">Stop matching for good</button>` : ""}</div>`;
+      h += paperCard(CLSEL);
     } else {
       const m = c.match || {}, dr = CLDRAFT[c.user_id] || {};
       const stV = dr.stake != null ? dr.stake : (m.stake == null ? "" : m.stake);
@@ -2588,6 +2626,7 @@ function renderCallers(v, force) {
           : m.stake ? `<span class="dim">Saved $${m.stake}${m.dd ? ` · Double Down ${Math.round(m.dd * 100)}¢` : ""} · not matching - tick the box to start</span>`
           : `<span class="dim">Type a stake, then tick the box - that saves it</span>`}</div>
         <div class="dim" style="font-size:12px">Bets their first call each window with 3+ minutes left, never over ${Math.round((v.max_price || 0.7) * 100)}¢ (Settings > Callers).</div></div>
+      ${paperCard(c.user_id)}
       <div class="card ccard clbets"><b>Matched bets</b>
         ${b ? `<div>${b[0]} bet${b[0] === 1 ? "" : "s"}, ${b[1]} won · <b class="${b[2] >= 0 ? "pos" : "neg"}">${money(b[2])}</b></div>` : `<div class="dim">None yet</div>`}
         ${open.map(x => `<div>Open: ${x.side === "YES" ? "UP" : "DOWN"} ${x.state === "resting" && x.rest ? `resting ${x.rest.n}/${x.rest.n_want} at ${Math.round(x.rest.price * 100)}¢` : `${x.n} at ${Math.round(x.entry * 100)}¢`}${x.dd && x.dd.n ? ` + DD ${x.dd.n} at ${Math.round(x.dd.price * 100)}¢` : ""}</div>`).join("")}
@@ -2607,6 +2646,9 @@ function renderCallers(v, force) {
     (x.dd ? ` · DD ${x.dd.n}/${x.dd.n_want} at ${Math.round(x.dd.price * 100)}¢` : "")).join("<br>") + "<br>";
   if (rb.length) h += `<b>Last matched bets</b><br>` + rb.map(x => `${hm(+x.close)} ${clEsc(x.user)} ${x.side === "YES" ? "UP" : "DOWN"} · <span class="${+x.pnl >= 0 ? "pos" : "neg"}">${money(+x.pnl)}</span>`).join("<br>");
   if (off.length) h += `${h ? "<br>" : ""}<span class="dim">Matched but off the list (not betting until they're back): ${off.map(x => `<a href="#" data-u="${clEsc(x.user_id)}" onclick="clOpen(this.dataset.u); return false">${clEsc(x.user)}</a>`).join(", ")}</span>`;
+  const poff = (v.paper_off_list || []);
+  if (poff.length) h += `${h ? "<br>" : ""}<span class="dim">📝 Paper trading, off the list: ${poff.map(x => { const p = PP[x.user_id] || {};
+    return `<a href="#" data-u="${clEsc(x.user_id)}" onclick="clOpen(this.dataset.u); return false">${clEsc(x.user)}</a>${p.bets ? ` <span class="${p.pnl >= 0 ? "pos" : "neg"}">${money(p.pnl)}</span>` : ""}`; }).join(", ")}</span>`;
   $("clBets").innerHTML = h; $("clBets").style.display = h ? "block" : "none";
 }
 function clOpen(uid) { CLSEL = uid; CLTOUCH = 0; if (CL) renderCallers(CL, true); window.scrollTo(0, 0); const b = $("clList"); if (b.scrollIntoView) b.scrollIntoView({block: "start"}); }
@@ -2614,6 +2656,29 @@ function clBack() { CLSEL = null; CLTOUCH = 0; if (CL) renderCallers(CL, true); 
 async function clStop(uid, user) {
   let j; try { j = await api("/api/callers", {user_id: uid, user, on: false}); } catch (e) { banner("refused", "NOT SAVED", ["Couldn't reach your PC - try again"]); return; }
   banner(j.status, j.status === "confirmed" ? user : "NOT SAVED", [j.msg || ""]); fillCallers(true);
+}
+async function savePaper(fromBox) {
+  const uid = CLSEL; if (!uid) return;
+  const c = (CL && CL.all || []).find(x => x.user_id === uid), p = (CL && CL.paper || {})[uid] || {};
+  const user = c ? c.user : (p.user || uid), on = $("pOn").checked;
+  const body = {user_id: uid, user, on, budget: $("pBu").value.replace(/[$,\s]/g, "") || null, stake: $("pSt").value.replace(/[$\s]/g, "") || null,
+    dd: $("pDd").value.replace(/[¢\s]/g, ""), rest: $("pRs").value.replace(/[¢\s]/g, "")};
+  CLBUSY = true; CLTOUCH = Date.now(); let j;
+  try { j = await api("/api/callers_paper", body); }
+  catch (e) { CLBUSY = false; banner("refused", "NOT SAVED", ["Couldn't reach your PC - try again"]); if (fromBox) $("pOn").checked = !on; return; }
+  CLBUSY = false; CLTOUCH = 0;
+  if (j.status === undefined) j = {status: "refused", msg: "This Call Desk needs its update for paper trading"};
+  banner(j.status, j.status === "confirmed" ? "📝 " + user : "NOT SAVED", [j.msg || ""]);
+  if (j.status === "confirmed") ["p_budget", "p_stake", "p_dd", "p_rest"].forEach(k => { if (CLDRAFT[uid]) delete CLDRAFT[uid][k]; });
+  else if (fromBox) $("pOn").checked = !on;
+  fillCallers(true);
+}
+async function resetPaper(btn) {          // two taps, no pop-up
+  if (!btn.dataset.armed) { btn.dataset.armed = 1; btn.textContent = "Tap again to start over"; CLTOUCH = Date.now();
+    setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = "Start over"; } }, 4000); return; }
+  const uid = CLSEL, p = (CL && CL.paper || {})[uid] || {}; let j;
+  try { j = await api("/api/callers_paper", {user_id: uid, user: p.user, reset: true}); } catch (e) { banner("refused", "NOT SAVED", ["Couldn't reach your PC - try again"]); return; }
+  banner(j.status, "📝 " + (p.user || ""), [j.msg || ""]); CLTOUCH = 0; fillCallers(true);
 }
 async function saveMatch(fromBox) {
   const c = CL && CL.all && CL.all.find(x => x.user_id === CLSEL); if (!c) return;
