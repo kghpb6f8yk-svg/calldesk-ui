@@ -131,6 +131,16 @@
   /* 12-21 22:25: "it needs to only apply to the previous window in real time. There needs to be a pulse" -
      only the newest chip (the window that just ended) glows, and it pulses; stronger the longer the run */
   .sw.g1, .sw.g2, .sw.g3 { position:relative; }
+  /* 12-26 23:08 the owner: "On windows that continue a single direction ... a color appropriate bracket under
+     them with the sum of their movement" - each run of 2+ gets a bracket and its total under it */
+  .swg { display:flex; flex-direction:column; gap:3px; min-width:0; }
+  .swg .row { display:flex; gap:4px; }
+  .swg .br { height:19px; position:relative; }
+  .swg .br.on::before { content:""; position:absolute; left:6px; right:6px; top:0; height:4px; border:2px solid rgb(var(--gc));
+    border-top:none; border-radius:0 0 6px 6px; opacity:.85; }
+  .swg .br.on span { position:absolute; left:50%; top:6px; transform:translateX(-50%); font-size:11px; font-weight:800;
+    color:rgb(var(--gc)); line-height:13px; white-space:nowrap; }
+  .swg.pos { --gc:46,230,160; } .swg.neg { --gc:255,77,94; }
   .sw.pos { --gc:46,230,160; } .sw.neg { --gc:255,77,94; }
   /* 12-21 22:28: "The pulse needs to be brighter. The frequency only related to how far in the process it is" -
      the same bright pulse for every run; only the speed changes: 3rd slow, 4th faster, 5th+ fastest */
@@ -2068,10 +2078,19 @@ function render(s) {
   // still going (ending at the window that just closed) pulses together, at that run's speed
   let swLen = 0; for (let k = swW.length - 1; k >= 0 && swW[k].result === swW[swW.length - 1].result; k--) swLen++;
   const swG = swLen >= 5 ? " g3" : swLen === 4 ? " g2" : swLen === 3 ? " g1" : "";
-  const swHtml = swW.map((w, i) => { const c = w.result === "yes" ? "pos" : "neg";   // the same windows, as chips
+  const chip = (w, i) => { const c = w.result === "yes" ? "pos" : "neg";   // the same windows, as chips
     const g = swG && i >= swW.length - swLen ? swG : "";
     return `<div class="sw ${c}${g}"><span class="t">${hm(w.close - 900)}</span><span class="a ${c}">${w.result === "yes" ? "▲" : "▼"}</span>` +
-      `<span class="v ${c}">${w.diff == null ? "" : shortP(w.diff)}</span></div>`; }).join("") || '<span class="dim">no windows yet</span>';
+      `<span class="v ${c}">${w.diff == null ? "" : shortP(w.diff)}</span></div>`; };
+  // 12-26 23:08: chips grouped by run; a run of 2+ gets a bracket with the sum of its moves
+  const runs = [];
+  swW.forEach((w, i) => { const r = runs[runs.length - 1];
+    if (r && r.res === w.result) r.items.push([w, i]); else runs.push({res: w.result, items: [[w, i]]}); });
+  const swHtml = runs.map(r => { const n = r.items.length, c = r.res === "yes" ? "pos" : "neg";
+    const sum = r.items.reduce((a, [w]) => a + (w.diff == null ? 0 : w.diff), 0);
+    return `<div class="swg ${c}" style="flex:${n} 0 ${n * 40 + (n - 1) * 4}px"><div class="row">${r.items.map(([w, i]) => chip(w, i)).join("")}</div>` +
+      `<div class="br${n >= 2 ? " on" : ""}">${n >= 2 ? `<span>${shortP(sum)}</span>` : ""}</div></div>`; }).join("")
+    || '<span class="dim">no windows yet</span>';
   if (swBox.innerHTML !== swHtml) swBox.innerHTML = swHtml;
   if (swBox.dataset.k !== swKey || swBox.dataset.c !== COIN) {      // a new window (or coin): jump to the newest, otherwise leave a swipe alone
     swBox.dataset.k = swKey; swBox.dataset.c = COIN; requestAnimationFrame(() => { swBox.scrollLeft = swBox.scrollWidth; }); }
