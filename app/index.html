@@ -2497,12 +2497,13 @@ let CL = null, CLBUSY = false;
 // 12-27 12:19 the owner: "Instead of people calling let's track their bets" - the BETTORS tab is this same page
 // fed by bettors_status.json (CLKIND "bettors"); each kind keeps its own drafts and open page
 const CLDRAFTS = {callers: {}, bettors: {}};
-let CLKIND = "callers", CLDRAFT = CLDRAFTS.callers;
+let CLKIND = "callers", CLDRAFT = CLDRAFTS.callers, CLSHOW = 40;
 const clW = () => CLKIND === "bettors"
   ? {one: "bettor", One: "Bettor", ones: "bettors", Ones: "Bettors", call: "bet", calls: "bets", Calling: "Holding", called: "bet", tab: "Bettors"}
   : {one: "caller", One: "Caller", ones: "callers", Ones: "Callers", call: "call", calls: "calls", Calling: "Calling", called: "called", tab: "Callers"};
 const CLSELS = {callers: null, bettors: null};
-function clKind(k) { if (k === CLKIND) return; CLSELS[CLKIND] = CLSEL; CLKIND = k; CLDRAFT = CLDRAFTS[k]; CLSEL = CLSELS[k];
+function clMore() { CLSHOW += 40; CLTOUCH = 0; fillCallers(true); }
+function clKind(k) { if (k === CLKIND) return; CLSHOW = 40; CLSELS[CLKIND] = CLSEL; CLKIND = k; CLDRAFT = CLDRAFTS[k]; CLSEL = CLSELS[k];
   CL = null; CLTOUCH = 0; $("clList").innerHTML = ""; $("clNow").innerHTML = ""; $("clBets").style.display = "none";
   $("clTitle").textContent = clW().Ones; $("clNote").textContent = "Loading…"; $("clStat").textContent = "-"; }
 // 12-25 22:32: a tap on Match Caller was lost - the 3 s refresh rebuilt the card in the middle of the tap. The list
@@ -2518,7 +2519,9 @@ const ago = s => s < 60 ? Math.round(s) + "s ago" : s < 5400 ? Math.round(s / 60
 async function fillCallers(force) {
   if ((TAB !== "Callers" && TAB !== "Bettors") || CLBUSY) return;
   const kind = CLKIND, W = clW();
-  let v; try { v = await api("/api/" + kind); } catch (e) { v = null; }
+  // 12-27 18:48 the owner: "lagging hard when trying to switch between bettors and scalping" - 375 bettors listed
+  // came every 3 s and were all drawn; now the best CLSHOW (plus the page's, matched, paper, in a position now)
+  let v; try { v = await api("/api/" + kind + "?top=" + CLSHOW + (CLSEL ? "&uid=" + encodeURIComponent(CLSEL) : "")); } catch (e) { v = null; }
   if (kind !== CLKIND) return;                     // switched tabs while it was on its way
   // 12-26: a desk still on an older version gets this screen (shared) but its server has no Callers yet
   if (!v || (!v.starting && !v.reading)) {
@@ -2563,7 +2566,10 @@ function renderCallers(v, force) {
   // 22:57: online callers together at the top (verified first among them), then the offline ones (verified first)
   const order = (x, y) => (!!y.active - !!x.active) || (!!y.verified - !!x.verified) ||
     (BW ? ((y.edge == null ? -99 : y.edge) - (x.edge == null ? -99 : x.edge)) : (y.acc - x.acc)) || (y.n - x.n);
-  const cs = (v.callers || []).slice().sort(order), ina = (v.inactive || []).slice().sort(order);
+  const keepIt = c => (c.match || {}).on || (v.paper || {})[c.user_id] || c.user_id === CLSEL || (c.now && c.now.close > v.at);
+  const total = v.total_listed || (v.callers || []).length, byRank = (v.callers || []).slice();    // the server's order: best first
+  const shown = new Set(byRank.filter((c, i) => i < CLSHOW || keepIt(c)).map(c => c.user_id));     // an older desk sends all
+  const cs = byRank.filter(c => shown.has(c.user_id)).sort(order), ina = (v.inactive || []).slice().sort(order).slice(0, 40);
   v.all = cs.concat(ina); CL = v;                 // only here: the cards below are built from exactly this list
   // 12-27 00:26 the owner: "Instead of having the fields to enter data to match callers, let's have it list the
   // caller and their stats. You can then click on that caller and they have their own separate page with options
@@ -2667,6 +2673,7 @@ function renderCallers(v, force) {
   }
   let html = cs.length ? cs.map(row).join("")
     : (v.starting ? "" : `<div class="card dim">${BW ? `No active bettor is at +${v.list_edge} edge over ${v.min_bets}+ bets yet.` : `No active caller is at ${v.list_acc}%+ over ${v.min_calls}+ calls yet.`}</div>`);
+  if (total > CLSHOW) html += `<button class="small" style="align-self:center" onclick="clMore()">Showing the best ${CLSHOW} of ${total} - show 40 more</button>`;
   if (ina.length) html += `<div class="clhead">INACTIVE · quiet over ${v.inactive_days} days</div>` + ina.map(row).join("");
   box.innerHTML = html;
   const off = v.matched_off_list || [], ob = v.bets || [], rb = (v.recent_bets || []).slice(-8).reverse();
