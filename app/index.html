@@ -892,6 +892,7 @@ having a close button" -->
     <button id="tbWins" onclick="tab('Wins')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="12" width="4" height="9" rx="1"/><rect x="10" y="7" width="4" height="14" rx="1"/><rect x="17" y="3" width="4" height="18" rx="1"/></svg>WINDOWS</button>
     <button id="tbCallers" onclick="tab('Callers')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11v2a1 1 0 0 0 1 1h3l5 4V6L7 10H4a1 1 0 0 0-1 1z"/><path d="M16 9a3 3 0 0 1 0 6"/><path d="M19 6a7 7 0 0 1 0 12"/></svg>CALLERS<span class="dot" id="dotCallers"></span></button></div>
     <div class="trow2"><button id="tbBettors" class="setrow" onclick="tab('Bettors')" aria-label="Bettors"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M14.8 9.2c-.5-.8-1.5-1.2-2.8-1.2-1.7 0-2.8.8-2.8 2s1.1 1.7 2.8 2 2.8.8 2.8 2-1.1 2-2.8 2c-1.3 0-2.3-.4-2.8-1.2M12 6.5v11"/></svg><span>BETTORS</span></button>
+    <button id="tbPoly" class="setrow" onclick="tab('Poly')" aria-label="Polymarket"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8.5 5v10L12 22l-8.5-5V7z"/><path d="M12 22V12M20.5 7L12 12 3.5 7"/></svg><span>POLY</span></button>
     <button id="tbSet" class="setrow" onclick="tab(TAB === 'Set' ? LASTTAB : 'Set')" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>SETTINGS</span></button></div>
   </div>
 </div>
@@ -1059,14 +1060,14 @@ function banner(status, head, msgs) {
   // 12-27: a "…ing" message never stays up for good - if nothing answers in 20 s it goes
   bTimer = setTimeout(hideBanner, status === "sending" ? 20000 : status === "confirmed" ? 4000 : 12000);
 }
-const TABS = ["Call", "Scalp", "Wins", "Callers", "Bettors", "Set"];
+const TABS = ["Call", "Scalp", "Wins", "Callers", "Bettors", "Poly", "Set"];
 let TAB = "Call", LASTTAB = "Call";
 const STRIPTABS = ["Call", "Scalp", "Wins", "Callers"];
 function tab(t) {
   if (!TABS.includes(t)) t = "Call";
   TAB = t; if (t !== "Set") LASTTAB = t;
   localStorage.setItem("calldesk_tab", t);
-  const under0 = t === "Set" ? LASTTAB : t, under = under0 === "Bettors" ? "Callers" : under0, ai = STRIPTABS.indexOf(under);
+  const under0 = t === "Set" ? LASTTAB : t, under = (under0 === "Bettors" || under0 === "Poly") ? "Callers" : under0, ai = STRIPTABS.indexOf(under);
   STRIPTABS.forEach((x, i) => { const p = $("pg" + x);       // the three pages sit side by side and slide to `under`
     p.style.transform = `translateX(${(i - ai) * 104}%)`; p.classList.toggle("on", x === under); });
   $("pgSet").classList.toggle("on", t === "Set");            // settings is pulled down from the top
@@ -1076,7 +1077,7 @@ function tab(t) {
   if (t === "Set") { fillPaper(); fillMg(); fillAccount(); fillUpdates(); }
   // 12-27 13:08 the owner saw only the background: at start-up tab() runs before the Callers code below is defined,
   // and clKind threw - so it waits for the rest of the page when it has to
-  if (t === "Callers" || t === "Bettors") { const go = () => { clKind(t === "Bettors" ? "bettors" : "callers"); fillCallers(true); };
+  if (t === "Callers" || t === "Bettors" || t === "Poly") { const go = () => { clKind({Bettors: "bettors", Poly: "poly"}[t] || "callers"); fillCallers(true); };
     try { go(); } catch (e) { setTimeout(go, 0); } }
 }
 let HLAT = null, HLANIM = null;
@@ -1662,7 +1663,7 @@ const SETUI = [
   ["Insurance"], ["TP_ENABLED"], ["TP_PRICE", "¢"], ["TP_TRAIL", "¢"],
   ["Reversal bet (after Insurance)"], ["TP_REVERSE_PCT", "%"], ["TP_REVERSE_MAX", "$"], ["TP_LADDER_PCT", "%"],
   ["Scalping"], ["SCALP_ENABLED"], ["SCALP_MAX_DOLLARS", "$"], ["SCALP_DD_REPEAT"], ["SCALP_HOLD_AWAY"],
-  ["Callers & Bettors"], ["CALLERS_ENABLED"], ["BETTORS_ENABLED"], ["CALLERS_MAX_PRICE", "¢"],
+  ["Callers & Bettors"], ["CALLERS_ENABLED"], ["BETTORS_ENABLED"], ["POLY_ENABLED"], ["CALLERS_MAX_PRICE", "¢"],
 ];
 let SETDIRTY = false, SETBUILT = "";
 // 12-03 13:38 the owner: 'the little "i" ... so users can have an explanation of each function'
@@ -1680,6 +1681,7 @@ const INFO = {
   SCALP_DD_REPEAT: "Double Down (Tap mode, while a scalp is open) buys the same side again for the scalp's current $, so the bet doubles - never past Max $ per window. OFF: once per scalp. ON: it can double again ($5 → $10 → $20 …) until the window budget is reached.",
   SCALP_MAX_DOLLARS: "The most one scalp can spend. The Size $ on the SCALP tab can't go over this.",
   CALLERS_ENABLED: "Lets Match Caller bet. ON: when a caller you match makes a call (with 3+ minutes left), the bot buys that side right away for your stake. OFF: nothing is bought - the Callers tab still tracks everyone.",
+  POLY_ENABLED: "Lets Match Polymarket bettor bet. ON: when a Polymarket trader you match buys Up or Down in this window (3+ minutes left), the bot buys the same side on Kalshi for your stake. OFF: nothing is bought - the POLY tab still tracks everyone.",
   BETTORS_ENABLED: "Lets Match Bettor bet. ON: when a bettor you match shows a position in this window on the chat (with 3+ minutes left), the bot buys the same side right away for your stake. OFF: nothing is bought - the Bettors tab still tracks everyone.",
   CALLERS_MAX_PRICE: "The most Match Caller and Match Bettor pay for a contract. 70 means if the called side costs more than 70¢, that call is skipped.",
 };
@@ -2496,12 +2498,15 @@ let CL = null, CLBUSY = false;
 // (by caller) until they're saved, and every redraw puts them back.
 // 12-27 12:19 the owner: "Instead of people calling let's track their bets" - the BETTORS tab is this same page
 // fed by bettors_status.json (CLKIND "bettors"); each kind keeps its own drafts and open page
-const CLDRAFTS = {callers: {}, bettors: {}};
+const CLDRAFTS = {callers: {}, bettors: {}, poly: {}};
 let CLKIND = "callers", CLDRAFT = CLDRAFTS.callers, CLSHOW = 40;
-const clW = () => CLKIND === "bettors"
+// 12-28: POLY - Polymarket's BTC 15-min traders, from their public trades
+const clW = () => CLKIND === "poly"
+  ? {one: "bettor", One: "Polymarket Bettor", ones: "Polymarket bettors", Ones: "Polymarket", call: "bet", calls: "bets", Calling: "Bought", called: "bet", tab: "Poly"}
+  : CLKIND === "bettors"
   ? {one: "bettor", One: "Bettor", ones: "bettors", Ones: "Bettors", call: "bet", calls: "bets", Calling: "Holding", called: "bet", tab: "Bettors"}
   : {one: "caller", One: "Caller", ones: "callers", Ones: "Callers", call: "call", calls: "calls", Calling: "Calling", called: "called", tab: "Callers"};
-const CLSELS = {callers: null, bettors: null};
+const CLSELS = {callers: null, bettors: null, poly: null};
 function clMore() { CLSHOW += 40; CLTOUCH = 0; fillCallers(true); }
 function clKind(k) { if (k === CLKIND) return; CLSHOW = 40; CLSELS[CLKIND] = CLSEL; CLKIND = k; CLDRAFT = CLDRAFTS[k]; CLSEL = CLSELS[k];
   CL = null; CLTOUCH = 0; $("clList").innerHTML = ""; $("clNow").innerHTML = ""; $("clBets").style.display = "none";
@@ -2517,7 +2522,7 @@ const clEsc = t => String(t == null ? "" : t).replace(/[&<>"']/g, c => ({"&": "&
 const VCHK = `<svg class="vchk" viewBox="0 0 24 24" aria-label="Verified"><path fill="#1d9bf0" d="M22.25 12c0-1.43-.88-2.67-2.19-3.34.46-1.39.2-2.9-.81-3.91s-2.52-1.27-3.91-.81c-.66-1.31-1.91-2.19-3.34-2.19s-2.67.88-3.33 2.19c-1.4-.46-2.91-.2-3.92.81s-1.26 2.52-.8 3.91C2.63 9.33 1.75 10.57 1.75 12s.88 2.67 2.2 3.34c-.46 1.39-.21 2.9.8 3.91s2.52 1.26 3.91.81c.67 1.31 1.91 2.19 3.34 2.19s2.68-.88 3.34-2.19c1.39.45 2.9.2 3.91-.81s1.27-2.52.81-3.91c1.31-.67 2.19-1.91 2.19-3.34z"/><path fill="#fff" d="M10.54 16.2l-3.8-3.8 1.42-1.42 2.38 2.38 5.3-5.3 1.42 1.42z"/></svg>`;
 const ago = s => s < 60 ? Math.round(s) + "s ago" : s < 5400 ? Math.round(s / 60) + "m ago" : s < 172800 ? Math.round(s / 3600) + "h ago" : Math.round(s / 86400) + "d ago";
 async function fillCallers(force) {
-  if ((TAB !== "Callers" && TAB !== "Bettors") || CLBUSY) return;
+  if ((TAB !== "Callers" && TAB !== "Bettors" && TAB !== "Poly") || CLBUSY) return;
   const kind = CLKIND, W = clW();
   // 12-27 18:48 the owner: "lagging hard when trying to switch between bettors and scalping" - 375 bettors listed
   // came every 3 s and were all drawn; now the best CLSHOW (plus the page's, matched, paper, in a position now)
@@ -2532,18 +2537,19 @@ async function fillCallers(force) {
   }
   renderCallers(v, force);          // CL changes only when the cards are rebuilt, so a tap always finds its caller
 }
-setInterval(() => { if ((TAB === "Callers" || TAB === "Bettors") && !document.hidden) fillCallers(); }, 3000);
+setInterval(() => { if ((TAB === "Callers" || TAB === "Bettors" || TAB === "Poly") && !document.hidden) fillCallers(); }, 3000);
 function renderCallers(v, force) {
-  const W = clW(), BW = CLKIND === "bettors";
+  const W = clW(), BW = CLKIND !== "callers", PW = CLKIND === "poly";
   const r = v.reading || {}, bf = v.backfill || {};
   $("clStat").innerHTML = v.starting ? "starting…" : (r.live ? `<span class="pos">● live</span>` : `<span class="neg">● polling</span>`) +
     (r.lag != null ? ` · ${r.lag}s behind` : "");
   let note = v.starting ? "The bot hasn't started reading the chat yet - it starts with the next restart."
     : `Tracking ${(v.tracked || 0).toLocaleString()} people, ${(v.calls_week || 0).toLocaleString()} ${W.calls} in the last ${v.days} days. ` +
-      (BW ? `A bet = the position on someone's chat message in that window, with 3+ minutes left. Listed: +${v.list_edge} edge or more over ${v.min_bets}+ bets, best edge first. ${VCHK} over ${v.verified_calls} bets.`
+      (PW ? `A bet = a Polymarket trader's first buy in that window, with 3+ minutes left - scored on Kalshi's result and Kalshi's price then. Listed: +${v.list_edge} edge or more over ${v.min_bets}+ bets, best edge first. ${VCHK} over ${v.verified_calls} bets.`
+      : BW ? `A bet = the position on someone's chat message in that window, with 3+ minutes left. Listed: +${v.list_edge} edge or more over ${v.min_bets}+ bets, best edge first. ${VCHK} over ${v.verified_calls} bets.`
           : `Listed: ${v.list_acc}%+ right over ${v.min_calls}+ calls. ${VCHK} over ${v.verified_calls} calls.`);
-  if (bf.state && bf.state !== "done") note += ` <b>Reading last week's chat:</b> ${bf.state === "scoring" ? "scoring " + (bf.scored || "") :
-    (bf.days_left != null ? bf.days_left + " day(s) left" : "") + (bf.msgs ? " · " + bf.msgs.toLocaleString() + " messages" : "")}.`;
+  if (bf.state && bf.state !== "done") note += ` <b>Reading last week's ${PW ? "Polymarket trades" : "chat"}:</b> ${bf.state === "scoring" ? "scoring " + (bf.scored || "") :
+    (bf.days_left != null ? bf.days_left + " day(s) left" : "") + (bf.msgs ? " · " + bf.msgs.toLocaleString() + (PW ? " trades" : " messages") : "")}.`;
   if (!v.enabled) note += ` <b class="neg">Match ${W.One} bets are OFF in Settings.</b>`;
   $("clNote").innerHTML = note;
   // 01:04 the owner: when a matched call is bet, "(Caller) called UP/DOWN" right under the explanation
@@ -2661,7 +2667,7 @@ function renderCallers(v, force) {
         <div style="font-size:13px">${m.on ? `<b class="pos">✓ Matching ON</b> · $${m.stake} a ${W.call}${m.dd ? ` · Double Down at ${Math.round(m.dd * 100)}¢` : ""}${m.rest ? ` · over max: rest at ${Math.round(m.rest * 100)}¢` : ""}`
           : m.stake ? `<span class="dim">Saved $${m.stake}${m.dd ? ` · Double Down ${Math.round(m.dd * 100)}¢` : ""} · not matching - tick the box to start</span>`
           : `<span class="dim">Type a stake, then tick the box - that saves it</span>`}</div>
-        <div class="dim" style="font-size:12px">${BW ? "Buys their side the first time their position in this window shows on the chat" : "Bets their first call each window"} with 3+ minutes left, never over ${Math.round((v.max_price || 0.7) * 100)}¢ (Settings > Callers &amp; Bettors).</div></div>
+        <div class="dim" style="font-size:12px">${PW ? "Buys their side on Kalshi the first time they buy Up or Down on Polymarket in this window" : BW ? "Buys their side the first time their position in this window shows on the chat" : "Bets their first call each window"} with 3+ minutes left, never over ${Math.round((v.max_price || 0.7) * 100)}¢ (Settings > Callers &amp; Bettors).</div></div>
       ${paperCard(c.user_id)}
       <div class="card ccard clbets"><b>Matched bets</b>
         ${b ? `<div>${b[0]} bet${b[0] === 1 ? "" : "s"}, ${b[1]} won · <b class="${b[2] >= 0 ? "pos" : "neg"}">${money(b[2])}</b></div>` : `<div class="dim">None yet</div>`}
