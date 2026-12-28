@@ -798,7 +798,7 @@ having a close button" -->
         <div class="row"><span class="grow">FLIP this window to net $</span>
           <input id="flip" type="number" inputmode="decimal" style="width:76px">
           <button class="orange small" onclick="flip()">FLIP</button></div>
-        <div class="row" style="margin-top:7px">
+        <div class="row" id="tRow" style="margin-top:7px">
           <button id="tIns" class="grow small" onclick="toggle('INSURANCE')">INSURANCE: …</button>
           <button id="tRev" class="grow small" onclick="toggle('REVERSALS')">REVERSALS: …</button>
         </div>
@@ -2055,7 +2055,7 @@ function render(s) {
   CLK = s.now - Date.now() / 1000; tick();
   noteGap(); G.btc.set(s.btc || null);
   setBook(s.yes_bid, s.yes_ask);
-  const L = s.limits || {}; $("limits").textContent = `max $${L.window ?? "?"} · $${L.order ?? "?"}/order`;
+  const L = s.limits || {}; $("limits").textContent = `max $${L.window ?? "?"}` + (L.order ? ` · $${L.order}/order` : "");
   $("szcap").textContent = L.scalp_on ? `max $${L.scalp}` : "scalping is OFF in config";
   const t = s.today; $("today").textContent = !t ? "Today: reading Kalshi…" : !t.n ? "Today: no CALLs settled yet"
     : `Today ${money(t.pnl)} · Won ${t.won} of ${t.n} (${Math.round(100 * t.won / t.n)}%)`;
@@ -2068,6 +2068,10 @@ function render(s) {
     const sold = c.legs.reduce((a, x) => a + (x.tp_sold || 0), 0);
     $("working").innerHTML = `<b>${sw}</b> ${legs} — ${c.n}/${c.n_want} filled, ${hm(c.close - 900)}–${hm(c.close)}` +
       (c.cancelled ? " · cancelled" : "") + (sold ? ` · ${sold} sold at TP` : "") + (c.open_now ? "" : " · waiting for its window") + oth; }
+  // 12-28 17:09 Michael: "This pops up when I click on insurance tab" (NOT SENT can't read that switch) - a
+  // Call Desk on its own has no Insurance seller and no reversal bet (no TP_ENABLED / TP_REVERSE_PCT in its
+  // config), so the two buttons did nothing there: hide them; the CALL's own Cash out ¢ is its take-profit
+  $("tRow").style.display = (s.insurance == null && s.reversals == null) ? "none" : "";
   $("tIns").textContent = "INSURANCE: " + (s.insurance == null ? "?" : s.insurance ? "ON" : "OFF");
   $("tIns").className = "grow " + (s.insurance ? "green" : s.insurance === false ? "red" : "");
   $("tRev").textContent = "REVERSALS: " + (s.reversals == null ? "?" : s.reversals ? "ON" : "OFF");
