@@ -15,7 +15,7 @@
 <script>
 /* 12-11 the owner's themes: set before anything draws, so there's no flash of the old look */
 (function () { try { var t = localStorage.getItem("calldesk_theme") || "";
-  if (["synth", "space", "retro", "mandala", "kaleido"].indexOf(t) >= 0) document.documentElement.setAttribute("data-theme", t);
+  if (["synth", "space", "retro", "mandala", "kaleido", "net"].indexOf(t) >= 0) document.documentElement.setAttribute("data-theme", t);
   var sc = localStorage.getItem("calldesk_scheme") || "ember"; document.documentElement.setAttribute("data-scheme", sc); } catch (e) {} })();
 </script>
 <style>
@@ -476,6 +476,35 @@
   #schemeBox .th[data-s="violet"] i { background:linear-gradient(90deg, #170828, #4c1a86, #c04de0, #2fd1d6, #ffb3f0); }
   #schemeBox .th[data-s="gold"] i   { background:linear-gradient(90deg, #241604, #7a4a0c, #e0a21c, #c8302a, #fff0b8); }
 
+  /* ---------- SPIRAL NET (12-29 01:01 the owner: "look at it and create a theme like you did with everything else") -
+     a red net of blue spiral eyes with flame rims, a fan of eyes over a glowing centre line, halo arches stepping back
+     on both sides. Drawn by netSvg(). ---------- */
+  html[data-theme="net"] { --bg:#5e0d0a; --card:rgba(46,6,5,.72); --line:rgba(255,193,77,.34); --fg:#fff4e4; --dim:#f5c79a;
+          --green:#7fe07a; --red:#ff5a4a; --orange:#ff9a3d; --blue:#5b95ff; --violet:#ffb347; background:#5e0d0a; }
+  html[data-theme="net"] body { background:transparent !important; }
+  html[data-theme="net"] body::before { inset:0; background:var(--nTile, none) 0 0 / 64px 64px repeat, #a8241c; }
+  html[data-theme="net"] body::after { content:""; position:fixed; z-index:-1; pointer-events:none; left:50%; top:46%;
+    width:min(118vw,760px); aspect-ratio:.8; transform:translate(-50%,-50%); opacity:.95;
+    background:var(--nBig, none) center / contain no-repeat;
+    -webkit-mask:radial-gradient(70% 62% at 50% 48%, #000 55%, transparent 100%); mask:radial-gradient(70% 62% at 50% 48%, #000 55%, transparent 100%); }
+  html[data-theme="net"] .card { background:linear-gradient(180deg, rgba(60,8,6,.66), rgba(36,4,4,.8)); border-color:rgba(255,193,77,.38);
+          -webkit-backdrop-filter:blur(6px); backdrop-filter:blur(6px); box-shadow:inset 0 0 0 1px rgba(91,149,255,.18), 0 8px 22px rgba(0,0,0,.4); }
+  html[data-theme="net"] h2 { color:#ffc14d; letter-spacing:.8px; }
+  html[data-theme="net"] .big { background:linear-gradient(180deg,#ffe08a,#ff7a2a); -webkit-background-clip:text; background-clip:text; }
+  html[data-theme="net"] button.blue { background:linear-gradient(135deg,#3a7bf0,#1d3f9e); }
+  html[data-theme="net"] button.orange { background:linear-gradient(135deg,#ffc14d,#e8461e); color:#3d0705; }
+  html[data-theme="net"] button.off { background:rgba(255,255,255,.06); color:var(--dim); box-shadow:inset 0 0 0 1px var(--line); }
+  html[data-theme="net"] button:not(.green):not(.red):not(.blue):not(.orange):not(.off) { background:rgba(120,16,12,.55); }
+  html[data-theme="net"] input { background:rgba(30,3,3,.9); border-color:var(--line); color:#fff; }
+  html[data-theme="net"] #ring .fg { stroke:#ffc14d; }
+  html[data-theme="net"] #tabs { background:linear-gradient(180deg, rgba(120,16,12,.6), rgba(40,4,4,.85)) !important; border-color:var(--line) !important; }
+  html[data-theme="net"] #hl { background:linear-gradient(135deg, rgba(47,111,228,.65), rgba(232,70,30,.5)) !important; }
+  html[data-theme="net"] .seg button.on { background:linear-gradient(135deg,#3a7bf0,#e8461e) !important; }
+  html[data-theme="net"] #pgSet, html[data-theme="net"] #pgTheme { background:linear-gradient(180deg, rgba(58,7,6,.98), rgba(36,4,4,.98)); border-color:var(--line); }
+  html[data-theme="net"] #chartsPg { background:#3d0705; }
+  html[data-theme="net"] .pill { background:rgba(30,3,3,.9); }
+  #themeBox .th[data-t="net"] i { background:radial-gradient(circle, #bfe0ff 0 1.5px, #2f6fe4 2px 5px, #ffc14d 5.5px 6.2px, #e8461e 6.5px 8px, transparent 8.5px) 0 0/16px 16px, #a8241c; }
+
   /* ---------- SUNSET GRID (synth) ---------- */
   html[data-theme="synth"] { --bg:#0c0620; --card:rgba(20,10,45,.6); --line:rgba(255,92,200,.22); --fg:#fbeaff; --dim:#a993c9;
           --green:#29f0b4; --red:#ff2e88; --orange:#ffb347; --blue:#ff4fd8; --violet:#b04dff; }
@@ -919,6 +948,7 @@ having a close button" -->
           <button class="th" data-t="retro" onclick="setTheme('retro')"><i></i><span>Seventies</span></button>
           <button class="th" data-t="mandala" onclick="setTheme('mandala')"><i></i><span>Mandala</span></button>
           <button class="th" data-t="kaleido" onclick="setTheme('kaleido')"><i></i><span>Kaleidoscope</span></button>
+          <button class="th" data-t="net" onclick="setTheme('net')"><i></i><span>Spiral Net</span></button>
         </div></div>
       <div class="card" id="schemeBox"><div class="head"><h2>Kaleidoscope colors</h2><span class="dim">this device</span></div>
         <div class="thRow">
@@ -2592,7 +2622,7 @@ async function start() {
 $("coin").innerHTML = COINS.map(c => `<option value="${c}">${c}</option>`).join(""); $("coin").value = COIN;
 $("coinLbl").textContent = COIN;
 // 12-11 22:44 the owner: three themes from his pictures, picked in Settings (kept on this device)
-const THEMES = {"": "#070b14", synth: "#0c0620", space: "#000000", retro: "#efe7d9", mandala: "#eee6d4", kaleido: "#2a0608"};
+const THEMES = {"": "#070b14", synth: "#0c0620", space: "#000000", retro: "#efe7d9", mandala: "#eee6d4", kaleido: "#2a0608", net: "#5e0d0a"};
 // 12-29 00:42 the owner: a theme of repeating symmetry from a picture, "Maybe give it color scheme options as well"
 const SCHEMES = {ember: "#2a0608", ocean: "#04172a", jade: "#06200f", violet: "#170828", gold: "#241604"};
 // 12-29 00:47 the owner: "the pattern itself needs to be as intricate as the picture" - drawn here as SVG in the
@@ -2641,6 +2671,62 @@ function kSvg(c) {          // c = [k1 deep, k2 base, k3 warm, k4 cool, k5 light
   const u = x => `url("data:image/svg+xml,${encodeURIComponent(x)}")`;
   return {tile: u(tile), big: u(m)};
 }
+// 12-29 01:01 the owner: a theme from his picture, the way the others were made - its look, drawn fresh: a red net
+// of blue spiral "eyes" with flame-petal rims over everything, a fan of eyes rising from a mirrored centre line, and
+// on each side nested halo arches stepping back in orange, gold and green, mirrored left to right
+function netSvg() {
+  const R = Math.PI / 180, f = x => +x.toFixed(2);
+  const RED = "#a8241c", DEEP = "#5e0d0a", WEB = "#3d0705", FL = "#e8461e", GOLD = "#ffc14d", BLUE = "#2f6fe4", SKY = "#bfe0ff", NAVY = "#0b1a4a", GRN = "#7fd35a";
+  const spiral = (cx, cy, r, turns, col, w) => { let d = ""; const n = 40;
+    for (let i = 0; i <= n; i++) { const t = i / n, a = t * turns * 2 * Math.PI, rr = r * (0.1 + 0.9 * t);
+      d += (i ? "L" : "M") + f(cx + rr * Math.cos(a)) + " " + f(cy + rr * Math.sin(a)); }
+    return `<path d="${d}" fill="none" stroke="${col}" stroke-width="${w}" stroke-linecap="round"/>`; };
+  const ring = (cx, cy, rad, n, fn, rot = 0) => { let s = ""; for (let i = 0; i < n; i++) { const a = rot + i * 360 / n;
+      s += fn(cx + rad * Math.cos(a * R), cy + rad * Math.sin(a * R), a); } return s; };
+  const flame = (x, y, a, l, w, col) => `<path d="M0 ${-w}Q${l * .55} ${-w * .9} ${l} 0Q${l * .55} ${w * .9} 0 ${w}Z" fill="${col}" stroke="${GOLD}" stroke-width=".5" transform="translate(${f(x)} ${f(y)}) rotate(${f(a)})"/>`;
+  const eye = (cx, cy, r) => ring(cx, cy, r * 1.05, 14, (x, y, a) => flame(x, y, a, r * .55, r * .2, FL)) +
+    `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(r)}" fill="${BLUE}" stroke="${GOLD}" stroke-width="${f(r * .12)}"/>` +
+    spiral(cx, cy, r * .8, 2.6, SKY, f(r * .14)) + `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(r * .18)}" fill="${NAVY}"/>`;
+  // the net tile, 64 x 64 with an offset row: eyes joined by curved webbing, gold beads at the knots
+  const T = 64;
+  let t = `<rect width="${T}" height="${T}" fill="${RED}"/>`;
+  const pts = [[0, 0], [T, 0], [0, T], [T, T], [T / 2, T / 2]];
+  for (const [x, y] of [[T / 2, T / 2]]) for (const [a, b] of [[0, 0], [T, 0], [0, T], [T, T]])
+    t += `<path d="M${x} ${y}Q${(x + a) / 2 + (b - y) * .18} ${(y + b) / 2 + (x - a) * .18} ${a} ${b}" fill="none" stroke="${WEB}" stroke-width="3.2" stroke-linecap="round"/>` +
+         `<path d="M${x} ${y}Q${(x + a) / 2 + (b - y) * .18} ${(y + b) / 2 + (x - a) * .18} ${a} ${b}" fill="none" stroke="${DEEP}" stroke-width="1.2"/>`;
+  for (const [x, y] of [[T / 2, 0], [0, T / 2], [T, T / 2], [T / 2, T]])
+    t += `<circle cx="${x}" cy="${y}" r="2.4" fill="${GOLD}" stroke="${WEB}" stroke-width=".8"/>` + ring(x, y, 5, 6, (px, py) => `<circle cx="${f(px)}" cy="${f(py)}" r=".9" fill="${GRN}"/>`);
+  for (const [x, y] of pts) t += eye(x, y, 10.5);
+  t = `<svg xmlns="http://www.w3.org/2000/svg" width="${T}" height="${T}" viewBox="0 0 ${T} ${T}">${t}</svg>`;
+  // the big picture, 800 x 1000: halo arches on both sides and a fan of eyes over the centre line
+  const W = 800, H = 1000, CX = 400; let b = "";
+  const archCols = [["#f2a33a", "#ffd27a"], ["#ef7a2a", "#ffc14d"], ["#e8461e", "#ff9a4d"], ["#c9d84a", "#f1ff9a"], ["#ef7a2a", "#ffd27a"]];
+  for (const side of [-1, 1]) for (let i = 4; i >= 0; i--) {             // five halos stepping back on each side
+    const cx = CX + side * (150 + i * 60), cy = 520 - i * 8, rx = 120 - i * 14, ry = 210 - i * 22;
+    const [c1, c2] = archCols[i];
+    b += `<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="${c1}" fill-opacity=".9" stroke="${c2}" stroke-width="3"/>`;
+    for (let k = 0; k < 4; k++) b += `<ellipse cx="${cx}" cy="${cy}" rx="${rx - 12 - k * 12}" ry="${ry - 16 - k * 18}" fill="none" stroke="${k % 2 ? c2 : DEEP}" stroke-opacity=".7" stroke-width="2"/>`;
+    for (let k = 0; k < 70; k++) {                                     // bead texture inside each halo
+      const a = k * 137.5 * R, rr = Math.sqrt(k / 70);
+      b += `<circle cx="${f(cx + Math.cos(a) * rr * (rx - 14))}" cy="${f(cy + Math.sin(a) * rr * (ry - 18))}" r="2.6" fill="${k % 3 ? BLUE : GOLD}" stroke="${DEEP}" stroke-width=".6"/>`; }
+  }
+  // the fan: rows of eyes on arcs above a glowing centre line, mirrored
+  b += `<rect x="${CX - 3}" y="80" width="6" height="840" fill="${GOLD}" opacity=".55"/>`;
+  for (let row = 0; row < 7; row++) {
+    const rad = 120 + row * 52, n = 9 + row * 2, spread = 150, r = 13 + row * 1.6;
+    for (let i = 0; i < n; i++) { const a = (-90 - spread / 2 + spread * i / (n - 1)) * R;
+      b += eye(CX + rad * Math.cos(a), 470 + rad * Math.sin(a), r); }
+  }
+  b += eye(CX, 470, 34) + ring(CX, 470, 52, 24, (x, y, a) => flame(x, y, a, 20, 6, FL));
+  b = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${b}</svg>`;
+  const u = x => `url("data:image/svg+xml,${encodeURIComponent(x)}")`;
+  return {tile: u(t), big: u(b)};
+}
+function netPaint() {
+  const de = document.documentElement;
+  if (de.getAttribute("data-theme") !== "net") return;
+  try { const k = KSVG.__net || (KSVG.__net = netSvg()); de.style.setProperty("--nTile", k.tile); de.style.setProperty("--nBig", k.big); } catch (e) {}
+}
 const KCOL = {ember: ["#2a0608", "#8e1a14", "#e8581c", "#2c5fd6", "#ffc46b"], ocean: ["#04172a", "#0c4f78", "#19b3c4", "#f2b23a", "#bff3ff"],
   jade: ["#06200f", "#12663a", "#3fcf7a", "#d63f9b", "#f4e27a"], violet: ["#170828", "#4c1a86", "#c04de0", "#2fd1d6", "#ffb3f0"],
   gold: ["#241604", "#7a4a0c", "#e0a21c", "#c8302a", "#fff0b8"]};
@@ -2667,6 +2753,7 @@ function setTheme(t) {
   try { localStorage.setItem("calldesk_theme", t); } catch (e) {}
   const m = document.querySelector('meta[name="theme-color"]'); if (m) m.setAttribute("content", THEMES[t]);
   document.querySelectorAll("#themeBox .th").forEach(b => b.classList.toggle("on", b.dataset.t === t));
+  if (t === "net") { setTimeout(() => { try { netPaint(); } catch (e) {} }, 0); }
   if (t === "kaleido") { const sc = document.documentElement.getAttribute("data-scheme") || "ember"; if (m) m.setAttribute("content", SCHEMES[sc] || THEMES.kaleido); try { kPaint(); } catch (e) {} }
   try { if (typeof CH !== "undefined") { CH.sc = {}; if (CH.open && typeof drawCharts === "function") drawCharts(); } } catch (e) {}
 }
