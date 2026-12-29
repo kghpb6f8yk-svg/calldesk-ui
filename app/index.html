@@ -15,7 +15,8 @@
 <script>
 /* 12-11 the owner's themes: set before anything draws, so there's no flash of the old look */
 (function () { try { var t = localStorage.getItem("calldesk_theme") || "";
-  if (["synth", "space", "retro", "mandala"].indexOf(t) >= 0) document.documentElement.setAttribute("data-theme", t); } catch (e) {} })();
+  if (["synth", "space", "retro", "mandala", "kaleido"].indexOf(t) >= 0) document.documentElement.setAttribute("data-theme", t);
+  var sc = localStorage.getItem("calldesk_scheme") || "ember"; document.documentElement.setAttribute("data-scheme", sc); } catch (e) {} })();
 </script>
 <style>
   :root { --bg:#1e1f22; --card:#26272b; --line:#3c4043; --fg:#e8e8e8; --dim:#9aa0a6;
@@ -62,7 +63,11 @@
   #balBox .bx { display:flex; justify-content:space-between; align-items:baseline; padding:3px 0; font-size:14px; }
   #balBox .bx b { font-size:16px; } #balBox .bx.big b { font-size:22px; color:#fff; }
   #pages { flex:1; min-height:0; position:relative; }
-  .page { position:absolute; inset:0; display:none; flex-direction:column; gap:6px; overflow-y:auto; }
+  .page { position:absolute; inset:0; display:none; flex-direction:column; gap:6px; overflow-y:auto;
+          /* 12-29 00:42 the owner: "I don't like how the window can move around ... fixed in place with only vertical
+             scrolling if needed" - no sideways drift, no rubber-band bounce */
+          overflow-x:hidden; overscroll-behavior:none; }
+  .page > * { max-width:100%; min-width:0; }
   .page.on { display:flex; }
   #tabs { display:flex; gap:6px; padding:2px 0 calc(env(safe-area-inset-bottom) + 6px); }
   #tabs button { flex:1; padding:11px 4px; background:var(--card); color:var(--dim); font-size:14px; letter-spacing:.5px; position:relative; }
@@ -296,14 +301,14 @@
   .page { display:flex !important; visibility:hidden; will-change:transform;
           transition:transform .36s cubic-bezier(.22,.8,.24,1), visibility 0s linear .36s; }
   .page.on { visibility:visible; transition:transform .36s cubic-bezier(.22,.8,.24,1), visibility 0s; }
-  #pgSet { position:fixed; left:8px; right:8px; top:0; bottom:var(--tabsH, 120px); z-index:8;
+  #pgSet, #pgTheme { position:fixed; left:8px; right:8px; top:0; bottom:var(--tabsH, 120px); z-index:8;
            padding:calc(env(safe-area-inset-top) + 10px) 10px 10px; border-radius:0 0 20px 20px;
            transform:translateY(calc(-100% - 40px));
            background:linear-gradient(180deg, rgba(14,19,32,.98), rgba(10,14,24,.98)); border:1px solid var(--line); border-top:0;
            box-shadow:0 18px 40px rgba(0,0,0,.6);
            transition:transform .42s cubic-bezier(.2,.9,.25,1.04) .12s, visibility 0s linear .54s; }
-  #pgSet.on { transform:translateY(0); transition:transform .42s cubic-bezier(.2,.9,.25,1.04) .12s, visibility 0s; }
-  #pgSet::after { content:""; display:block; width:44px; height:5px; border-radius:3px; background:rgba(255,255,255,.25);
+  #pgSet.on, #pgTheme.on { transform:translateY(0); transition:transform .42s cubic-bezier(.2,.9,.25,1.04) .12s, visibility 0s; }
+  #pgSet::after, #pgTheme::after { content:""; display:block; width:44px; height:5px; border-radius:3px; background:rgba(255,255,255,.25);
            margin:8px auto 0; flex:none; }
   #tabs { position:relative; flex-direction:column; gap:4px; }
   #tabs .trow { display:flex; gap:4px; position:relative; z-index:1; }
@@ -331,8 +336,8 @@
   /* 12-28 19:54 the owner: "the bubbles are now different sizes can we make it all even? ... instead of it saying settings,
      just show the settings icon" - the second row's buttons take the first row's height (--tbH, measured), same letters */
   #tabs .trow2 button.setrow { height:var(--tbH, auto); font-size:12px !important; letter-spacing:.6px !important; }
-  #tabs #tbSet { flex:0 0 52px !important; } #tabs #tbSet span { display:none; }
-  #tabs #tbSet svg { width:19px !important; height:19px !important; }
+  #tabs #tbSet, #tabs #tbTheme { flex:0 0 46px !important; } #tabs #tbSet span, #tabs #tbTheme span { display:none; }
+  #tabs #tbSet svg, #tabs #tbTheme svg { width:19px !important; height:19px !important; }
   @media (max-height: 760px) {            /* shorter phones: the same tiles, a little tighter */
     .bk { padding:3px 8px; } .bk b { font-size:17px; } .book { margin-top:4px; }
     #ring { width:26px; height:26px; } .big { font-size:22px; } .side button { padding:9px 8px; } }
@@ -427,6 +432,60 @@
      astronaut's halo ring), "retro" (a 70s camper: cream, mustard, orange and brown stripes).
      No data-theme = the original look. Only colours and backdrops change - the layout is the same. */
 
+  /* ---------- KALEIDOSCOPE (12-29 00:42 the owner: "The repeating symmetry is what I like. Maybe give it color scheme
+     options as well") - an original pattern: tiles of mirrored petals with a ringed dot in each, and a big radial
+     rosette behind the screen. The colours come from html[data-scheme]. ---------- */
+  html[data-scheme="ember"]  { --k1:#2a0608; --k2:#8e1a14; --k3:#e8581c; --k4:#2c5fd6; --k5:#ffc46b; }
+  html[data-scheme="ocean"]  { --k1:#04172a; --k2:#0c4f78; --k3:#19b3c4; --k4:#f2b23a; --k5:#bff3ff; }
+  html[data-scheme="jade"]   { --k1:#06200f; --k2:#12663a; --k3:#3fcf7a; --k4:#d63f9b; --k5:#f4e27a; }
+  html[data-scheme="violet"] { --k1:#170828; --k2:#4c1a86; --k3:#c04de0; --k4:#2fd1d6; --k5:#ffb3f0; }
+  html[data-scheme="gold"]   { --k1:#241604; --k2:#7a4a0c; --k3:#e0a21c; --k4:#c8302a; --k5:#fff0b8; }
+  html[data-theme="kaleido"] { --bg:var(--k1); --card:color-mix(in srgb, var(--k1) 80%, transparent);
+          --line:color-mix(in srgb, var(--k5) 30%, transparent); --fg:#fff6ea; --dim:color-mix(in srgb, var(--k5) 62%, #fff 10%);
+          --green:#3fe6a0; --red:#ff5468; --orange:var(--k3); --blue:var(--k4); --violet:var(--k3); background:var(--k1); }
+  html[data-theme="kaleido"] body { background:transparent !important; }
+  html[data-theme="kaleido"] body::before { inset:0; opacity:.9;
+    background:
+      radial-gradient(circle at 50% 50%, var(--k5) 0 2.5px, var(--k4) 3px 7px, transparent 7.5px) 0 0 / 56px 56px,
+      radial-gradient(circle at 50% 50%, transparent 0 11px, color-mix(in srgb, var(--k5) 70%, transparent) 11px 12.5px, transparent 13px) 0 0 / 56px 56px,
+      radial-gradient(circle at 0 0, var(--k3) 0 4px, transparent 4.5px) 0 0 / 56px 56px,
+      radial-gradient(circle at 0 0, transparent 0 9px, color-mix(in srgb, var(--k3) 55%, transparent) 9px 10px, transparent 10.5px) 0 0 / 56px 56px,
+      repeating-conic-gradient(from 22.5deg at 50% 50%, var(--k2) 0 22.5deg, color-mix(in srgb, var(--k2) 55%, var(--k1)) 22.5deg 45deg) 0 0 / 56px 56px,
+      var(--k1); }
+  /* the big rosette: mirrored rays and rings around one centre, fading out at the edges */
+  html[data-theme="kaleido"] body::after { content:""; position:fixed; z-index:-1; pointer-events:none;
+    left:50%; top:34vh; width:min(150vw,900px); aspect-ratio:1; transform:translate(-50%,-50%); opacity:.55;
+    background:
+      repeating-radial-gradient(circle at 50% 50%, transparent 0 22px, color-mix(in srgb, var(--k5) 55%, transparent) 22px 24px, transparent 24px 46px),
+      repeating-conic-gradient(from 0deg at 50% 50%, color-mix(in srgb, var(--k3) 70%, transparent) 0 5deg, transparent 5deg 15deg),
+      radial-gradient(circle at 50% 50%, var(--k4) 0 9%, transparent 9.5%);
+    -webkit-mask:radial-gradient(circle at 50% 50%, #000 0 30%, transparent 70%); mask:radial-gradient(circle at 50% 50%, #000 0 30%, transparent 70%); }
+  html[data-theme="kaleido"] .card { background:linear-gradient(180deg, color-mix(in srgb, var(--k1) 74%, transparent), color-mix(in srgb, var(--k1) 88%, transparent));
+          border-color:color-mix(in srgb, var(--k5) 32%, transparent); -webkit-backdrop-filter:blur(7px); backdrop-filter:blur(7px);
+          box-shadow:0 0 0 1px color-mix(in srgb, var(--k3) 18%, transparent) inset, 0 8px 24px rgba(0,0,0,.35); }
+  html[data-theme="kaleido"] h2 { color:var(--k5); letter-spacing:.8px; }
+  html[data-theme="kaleido"] .big { background:linear-gradient(180deg, var(--k5), var(--k3)); -webkit-background-clip:text; background-clip:text; }
+  html[data-theme="kaleido"] button.blue { background:linear-gradient(135deg, var(--k3), var(--k2)); }
+  html[data-theme="kaleido"] button.orange { background:linear-gradient(135deg, var(--k5), var(--k3)); color:var(--k1); }
+  html[data-theme="kaleido"] button.off { background:rgba(255,255,255,.06); color:var(--dim); box-shadow:inset 0 0 0 1px var(--line); }
+  html[data-theme="kaleido"] button:not(.green):not(.red):not(.blue):not(.orange):not(.off) { background:color-mix(in srgb, var(--k2) 45%, transparent); }
+  html[data-theme="kaleido"] input { background:color-mix(in srgb, var(--k1) 90%, #000); border-color:var(--line); color:#fff; }
+  html[data-theme="kaleido"] #ring .fg { stroke:var(--k5); }
+  html[data-theme="kaleido"] #tabs { background:linear-gradient(180deg, color-mix(in srgb, var(--k2) 55%, transparent), color-mix(in srgb, var(--k1) 85%, transparent)) !important;
+          border-color:var(--line) !important; }
+  html[data-theme="kaleido"] #hl { background:linear-gradient(135deg, color-mix(in srgb, var(--k3) 70%, transparent), color-mix(in srgb, var(--k4) 50%, transparent)) !important; }
+  html[data-theme="kaleido"] .seg button.on { background:linear-gradient(135deg, var(--k3), var(--k2)) !important; }
+  html[data-theme="kaleido"] #pgSet, html[data-theme="kaleido"] #pgTheme { background:linear-gradient(180deg, color-mix(in srgb, var(--k1) 96%, #000), var(--k1)); border-color:var(--line); }
+  html[data-theme="kaleido"] #chartsPg { background:var(--k1); }
+  html[data-theme="kaleido"] .pill { background:color-mix(in srgb, var(--k1) 90%, #000); }
+  #themeBox .th[data-t="kaleido"] i { background:radial-gradient(circle, #ffc46b 0 2px, #2c5fd6 2.5px 5px, transparent 5.5px) 0 0/17px 17px,
+          repeating-conic-gradient(from 22.5deg, #8e1a14 0 22.5deg, #4a0d0b 22.5deg 45deg) 0 0/17px 17px; }
+  #schemeBox .th[data-s="ember"] i  { background:linear-gradient(90deg, #2a0608, #8e1a14, #e8581c, #2c5fd6, #ffc46b); }
+  #schemeBox .th[data-s="ocean"] i  { background:linear-gradient(90deg, #04172a, #0c4f78, #19b3c4, #f2b23a, #bff3ff); }
+  #schemeBox .th[data-s="jade"] i   { background:linear-gradient(90deg, #06200f, #12663a, #3fcf7a, #d63f9b, #f4e27a); }
+  #schemeBox .th[data-s="violet"] i { background:linear-gradient(90deg, #170828, #4c1a86, #c04de0, #2fd1d6, #ffb3f0); }
+  #schemeBox .th[data-s="gold"] i   { background:linear-gradient(90deg, #241604, #7a4a0c, #e0a21c, #c8302a, #fff0b8); }
+
   /* ---------- SUNSET GRID (synth) ---------- */
   html[data-theme="synth"] { --bg:#0c0620; --card:rgba(20,10,45,.6); --line:rgba(255,92,200,.22); --fg:#fbeaff; --dim:#a993c9;
           --green:#29f0b4; --red:#ff2e88; --orange:#ffb347; --blue:#ff4fd8; --violet:#b04dff; }
@@ -481,7 +540,7 @@
     border-color:rgba(255,160,230,.6); box-shadow:0 0 18px rgba(255,79,216,.5), inset 0 1px 1px rgba(255,255,255,.6) !important; }
   html[data-theme="synth"] #tabs button.on { text-shadow:0 0 8px #ff4fd8; }
   html[data-theme="synth"] .seg { background:rgba(255,255,255,.06); } html[data-theme="synth"] .seg button.on { background:linear-gradient(135deg,#ff4fd8,#8a3dff) !important; }
-  html[data-theme="synth"] #pgSet { background:linear-gradient(180deg, rgba(30,10,62,.98), rgba(12,6,32,.98)); border-color:rgba(255,92,200,.4); }
+  html[data-theme="synth"] #pgSet, html[data-theme="synth"] #pgTheme { background:linear-gradient(180deg, rgba(30,10,62,.98), rgba(12,6,32,.98)); border-color:rgba(255,92,200,.4); }
   html[data-theme="synth"] #chartsPg { background:#0c0620; }
   html[data-theme="synth"] .chCard { border-color:rgba(255,92,200,.3); background:rgba(36,14,72,.5); }
   html[data-theme="synth"] .pill { background:rgba(12,4,30,.85); }
@@ -532,7 +591,7 @@
   html[data-theme="space"] .seg { background:transparent; box-shadow:inset 0 0 0 1px rgba(255,255,255,.25); border-radius:999px; }
   html[data-theme="space"] .seg button.on { background:#fff !important; color:#000; }
   html[data-theme="space"] .tg.on { background:#fff; color:#000; box-shadow:none; }
-  html[data-theme="space"] #pgSet { background:rgba(0,0,0,.97); border-color:rgba(255,255,255,.2); }
+  html[data-theme="space"] #pgSet, html[data-theme="space"] #pgTheme { background:rgba(0,0,0,.97); border-color:rgba(255,255,255,.2); }
   html[data-theme="space"] #chartsPg { background:#000; }
   html[data-theme="space"] .chCard { background:#000; border-color:rgba(255,255,255,.2); }
   html[data-theme="space"] .pill { background:#000; }
@@ -594,9 +653,9 @@
   html[data-theme="retro"] .tg.offb { background:#e7ddcc; color:#7a6550; }
   html[data-theme="retro"] .ib { border-color:#8a7560; color:#8a7560; }
   html[data-theme="retro"] .srow + .srow { border-top-color:rgba(90,66,44,.12); }
-  html[data-theme="retro"] #pgSet { background:linear-gradient(180deg,#f7f1e6,#ece3d4); border-color:rgba(90,66,44,.2);
+  html[data-theme="retro"] #pgSet, html[data-theme="retro"] #pgTheme { background:linear-gradient(180deg,#f7f1e6,#ece3d4); border-color:rgba(90,66,44,.2);
     box-shadow:0 18px 40px rgba(58,44,32,.35); }
-  html[data-theme="retro"] #pgSet::after { background:rgba(90,66,44,.3); }
+  html[data-theme="retro"] #pgSet::after, html[data-theme="retro"] #pgTheme::after { background:rgba(90,66,44,.3); }
   /* charts and the strip charts are drawn in light colours: they sit on dark-brown panels */
   html[data-theme="retro"] .stripbox, html[data-theme="retro"] .chCard { background:#3a2c20 !important; color:#f3e9da; border-color:#3a2c20; }
   html[data-theme="retro"] .stripbox .dim, html[data-theme="retro"] .chCard .dim { color:#cdbca6; }
@@ -661,9 +720,9 @@
   html[data-theme="mandala"] .tg.offb { background:rgba(141,122,106,.14); color:#8d7a6a; }
   html[data-theme="mandala"] .ib { border-color:#9a8878; color:#9a8878; }
   html[data-theme="mandala"] .srow + .srow { border-top-color:rgba(141,122,106,.15); }
-  html[data-theme="mandala"] #pgSet { background:linear-gradient(180deg,rgba(247,241,229,.98),rgba(236,228,212,.98)); border-color:rgba(141,122,106,.3);
+  html[data-theme="mandala"] #pgSet, html[data-theme="mandala"] #pgTheme { background:linear-gradient(180deg,rgba(247,241,229,.98),rgba(236,228,212,.98)); border-color:rgba(141,122,106,.3);
     box-shadow:0 18px 40px rgba(74,61,51,.3); }
-  html[data-theme="mandala"] #pgSet::after { background:rgba(141,122,106,.35); }
+  html[data-theme="mandala"] #pgSet::after, html[data-theme="mandala"] #pgTheme::after { background:rgba(141,122,106,.35); }
   html[data-theme="mandala"] .stripbox, html[data-theme="mandala"] .chCard { background:#4a3d33 !important; color:#f2eadb; border-color:#4a3d33; }
   html[data-theme="mandala"] .stripbox .dim, html[data-theme="mandala"] .chCard .dim { color:#cbbca8; }
   html[data-theme="mandala"] .stripbox .pos { color:#a9cf8e; } html[data-theme="mandala"] .stripbox .neg { color:#f19a86; }
@@ -674,10 +733,15 @@
   html[data-theme="mandala"] #wnCard { background:#faf6ec; color:#4a3d33; border-color:rgba(141,122,106,.3); }
   #themeBox .th[data-t="mandala"] i { background:var(--mandala) -14px 50% / 64px no-repeat, #eee6d4; }
   /* the theme picker in Settings */
-  #themeBox .thRow { display:grid; grid-template-columns:repeat(5,1fr); gap:6px; margin-top:7px; }
+  #themeBox .thRow, #schemeBox .thRow { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-top:7px; }
+  #schemeBox .th { padding:0; border-radius:12px; overflow:hidden; display:flex; flex-direction:column; background:transparent !important;
+    box-shadow:inset 0 0 0 1px var(--line) !important; color:var(--fg); font-size:11px; font-weight:700; white-space:nowrap; }
+  #schemeBox .th i { display:block; height:30px; } #schemeBox .th span { padding:4px 2px 5px; }
+  #schemeBox .th.on { box-shadow:inset 0 0 0 2px var(--fg) !important; }
+  html:not([data-theme="kaleido"]) #schemeBox { opacity:.55; }
   #themeBox .th { padding:0; border-radius:12px; overflow:hidden; display:flex; flex-direction:column; background:transparent !important;
-    box-shadow:inset 0 0 0 1px var(--line) !important; color:var(--fg); font-size:10px; font-weight:700; letter-spacing:.2px; white-space:nowrap; }
-  #themeBox .th i { display:block; height:34px; }
+    box-shadow:inset 0 0 0 1px var(--line) !important; color:var(--fg); font-size:11px; font-weight:700; letter-spacing:.2px; white-space:nowrap; }
+  #themeBox .th i { display:block; height:44px; }
   #themeBox .th span { padding:4px 2px 5px; }
   #themeBox .th.on { box-shadow:inset 0 0 0 2px var(--fg) !important; }
   #themeBox .th[data-t=""] i { background:radial-gradient(60% 80% at 30% 20%, rgba(79,124,255,.6), transparent), #070b14; }
@@ -732,6 +796,10 @@
   .mline { display:flex; align-items:center; gap:6px; margin-top:8px; font-size:14px; cursor:pointer; }
   .mline .cname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
   .mline .sp { flex:1; } .mline .chev { color:var(--dim); font-size:18px; }
+  /* 12-29 00:42 the owner: "no idea what's going on with the data listed for incredible orchid" - a long name
+     squeezed "1-0" onto two lines; the name gives way now, the numbers never wrap and say what they are */
+  .mline > *:not(.cname) { white-space:nowrap; flex-shrink:0; } .mline .cname { flex:0 1 auto; }
+  .mline .mrec { font-size:12px; color:var(--dim); } .mline .mrec b { color:var(--fg); font-weight:700; }
   .msub { font-size:12px; margin-left:16px; }
   .ktag { font-size:11px; border:1px solid rgba(255,255,255,.25); border-radius:999px; padding:0 6px; color:var(--dim); }
   .ptag { font-size:12px; font-weight:700; border:1px solid rgba(255,255,255,.25); border-radius:999px; padding:1px 8px; white-space:nowrap; margin-left:4px; }
@@ -851,8 +919,8 @@ having a close button" -->
       <div class="hint" id="scalpHint">Hold to buy, let go to sell. If the app loses touch with your PC for a few seconds, the bot sells.</div>
     </div>
 
-    <!-- SETTINGS -->
-    <div class="page" id="pgSet">
+    <!-- THEMES (12-29 00:42 the owner: "Themes should probably have their own menu") -->
+    <div class="page" id="pgTheme">
       <div class="card" id="themeBox"><div class="head"><h2>Theme</h2><span class="dim">this device</span></div>
         <div class="thRow">
           <button class="th" data-t="" onclick="setTheme('')"><i></i><span>Original</span></button>
@@ -860,7 +928,19 @@ having a close button" -->
           <button class="th" data-t="space" onclick="setTheme('space')"><i></i><span>Orbit</span></button>
           <button class="th" data-t="retro" onclick="setTheme('retro')"><i></i><span>Seventies</span></button>
           <button class="th" data-t="mandala" onclick="setTheme('mandala')"><i></i><span>Mandala</span></button>
+          <button class="th" data-t="kaleido" onclick="setTheme('kaleido')"><i></i><span>Kaleidoscope</span></button>
         </div></div>
+      <div class="card" id="schemeBox"><div class="head"><h2>Kaleidoscope colors</h2><span class="dim">this device</span></div>
+        <div class="thRow">
+          <button class="th sc" data-s="ember" onclick="setScheme('ember')"><i></i><span>Ember</span></button>
+          <button class="th sc" data-s="ocean" onclick="setScheme('ocean')"><i></i><span>Ocean</span></button>
+          <button class="th sc" data-s="jade" onclick="setScheme('jade')"><i></i><span>Jade</span></button>
+          <button class="th sc" data-s="violet" onclick="setScheme('violet')"><i></i><span>Violet</span></button>
+          <button class="th sc" data-s="gold" onclick="setScheme('gold')"><i></i><span>Gold</span></button>
+        </div><div class="dim" style="font-size:12px; margin-top:6px">Pick Kaleidoscope above to see them.</div></div>
+    </div>
+    <!-- SETTINGS -->
+    <div class="page" id="pgSet">
       <div class="card" id="paperBox"></div>
       <div class="card" id="mgBox"></div>
       <div class="card" id="acctBox"></div>
@@ -931,6 +1011,7 @@ having a close button" -->
     <div class="trow2"><button id="tbBettors" class="setrow" onclick="tab('Bettors')" aria-label="Bettors"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M14.8 9.2c-.5-.8-1.5-1.2-2.8-1.2-1.7 0-2.8.8-2.8 2s1.1 1.7 2.8 2 2.8.8 2.8 2-1.1 2-2.8 2c-1.3 0-2.3-.4-2.8-1.2M12 6.5v11"/></svg><span>BETTORS</span></button>
     <button id="tbPoly" class="setrow" onclick="tab('Poly')" aria-label="Polymarket"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8.5 5v10L12 22l-8.5-5V7z"/><path d="M12 22V12M20.5 7L12 12 3.5 7"/></svg><span>POLY</span></button>
     <button id="tbHist" class="setrow" onclick="tab('Hist')" aria-label="History"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg><span>HISTORY</span></button>
+    <button id="tbTheme" class="setrow" onclick="tab('Theme')" aria-label="Themes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.4A4.6 4.6 0 0 0 21 9.8C21 5.9 17 3 12 3z"/><circle cx="7.5" cy="11" r="1.2"/><circle cx="10" cy="7" r="1.2"/><circle cx="15" cy="7" r="1.2"/></svg><span>THEMES</span></button>
     <button id="tbSet" class="setrow" onclick="tab(TAB === 'Set' ? LASTTAB : 'Set')" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>SETTINGS</span></button></div>
   </div>
 </div>
@@ -1098,17 +1179,18 @@ function banner(status, head, msgs) {
   // 12-27: a "…ing" message never stays up for good - if nothing answers in 20 s it goes
   bTimer = setTimeout(hideBanner, status === "sending" ? 20000 : status === "confirmed" ? 4000 : 12000);
 }
-const TABS = ["Call", "Scalp", "Wins", "Callers", "Bettors", "Poly", "Hist", "Set"];
+const TABS = ["Call", "Scalp", "Wins", "Callers", "Bettors", "Poly", "Hist", "Theme", "Set"];
 let TAB = "Call", LASTTAB = "Call";
 const STRIPTABS = ["Call", "Scalp", "Wins", "Callers", "Hist"];
 function tab(t) {
   if (!TABS.includes(t)) t = "Call";
-  TAB = t; if (t !== "Set") LASTTAB = t;
+  TAB = t; if (t !== "Set" && t !== "Theme") LASTTAB = t;
   localStorage.setItem("calldesk_tab", t);
-  const under0 = t === "Set" ? LASTTAB : t, under = (under0 === "Bettors" || under0 === "Poly") ? "Callers" : under0, ai = STRIPTABS.indexOf(under);
+  const under0 = (t === "Set" || t === "Theme") ? LASTTAB : t, under = (under0 === "Bettors" || under0 === "Poly") ? "Callers" : under0, ai = STRIPTABS.indexOf(under);
   STRIPTABS.forEach((x, i) => { const p = $("pg" + x);       // the three pages sit side by side and slide to `under`
     p.style.transform = `translateX(${(i - ai) * 104}%)`; p.classList.toggle("on", x === under); });
   $("pgSet").classList.toggle("on", t === "Set");            // settings is pulled down from the top
+  $("pgTheme").classList.toggle("on", t === "Theme");        // 12-29: and so is Themes
   TABS.forEach(x => $("tb" + x).classList.toggle("on", x === t));
   moveHL();
   if (S) render(S);
@@ -2520,16 +2602,28 @@ async function start() {
 $("coin").innerHTML = COINS.map(c => `<option value="${c}">${c}</option>`).join(""); $("coin").value = COIN;
 $("coinLbl").textContent = COIN;
 // 12-11 22:44 the owner: three themes from his pictures, picked in Settings (kept on this device)
-const THEMES = {"": "#070b14", synth: "#0c0620", space: "#000000", retro: "#efe7d9", mandala: "#eee6d4"};
+const THEMES = {"": "#070b14", synth: "#0c0620", space: "#000000", retro: "#efe7d9", mandala: "#eee6d4", kaleido: "#2a0608"};
+// 12-29 00:42 the owner: a theme of repeating symmetry from a picture, "Maybe give it color scheme options as well"
+const SCHEMES = {ember: "#2a0608", ocean: "#04172a", jade: "#06200f", violet: "#170828", gold: "#241604"};
+function setScheme(sc) {
+  if (!(sc in SCHEMES)) sc = "ember";
+  document.documentElement.setAttribute("data-scheme", sc);
+  try { localStorage.setItem("calldesk_scheme", sc); } catch (e) {}
+  document.querySelectorAll("#schemeBox .th").forEach(b => b.classList.toggle("on", b.dataset.s === sc));
+  if (document.documentElement.getAttribute("data-theme") === "kaleido") { const m = document.querySelector('meta[name="theme-color"]'); if (m) m.setAttribute("content", SCHEMES[sc]); }
+  try { if (typeof CH !== "undefined") { CH.sc = {}; if (CH.open && typeof drawCharts === "function") drawCharts(); } } catch (e) {}
+}
 function setTheme(t) {
   if (!(t in THEMES)) t = "";
   if (t) document.documentElement.setAttribute("data-theme", t); else document.documentElement.removeAttribute("data-theme");
   try { localStorage.setItem("calldesk_theme", t); } catch (e) {}
   const m = document.querySelector('meta[name="theme-color"]'); if (m) m.setAttribute("content", THEMES[t]);
   document.querySelectorAll("#themeBox .th").forEach(b => b.classList.toggle("on", b.dataset.t === t));
+  if (t === "kaleido") { const sc = document.documentElement.getAttribute("data-scheme") || "ember"; if (m) m.setAttribute("content", SCHEMES[sc] || THEMES.kaleido); }
   try { if (typeof CH !== "undefined") { CH.sc = {}; if (CH.open && typeof drawCharts === "function") drawCharts(); } } catch (e) {}
 }
 setTheme(document.documentElement.getAttribute("data-theme") || "");
+setScheme(document.documentElement.getAttribute("data-scheme") || "ember");
 buildRows(); setSide("UP"); setMode(mode); tab(localStorage.getItem("calldesk_tab") || "Call"); fit(); moveHL(true); addEventListener("load", () => moveHL(true)); setTimeout(() => moveHL(true), 400);
 wireScalp($("sUp"), "UP"); wireScalp($("sDown"), "DOWN");
 document.querySelectorAll("#rng button").forEach(b => b.onclick = () => setRange(+b.dataset.r)); setRange(RANGE);
@@ -2648,8 +2742,8 @@ function matchCard() {
     return `<div class="mline" data-k="${k}" data-u="${clEsc(m.user_id)}" onclick="matchGo(this.dataset.k, this.dataset.u)">
       <span class="adot ${(m.active ?? m.listed) ? "on" : "off"}" title="${m.active ? "Active in the last hour" : "Not active in the last hour"}"></span><b class="cname">${clEsc(m.user)}</b>
       ${k !== CLKIND ? `<span class="ktag">${KLAB[k]}</span>` : ""}<span class="sp"></span>
-      <span class="dim">$${m.stake}</span>
-      ${m.bets ? `<span>${m.won}-${m.bets - m.won}</span><b class="${m.pnl >= 0 ? "pos" : "neg"}">${money(m.pnl)}</b>` : `<span class="dim">no bets yet</span>`}<span class="chev">›</span></div>
+      <span class="dim" title="your stake per ${k === "callers" ? "call" : "bet"}">$${m.stake}/bet</span>
+      ${m.bets ? `<span class="mrec" title="your matched bets: won-lost, and their profit"><b>${m.won}W</b> ${m.bets - m.won}L</span><b class="${m.pnl >= 0 ? "pos" : "neg"}">${money(m.pnl)}</b>` : `<span class="dim">no bets yet</span>`}<span class="chev">›</span></div>
       <div class="msub">${!isOn ? `<span class="neg">Paused - matching is OFF</span>` : !m.listed ? `<span class="neg">Paused - off the list</span>` : o ? `<span class="pos">In this window: ${o.side === "YES" ? "UP" : "DOWN"}${o.n ? " " + o.n + (o.entry ? " at " + Math.round(o.entry * 100) + "¢" : "") : ""}${o.state === "resting" ? " (resting)" : o.state === "sold" ? " - sold" : ""}</span>` : `<span class="dim">Waiting for their next ${k === "callers" ? "call" : "bet"}</span>`}
         ${m.today_n ? ` · <span class="dim">today</span> <span class="${m.today >= 0 ? "pos" : "neg"}">${money(m.today)}</span>` : ""}</div>`; };
   const tot = rows.reduce((t, [k, m]) => t + (m.pnl || 0), 0), tod = rows.reduce((t, [k, m]) => t + (m.today || 0), 0);
