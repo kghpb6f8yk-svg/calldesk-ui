@@ -733,6 +733,7 @@
   .l5 .dim { margin-right:2px; } .l5b { padding:2px 6px; border-radius:7px; font-weight:800; font-size:11px; letter-spacing:.3px; }
   .l5b.w { background:rgba(46,230,160,.16); color:#2ee6a0; } .l5b.l { background:rgba(255,77,94,.15); color:#ff4d5e; }
   .l5b i { font-style:normal; font-weight:500; opacity:.75; margin-left:3px; }
+  #clTitle .pspan { display:inline-flex; vertical-align:middle; margin-left:8px; font-size:11px; } #clTitle .pspan button { padding:4px 9px; font-size:11px; letter-spacing:.4px; white-space:nowrap; }
   .cltags { display:flex; gap:6px; flex-wrap:wrap; margin-top:3px; } .cltags .ptag { margin-left:0; }
   .mcard { border-color: rgba(46,230,160,.45); }
   .mline { display:flex; align-items:center; gap:6px; margin-top:8px; font-size:14px; cursor:pointer; }
@@ -1128,7 +1129,7 @@ function tab(t) {
   // 12-27 13:08 the owner saw only the background: at start-up tab() runs before the Callers code below is defined,
   // and clKind threw - so it waits for the rest of the page when it has to
   if (t === "Hist") { try { fillHist(true); } catch (e) { setTimeout(() => fillHist(true), 0); } }
-  if (t === "Callers" || t === "Bettors" || t === "Poly") { const go = () => { clKind({Bettors: "bettors", Poly: "poly"}[t] || "callers"); fillCallers(true); };
+  if (t === "Callers" || t === "Bettors" || t === "Poly") { const go = () => { clKind({Bettors: "bettors", Poly: POLYSPAN === 5 ? "poly5" : "poly"}[t] || "callers"); fillCallers(true); };
     try { go(); } catch (e) { setTimeout(go, 0); } }
 }
 let HLAT = null, HLANIM = null;
@@ -2563,7 +2564,7 @@ async function matchOthers() {
     try { const v = await api("/api/" + k + "?top=1"); if (v && !v.starting) MATCHALL[k] = v.matching || []; } catch (e) {}
   }
 }
-function matchGo(k, uid) { CLSELS[k] = uid; if (k === CLKIND) { clOpen(uid); return; } tab({callers: "Callers", bettors: "Bettors", poly: "Poly"}[k]); }
+function matchGo(k, uid) { CLSELS[k] = uid; if (k === "poly" && POLYSPAN === 5) { POLYSPAN = 15; try { localStorage.setItem("calldesk_polyspan", 15); } catch (e) {} } if (k === CLKIND) { clOpen(uid); return; } tab({callers: "Callers", bettors: "Bettors", poly: "Poly"}[k]); }
 // ---- HISTORY (12-28): Michael "a settled/cashed tab like Kalshi has so I can see all cashed even the bots I have
 // running"; the owner: Kalshi's own list doesn't add up a window where Insurance sold and a reversal bet followed -
 // "show total profit or total loss and if they click into the order, they can see step-by-step what happened"
@@ -2676,19 +2677,25 @@ function matchCard() {
 // (by caller) until they're saved, and every redraw puts them back.
 // 12-27 12:19 the owner: "Instead of people calling let's track their bets" - the BETTORS tab is this same page
 // fed by bettors_status.json (CLKIND "bettors"); each kind keeps its own drafts and open page
-const CLDRAFTS = {callers: {}, bettors: {}, poly: {}};
+const CLDRAFTS = {callers: {}, bettors: {}, poly: {}, poly5: {}};
 let CLKIND = "callers", CLDRAFT = CLDRAFTS.callers, CLSHOW = 40;
 // 12-28: POLY - Polymarket's BTC 15-min traders, from their public trades
-const clW = () => CLKIND === "poly"
+const clW = () => (CLKIND === "poly" || CLKIND === "poly5")
   ? {one: "bettor", One: "Polymarket Bettor", ones: "Polymarket bettors", Ones: "Polymarket", call: "bet", calls: "bets", Calling: "Bought", called: "bet", tab: "Poly"}
   : CLKIND === "bettors"
   ? {one: "bettor", One: "Bettor", ones: "bettors", Ones: "Bettors", call: "bet", calls: "bets", Calling: "Holding", called: "bet", tab: "Bettors"}
   : {one: "caller", One: "Caller", ones: "callers", Ones: "Callers", call: "call", calls: "calls", Calling: "Calling", called: "called", tab: "Callers"};
-const CLSELS = {callers: null, bettors: null, poly: null};
+const CLSELS = {callers: null, bettors: null, poly: null, poly5: null};
+// 12-29 01:22 the owner: "In the Poly tab next to Polymarket make it switchable from 15min to 5min. 5min tab shows
+// separate trackable users and their data" - POLYSPAN picks which (kept on this device)
+let POLYSPAN = 15; try { POLYSPAN = +localStorage.getItem("calldesk_polyspan") === 5 ? 5 : 15; } catch (e) {}
+function polySpan(m) { POLYSPAN = m; try { localStorage.setItem("calldesk_polyspan", m); } catch (e) {} clKind(m === 5 ? "poly5" : "poly"); fillCallers(true); }
+const TRACK5 = `<div class="card ccard"><b>Tracking only</b><div class="dim" style="font-size:13px">Kalshi has no 5-minute BTC market, so a 5-minute Polymarket trader can be followed here but not matched or paper traded. Their record is Polymarket's own: their result, at the price they paid.</div></div>`;
 function clMore() { CLSHOW += 40; CLTOUCH = 0; fillCallers(true); }
 function clKind(k) { if (k === CLKIND) return; CLSHOW = 40; CLSELS[CLKIND] = CLSEL; CLKIND = k; CLDRAFT = CLDRAFTS[k]; CLSEL = CLSELS[k];
   CL = null; CLTOUCH = 0; $("clList").innerHTML = ""; $("clNow").innerHTML = ""; $("clBets").style.display = "none";
-  $("clTitle").textContent = clW().Ones; $("clNote").textContent = "Loading…"; $("clStat").textContent = "-"; }
+  $("clTitle").innerHTML = clW().Ones + ((k === "poly" || k === "poly5") ? ` <span class="seg pspan" onclick="event.stopPropagation()"><button class="${k === "poly" ? "on" : ""}" onclick="polySpan(15)">15 MIN</button><button class="${k === "poly5" ? "on" : ""}" onclick="polySpan(5)">5 MIN</button></span>` : "");
+  $("clNote").textContent = "Loading…"; $("clStat").textContent = "-"; }
 // 12-25 22:32: a tap on Match Caller was lost - the 3 s refresh rebuilt the card in the middle of the tap. The list
 // is now left alone for 8 s after any touch in it (and while a save is on its way).
 let CLTOUCH = 0;
@@ -2717,16 +2724,17 @@ async function fillCallers(force) {
 }
 setInterval(() => { if ((TAB === "Callers" || TAB === "Bettors" || TAB === "Poly") && !document.hidden) fillCallers(); }, 3000);
 function renderCallers(v, force) {
-  const W = clW(), BW = CLKIND !== "callers", PW = CLKIND === "poly";
+  const W = clW(), BW = CLKIND !== "callers", PW = CLKIND === "poly" || CLKIND === "poly5", P5 = CLKIND === "poly5";
   const r = v.reading || {}, bf = v.backfill || {};
   $("clStat").innerHTML = v.starting ? "starting…" : (r.live ? `<span class="pos">● live</span>` : `<span class="neg">● polling</span>`) +
     (r.lag != null ? ` · ${r.lag}s behind` : "");
   let note = v.starting ? "The bot hasn't started reading the chat yet - it starts with the next restart."
     : `Tracking ${(v.tracked || 0).toLocaleString()} people, ${(v.calls_week || 0).toLocaleString()} ${W.calls} in the last ${v.days} days. ` +
-      (PW ? `A bet = a Polymarket trader's first buy in that window, with 3+ minutes left - scored on Kalshi's result and Kalshi's price then. Listed: +${v.list_edge} edge or more over ${v.min_bets}+ bets, best edge first. ${VCHK} over ${v.verified_calls} bets.`
+      (P5 ? `A bet = a Polymarket trader's first buy in a 5-minute window, with 60 s+ left - scored on Polymarket's own result, at the price they paid. Tracking only: Kalshi has no 5-minute BTC market to match them on. Listed: +${v.list_edge} edge or more over ${v.min_bets}+ bets, best edge first. ${VCHK} over ${v.verified_calls} bets.`
+      : PW ? `A bet = a Polymarket trader's first buy in that window, with 3+ minutes left - scored on Kalshi's result and Kalshi's price then. Listed: +${v.list_edge} edge or more over ${v.min_bets}+ bets, best edge first. ${VCHK} over ${v.verified_calls} bets.`
       : BW ? `A bet = the position on someone's chat message in that window, with 3+ minutes left. Listed: +${v.list_edge} edge or more over ${v.min_bets}+ bets, best edge first. ${VCHK} over ${v.verified_calls} bets.`
           : `Listed: ${v.list_acc}%+ right over ${v.min_calls}+ calls. ${VCHK} over ${v.verified_calls} calls.`);
-  if (bf.state && bf.state !== "done") note += ` <b>Reading last week's ${PW ? "Polymarket trades" : "chat"}:</b> ${bf.state === "scoring" ? "scoring " + (bf.scored || "") :
+  if (bf.state && bf.state !== "done" && bf.state !== "waiting") note += ` <b>Reading last week's ${PW ? "Polymarket trades" : "chat"}:</b> ${bf.state === "scoring" ? "scoring " + (bf.scored || "") :
     (bf.days_left != null ? bf.days_left + " day(s) left" : "") + (bf.msgs ? " · " + bf.msgs.toLocaleString() + (PW ? " trades" : " messages") : "")}.`;
   if (!v.enabled) note += ` <b class="neg">Match ${W.One} bets are OFF in Settings.</b>`;
   $("clNote").innerHTML = note;
@@ -2836,7 +2844,7 @@ function renderCallers(v, force) {
         <div class="dim" style="font-size:13px">Not on the list right now (${BW ? `under +${v.list_edge} edge or under ${v.min_bets} bets` : `under ${v.list_acc}% or under ${v.min_calls} calls`})${off ? ", so no real bets are placed for them" : ""}. Paper trading keeps going either way.
         ${off ? "Matching stays saved and starts again if they come back." : ""}</div>
         ${off ? `<button class="small" onclick="clStop('${clEsc(CLSEL)}', '${clEsc(off.user)}')">Stop matching for good</button>` : ""}</div>`;
-      h += paperCard(CLSEL);
+      if (!v.track_only) h += paperCard(CLSEL);
     } else {
       const m = c.match || {}, dr = CLDRAFT[c.user_id] || {};
       const stV = dr.stake != null ? dr.stake : (m.stake == null ? "" : m.stake);
@@ -2849,9 +2857,10 @@ function renderCallers(v, force) {
       <div class="card ccard"><b>Record</b>
         <div style="font-size:13px"><b>Last ${v.days} days:</b> ${c.k} of ${c.n} ${W.calls} ${BW ? "won" : "right"} (${c.acc}%)${edgeTxt(c.edge, c.odds)}</div>
         <div style="font-size:13px"><b>Last 24 hours:</b> ${c.d1 ? `${c.d1.k} of ${c.d1.n} ${BW ? "won" : "right"} (${c.d1.acc}%)${edgeTxt(c.d1.edge, c.d1.odds)}` : "no calls"}</div>
-        <div class="dim" style="font-size:13px">${BW ? "Bets" : "Calls"} UP ${c.ups} times, DOWN ${c.n - c.ups} times${c.verified ? " · verified (over " + v.verified_calls + " " + W.calls + ")" : ""}${BW ? ". Cost = the ask of their side when their position showed - what copying them costs." : ""}</div></div>
+        <div class="dim" style="font-size:13px">${BW ? "Bets" : "Calls"} UP ${c.ups} times, DOWN ${c.n - c.ups} times${c.verified ? " · verified (over " + v.verified_calls + " " + W.calls + ")" : ""}${v.track_only ? ". Cost = the price they paid on Polymarket." : BW ? ". Cost = the ask of their side when their position showed - what copying them costs." : ""}</div></div>
       ${schedCard(c)}
-      <div class="card ccard"><b>Match ${W.One}</b>
+      ${v.track_only ? TRACK5 : ""}`;
+      if (!v.track_only) h += `      <div class="card ccard"><b>Match ${W.One}</b>
         <div class="mrow"><label><input type="checkbox" id="mOn" ${m.on ? "checked" : ""} ${v.owner ? "" : "disabled"} onchange="saveMatch(true)">Match this ${W.one}</label></div>
         <div class="mrow"><span class="dim" style="width:150px">Stake $ per ${W.call}</span><input id="mSt" inputmode="decimal" value="${clEsc(stV)}" placeholder="10" oninput="clDraft('stake', this.value)"></div>
         <div class="mrow"><span class="dim" style="width:150px">Double Down at</span><input id="mDd" inputmode="decimal" value="${clEsc(ddV)}" placeholder=".30" oninput="clDraft('dd', this.value)"></div>
