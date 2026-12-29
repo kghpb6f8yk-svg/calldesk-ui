@@ -318,6 +318,15 @@
   #tabs button.setrow { flex:none; flex-direction:row !important; justify-content:center; align-items:center; gap:6px !important;
         padding:6px 0 !important; font-size:11px; letter-spacing:1px; }
   #tabs .trow2 { display:flex; gap:4px; position:relative; z-index:1; } #tabs .trow2 button.setrow { flex:1; }
+  .hsrow { cursor:pointer; } .hsrow .hshd { display:flex; align-items:center; gap:8px; }
+  .hsrow .hsbig { margin-left:auto; font-size:22px; font-weight:800; font-variant-numeric:tabular-nums; }
+  .hsrow .hswho { font-size:12px; margin-top:3px; display:flex; flex-wrap:wrap; gap:4px; }
+  .hstag { font-size:11px; padding:1px 7px; border-radius:9px; border:1px solid var(--line, #333); opacity:.85; }
+  .hsstep { display:grid; grid-template-columns:52px 1fr auto; gap:6px; padding:6px 0; border-top:1px solid rgba(255,255,255,.07); font-size:13px; }
+  .hsstep .t { opacity:.6; font-variant-numeric:tabular-nums; } .hsstep .c { text-align:right; font-weight:700; font-variant-numeric:tabular-nums; }
+  .hssum { display:grid; grid-template-columns:1fr auto; gap:2px 10px; margin-top:6px; font-size:13px; }
+  .hssum .c { text-align:right; font-variant-numeric:tabular-nums; } .hssum .tot { font-weight:800; font-size:15px; border-top:1px solid rgba(255,255,255,.15); padding-top:3px; }
+  #hsSpan button.on { outline:2px solid currentColor; }
   #tabs button.setrow svg { width:15px !important; height:15px !important; display:block !important; margin:0 !important; }
   @media (max-height: 760px) {            /* shorter phones: the same tiles, a little tighter */
     .bk { padding:3px 8px; } .bk b { font-size:17px; } .book { margin-top:4px; }
@@ -890,6 +899,16 @@ having a close button" -->
       <div id="clList" style="display:flex; flex-direction:column; gap:6px"></div>
       <div class="card clbets" id="clBets" style="display:none"></div>
     </div>
+    <!-- HISTORY (12-28 Michael + the owner): every market's total and its steps - Insurance, reversal, settlement -->
+    <div class="page" id="pgHist">
+      <div class="card"><div class="head"><h2>History</h2><span class="dim" id="hsStat">-</span></div>
+        <div class="row" style="gap:6px; margin-top:4px" id="hsSpan">
+          <button class="small" data-d="1" onclick="histDays(1)">24H</button><button class="small" data-d="3" onclick="histDays(3)">3 DAYS</button>
+          <button class="small" data-d="7" onclick="histDays(7)">7 DAYS</button><span class="sp"></span>
+          <button class="small" onclick="fillHist(true)">↻</button></div>
+        <div id="hsTot" style="margin-top:6px"></div></div>
+      <div id="hsList" style="display:flex; flex-direction:column; gap:6px"></div>
+    </div>
   </div>
 
   <div id="tabs"><span id="hl"></span><div class="trow">
@@ -899,6 +918,7 @@ having a close button" -->
     <button id="tbCallers" onclick="tab('Callers')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11v2a1 1 0 0 0 1 1h3l5 4V6L7 10H4a1 1 0 0 0-1 1z"/><path d="M16 9a3 3 0 0 1 0 6"/><path d="M19 6a7 7 0 0 1 0 12"/></svg>CALLERS<span class="dot" id="dotCallers"></span></button></div>
     <div class="trow2"><button id="tbBettors" class="setrow" onclick="tab('Bettors')" aria-label="Bettors"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M14.8 9.2c-.5-.8-1.5-1.2-2.8-1.2-1.7 0-2.8.8-2.8 2s1.1 1.7 2.8 2 2.8.8 2.8 2-1.1 2-2.8 2c-1.3 0-2.3-.4-2.8-1.2M12 6.5v11"/></svg><span>BETTORS</span></button>
     <button id="tbPoly" class="setrow" onclick="tab('Poly')" aria-label="Polymarket"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8.5 5v10L12 22l-8.5-5V7z"/><path d="M12 22V12M20.5 7L12 12 3.5 7"/></svg><span>POLY</span></button>
+    <button id="tbHist" class="setrow" onclick="tab('Hist')" aria-label="History"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg><span>HISTORY</span></button>
     <button id="tbSet" class="setrow" onclick="tab(TAB === 'Set' ? LASTTAB : 'Set')" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>SETTINGS</span></button></div>
   </div>
 </div>
@@ -1066,9 +1086,9 @@ function banner(status, head, msgs) {
   // 12-27: a "…ing" message never stays up for good - if nothing answers in 20 s it goes
   bTimer = setTimeout(hideBanner, status === "sending" ? 20000 : status === "confirmed" ? 4000 : 12000);
 }
-const TABS = ["Call", "Scalp", "Wins", "Callers", "Bettors", "Poly", "Set"];
+const TABS = ["Call", "Scalp", "Wins", "Callers", "Bettors", "Poly", "Hist", "Set"];
 let TAB = "Call", LASTTAB = "Call";
-const STRIPTABS = ["Call", "Scalp", "Wins", "Callers"];
+const STRIPTABS = ["Call", "Scalp", "Wins", "Callers", "Hist"];
 function tab(t) {
   if (!TABS.includes(t)) t = "Call";
   TAB = t; if (t !== "Set") LASTTAB = t;
@@ -1083,6 +1103,7 @@ function tab(t) {
   if (t === "Set") { fillPaper(); fillMg(); fillAccount(); fillUpdates(); }
   // 12-27 13:08 the owner saw only the background: at start-up tab() runs before the Callers code below is defined,
   // and clKind threw - so it waits for the rest of the page when it has to
+  if (t === "Hist") { try { fillHist(true); } catch (e) { setTimeout(() => fillHist(true), 0); } }
   if (t === "Callers" || t === "Bettors" || t === "Poly") { const go = () => { clKind({Bettors: "bettors", Poly: "poly"}[t] || "callers"); fillCallers(true); };
     try { go(); } catch (e) { setTimeout(go, 0); } }
 }
@@ -2515,6 +2536,64 @@ async function matchOthers() {
   }
 }
 function matchGo(k, uid) { CLSELS[k] = uid; if (k === CLKIND) { clOpen(uid); return; } tab({callers: "Callers", bettors: "Bettors", poly: "Poly"}[k]); }
+// ---- HISTORY (12-28): Michael "a settled/cashed tab like Kalshi has so I can see all cashed even the bots I have
+// running"; the owner: Kalshi's own list doesn't add up a window where Insurance sold and a reversal bet followed -
+// "show total profit or total loss and if they click into the order, they can see step-by-step what happened"
+let HSDAYS = 1, HSOPEN = null, HSDATA = null, HSAT = 0;
+try { HSDAYS = parseInt(localStorage.getItem("calldesk_hsdays")) || 1; } catch (e) {}
+function histDays(d) { HSDAYS = d; try { localStorage.setItem("calldesk_hsdays", d); } catch (e) {} fillHist(true); }
+async function fillHist(force) {
+  if (!force && Date.now() - HSAT < 30000) return;
+  HSAT = Date.now();
+  document.querySelectorAll("#hsSpan button[data-d]").forEach(b => b.classList.toggle("on", +b.dataset.d === HSDAYS));
+  if (!HSDATA || HSDATA.days !== HSDAYS) { $("hsStat").textContent = "reading Kalshi…"; }
+  try { const v = await api("/api/ledger?days=" + HSDAYS); HSDATA = v; drawHist(); }
+  catch (e) { if (e.message !== "401") $("hsStat").textContent = "no connection to your PC"; }
+}
+setInterval(() => { if (TAB === "Hist") fillHist(); }, 5000);
+const hsMoney = v => v == null ? "-" : (v >= 0 ? "+" : "−") + "$" + Math.abs(v).toFixed(2);
+const hsC = v => Math.round(v * 100) + "¢";
+function hsTime(t) { if (!t) return ""; const d = new Date((t - 6 * 3600) * 1000);
+  let h = d.getUTCHours(), m = d.getUTCMinutes(); const ap = h >= 12 ? "p" : "a"; h = h % 12 || 12; return `${h}:${String(m).padStart(2, "0")}${ap}`; }
+function hsDay(t) { if (!t) return ""; const d = new Date((t - 6 * 3600) * 1000); return `${d.getUTCMonth() + 1}/${d.getUTCDate()}`; }
+function hsStep(x) {
+  if (x.kind === "settle") {
+    const what = x.side ? `Settled <b>${x.result}</b> - your ${x.n} ${x.side} ${x.won ? `won $1 each` : "lost"}` : `Settled <b>${x.result}</b> - nothing held`;
+    return `<div class="hsstep"><span class="t">${hsTime(x.t)}</span><span>${what}</span><span class="c ${x.cash > 0 ? "pos" : "dim"}">${hsMoney(x.cash)}</span></div>`; }
+  const verb = x.kind === "buy" ? "Bought" : "Sold";
+  return `<div class="hsstep"><span class="t">${hsTime(x.t)}</span><span>${verb} <b>${x.n} ${x.side}</b> at ${hsC(x.price)}
+    ${x.who ? `<span class="hstag">${clEsc(x.who)}</span>` : ""}<br><span class="dim" style="font-size:11px">${x.how}${x.fee ? " · fee $" + x.fee.toFixed(2) : ""}</span></span>
+    <span class="c ${x.cash >= 0 ? "pos" : "neg"}">${hsMoney(x.cash)}</span></div>`;
+}
+function hsOpen(t) { HSOPEN = HSOPEN === t ? null : t; drawHist(); }
+function drawHist() {
+  const v = HSDATA; if (!v) return;
+  if (v.error) { $("hsStat").textContent = ""; $("hsTot").innerHTML = `<span class="neg">${clEsc(v.error)}</span>`; $("hsList").innerHTML = ""; return; }
+  const T = v.totals || {};
+  $("hsStat").textContent = `${(v.markets || []).length} markets`;
+  $("hsTot").innerHTML = `<div class="row"><span>Settled & sold: <b>${T.n}</b> · ${T.won} up</span><span class="sp"></span>
+    <b class="${T.pnl >= 0 ? "pos" : "neg"}" style="font-size:20px">${hsMoney(T.pnl)}</b></div>
+    <div class="dim" style="font-size:12px">today ${hsMoney(T.today)} on ${T.today_n} · every buy, sale and settlement on your Kalshi account${v.truncated ? " (the oldest are cut off)" : ""}</div>`;
+  $("hsList").innerHTML = (v.markets || []).map(m => {
+    const who = [...new Set(m.steps.map(x => x.who).filter(Boolean))];
+    const tag = m.state === "open" ? `<span class="hstag pos">OPEN</span>` : m.state === "awaiting" ? `<span class="hstag">WAITING FOR RESULT</span>`
+      : m.state === "closed" ? `<span class="hstag">SOLD</span>` : `<span class="hstag">${m.result ? (m.result === "yes" ? "UP" : m.result === "no" ? "DOWN" : m.result.toUpperCase()) + " WON" : "SETTLED"}</span>`;
+    const big = m.pnl != null ? `<span class="hsbig ${m.pnl >= 0 ? "pos" : "neg"}">${hsMoney(m.pnl)}</span>`
+      : `<span class="hsbig dim" style="font-size:15px">${m.held ? "holding " + m.held.n + " " + m.held.side : ""}</span>`;
+    const open = HSOPEN === m.ticker;
+    return `<div class="card hsrow" data-t="${clEsc(m.ticker)}" onclick="hsOpen(this.dataset.t)">
+      <div class="hshd"><b>${clEsc(m.title)}</b><span class="dim" style="font-size:12px">${hsDay(m.close || m.t)}</span>${tag}${big}</div>
+      <div class="hswho">${who.map(w => `<span class="hstag">${clEsc(w)}</span>`).join("")}${m.partial ? `<span class="dim">bought before this span</span>` : ""}
+        <span class="dim">${m.steps.filter(x => x.kind !== "settle").length} trade${m.steps.filter(x => x.kind !== "settle").length === 1 ? "" : "s"} ›</span></div>
+      ${open ? `<div onclick="event.stopPropagation()" style="margin-top:6px">${m.steps.map(hsStep).join("")}
+        <div class="hssum"><span>Paid for contracts</span><span class="c neg">${hsMoney(-m.paid)}</span>
+          <span>Sales (Insurance, scalps, your sells)</span><span class="c pos">${hsMoney(m.got)}</span>
+          <span>Settlement paid</span><span class="c">${hsMoney(m.payout)}</span>
+          <span>Fees</span><span class="c neg">${hsMoney(-m.fees)}</span>
+          <span class="tot">${m.pnl != null ? "Total" : "So far (still open)"}</span><span class="c tot ${(m.pnl ?? m.so_far) >= 0 ? "pos" : "neg"}">${hsMoney(m.pnl ?? m.so_far)}</span></div>
+        <div class="dim" style="font-size:11px; margin-top:4px">${clEsc(m.ticker)}</div></div>` : ""}</div>`;
+  }).join("") || `<div class="card dim">Nothing traded in this span.</div>`;
+}
 // 12-28 19:11 the owner: "Can you make me a turn off matching toggle?" - one switch for Callers, Bettors and Poly
 // matching (CALLERS_ENABLED / BETTORS_ENABLED / POLY_ENABLED); off also cancels their resting orders
 const MSW = ["CALLERS_ENABLED", "BETTORS_ENABLED", "POLY_ENABLED"];
