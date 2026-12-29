@@ -678,6 +678,8 @@
   html[data-theme="mandala"] #wnCard { background:#faf6ec; color:#4a3d33; border-color:rgba(141,122,106,.3); }
   #themeBox .th[data-t="mandala"] i { background:var(--mandala) -14px 50% / 64px no-repeat, #eee6d4; }
   /* the theme picker in Settings */
+  #themeBox:not(.open) .thRow { display:none !important; }
+  #themeBox .head .chev { margin-left:8px; color:var(--dim); font-size:18px; transition:transform .2s; } #themeBox.open .head .chev { transform:rotate(90deg); }
   #themeBox .thRow { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-top:7px; }
   #themeBox .th { padding:0; border-radius:12px; overflow:hidden; display:flex; flex-direction:column; background:transparent !important;
     box-shadow:inset 0 0 0 1px var(--line) !important; color:var(--fg); font-size:11px; font-weight:700; letter-spacing:.2px; white-space:nowrap; }
@@ -859,9 +861,11 @@ having a close button" -->
       <div class="hint" id="scalpHint">Hold to buy, let go to sell. If the app loses touch with your PC for a few seconds, the bot sells.</div>
     </div>
 
-    <!-- THEMES (12-29 00:42 the owner: "Themes should probably have their own menu") -->
-    <div class="page" id="pgTheme">
-      <div class="card" id="themeBox"><div class="head"><h2>Theme</h2><span class="dim">this device</span></div>
+    <!-- SETTINGS -->
+    <div class="page" id="pgSet">
+      <!-- 12-29 01:05 the owner: "Themes doesn't need a button here. It should be something within the settings" -
+           a Themes menu at the top of Settings: tap to open it -->
+      <div class="card" id="themeBox"><div class="head" style="cursor:pointer" onclick="this.parentElement.classList.toggle('open')"><h2>Themes</h2><span class="dim" id="thNow"></span><span class="chev">›</span></div>
         <div class="thRow">
           <button class="th" data-t="" onclick="setTheme('')"><i></i><span>Original</span></button>
           <button class="th" data-t="synth" onclick="setTheme('synth')"><i></i><span>Sunset Grid</span></button>
@@ -869,9 +873,6 @@ having a close button" -->
           <button class="th" data-t="retro" onclick="setTheme('retro')"><i></i><span>Seventies</span></button>
           <button class="th" data-t="mandala" onclick="setTheme('mandala')"><i></i><span>Mandala</span></button>
         </div></div>
-    </div>
-    <!-- SETTINGS -->
-    <div class="page" id="pgSet">
       <div class="card" id="paperBox"></div>
       <div class="card" id="mgBox"></div>
       <div class="card" id="acctBox"></div>
@@ -942,7 +943,6 @@ having a close button" -->
     <div class="trow2"><button id="tbBettors" class="setrow" onclick="tab('Bettors')" aria-label="Bettors"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M14.8 9.2c-.5-.8-1.5-1.2-2.8-1.2-1.7 0-2.8.8-2.8 2s1.1 1.7 2.8 2 2.8.8 2.8 2-1.1 2-2.8 2c-1.3 0-2.3-.4-2.8-1.2M12 6.5v11"/></svg><span>BETTORS</span></button>
     <button id="tbPoly" class="setrow" onclick="tab('Poly')" aria-label="Polymarket"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8.5 5v10L12 22l-8.5-5V7z"/><path d="M12 22V12M20.5 7L12 12 3.5 7"/></svg><span>POLY</span></button>
     <button id="tbHist" class="setrow" onclick="tab('Hist')" aria-label="History"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg><span>HISTORY</span></button>
-    <button id="tbTheme" class="setrow" onclick="tab('Theme')" aria-label="Themes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.4A4.6 4.6 0 0 0 21 9.8C21 5.9 17 3 12 3z"/><circle cx="7.5" cy="11" r="1.2"/><circle cx="10" cy="7" r="1.2"/><circle cx="15" cy="7" r="1.2"/></svg><span>THEMES</span></button>
     <button id="tbSet" class="setrow" onclick="tab(TAB === 'Set' ? LASTTAB : 'Set')" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>SETTINGS</span></button></div>
   </div>
 </div>
@@ -1110,7 +1110,7 @@ function banner(status, head, msgs) {
   // 12-27: a "…ing" message never stays up for good - if nothing answers in 20 s it goes
   bTimer = setTimeout(hideBanner, status === "sending" ? 20000 : status === "confirmed" ? 4000 : 12000);
 }
-const TABS = ["Call", "Scalp", "Wins", "Callers", "Bettors", "Poly", "Hist", "Theme", "Set"];
+const TABS = ["Call", "Scalp", "Wins", "Callers", "Bettors", "Poly", "Hist", "Set"];
 let TAB = "Call", LASTTAB = "Call";
 const STRIPTABS = ["Call", "Scalp", "Wins", "Callers", "Hist"];
 function tab(t) {
@@ -1121,7 +1121,6 @@ function tab(t) {
   STRIPTABS.forEach((x, i) => { const p = $("pg" + x);       // the three pages sit side by side and slide to `under`
     p.style.transform = `translateX(${(i - ai) * 104}%)`; p.classList.toggle("on", x === under); });
   $("pgSet").classList.toggle("on", t === "Set");            // settings is pulled down from the top
-  $("pgTheme").classList.toggle("on", t === "Theme");        // 12-29: and so is Themes
   TABS.forEach(x => $("tb" + x).classList.toggle("on", x === t));
   moveHL();
   if (S) render(S);
@@ -2540,6 +2539,7 @@ function setTheme(t) {
   try { localStorage.setItem("calldesk_theme", t); } catch (e) {}
   const m = document.querySelector('meta[name="theme-color"]'); if (m) m.setAttribute("content", THEMES[t]);
   document.querySelectorAll("#themeBox .th").forEach(b => b.classList.toggle("on", b.dataset.t === t));
+  { const b = document.querySelector(`#themeBox .th[data-t="${t}"] span`), n = $("thNow"); if (n && b) n.textContent = b.textContent; }
   try { if (typeof CH !== "undefined") { CH.sc = {}; if (CH.open && typeof drawCharts === "function") drawCharts(); } } catch (e) {}
 }
 setTheme(document.documentElement.getAttribute("data-theme") || "");
