@@ -444,22 +444,12 @@
           --line:color-mix(in srgb, var(--k5) 30%, transparent); --fg:#fff6ea; --dim:color-mix(in srgb, var(--k5) 62%, #fff 10%);
           --green:#3fe6a0; --red:#ff5468; --orange:var(--k3); --blue:var(--k4); --violet:var(--k3); background:var(--k1); }
   html[data-theme="kaleido"] body { background:transparent !important; }
-  html[data-theme="kaleido"] body::before { inset:0; opacity:.9;
-    background:
-      radial-gradient(circle at 50% 50%, var(--k5) 0 2.5px, var(--k4) 3px 7px, transparent 7.5px) 0 0 / 56px 56px,
-      radial-gradient(circle at 50% 50%, transparent 0 11px, color-mix(in srgb, var(--k5) 70%, transparent) 11px 12.5px, transparent 13px) 0 0 / 56px 56px,
-      radial-gradient(circle at 0 0, var(--k3) 0 4px, transparent 4.5px) 0 0 / 56px 56px,
-      radial-gradient(circle at 0 0, transparent 0 9px, color-mix(in srgb, var(--k3) 55%, transparent) 9px 10px, transparent 10.5px) 0 0 / 56px 56px,
-      repeating-conic-gradient(from 22.5deg at 50% 50%, var(--k2) 0 22.5deg, color-mix(in srgb, var(--k2) 55%, var(--k1)) 22.5deg 45deg) 0 0 / 56px 56px,
-      var(--k1); }
-  /* the big rosette: mirrored rays and rings around one centre, fading out at the edges */
+  html[data-theme="kaleido"] body::before { inset:0; opacity:.95; background:var(--kTile, none) 0 0 / 92px 92px repeat, var(--k2); }
+  /* the big mandala: 24-fold rings of petals, spiral eyes and beads around one centre, fading out at the edges */
   html[data-theme="kaleido"] body::after { content:""; position:fixed; z-index:-1; pointer-events:none;
-    left:50%; top:34vh; width:min(150vw,900px); aspect-ratio:1; transform:translate(-50%,-50%); opacity:.55;
-    background:
-      repeating-radial-gradient(circle at 50% 50%, transparent 0 22px, color-mix(in srgb, var(--k5) 55%, transparent) 22px 24px, transparent 24px 46px),
-      repeating-conic-gradient(from 0deg at 50% 50%, color-mix(in srgb, var(--k3) 70%, transparent) 0 5deg, transparent 5deg 15deg),
-      radial-gradient(circle at 50% 50%, var(--k4) 0 9%, transparent 9.5%);
-    -webkit-mask:radial-gradient(circle at 50% 50%, #000 0 30%, transparent 70%); mask:radial-gradient(circle at 50% 50%, #000 0 30%, transparent 70%); }
+    left:50%; top:36vh; width:min(160vw,980px); aspect-ratio:1; transform:translate(-50%,-50%); opacity:.92;
+    background:var(--kBig, none) center / contain no-repeat;
+    -webkit-mask:radial-gradient(circle at 50% 50%, #000 0 46%, transparent 71%); mask:radial-gradient(circle at 50% 50%, #000 0 46%, transparent 71%); }
   html[data-theme="kaleido"] .card { background:linear-gradient(180deg, color-mix(in srgb, var(--k1) 74%, transparent), color-mix(in srgb, var(--k1) 88%, transparent));
           border-color:color-mix(in srgb, var(--k5) 32%, transparent); -webkit-backdrop-filter:blur(7px); backdrop-filter:blur(7px);
           box-shadow:0 0 0 1px color-mix(in srgb, var(--k3) 18%, transparent) inset, 0 8px 24px rgba(0,0,0,.35); }
@@ -2605,9 +2595,67 @@ $("coinLbl").textContent = COIN;
 const THEMES = {"": "#070b14", synth: "#0c0620", space: "#000000", retro: "#efe7d9", mandala: "#eee6d4", kaleido: "#2a0608"};
 // 12-29 00:42 the owner: a theme of repeating symmetry from a picture, "Maybe give it color scheme options as well"
 const SCHEMES = {ember: "#2a0608", ocean: "#04172a", jade: "#06200f", violet: "#170828", gold: "#241604"};
+// 12-29 00:47 the owner: "the pattern itself needs to be as intricate as the picture" - drawn here as SVG in the
+// scheme's colours: a tile of nested 8-fold rosettes, spirals, petals, beads and scales, and a big 24-fold mandala
+function kSvg(c) {          // c = [k1 deep, k2 base, k3 warm, k4 cool, k5 light]
+  const [k1, k2, k3, k4, k5] = c, R = Math.PI / 180;
+  const f = x => +x.toFixed(2);
+  const spiral = (cx, cy, r, turns, col, w) => { let d = ""; const n = 46;
+    for (let i = 0; i <= n; i++) { const t = i / n, a = t * turns * 2 * Math.PI, rr = r * (0.08 + 0.92 * t);
+      d += (i ? "L" : "M") + f(cx + rr * Math.cos(a)) + " " + f(cy + rr * Math.sin(a)); }
+    return `<path d="${d}" fill="none" stroke="${col}" stroke-width="${w}" stroke-linecap="round"/>`; };
+  const eye = (cx, cy, r) => `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${k4}" stroke="${k5}" stroke-width="${f(r * .14)}"/>` +
+    spiral(cx, cy, r * .82, 2.4, k5, f(r * .13)) + `<circle cx="${cx}" cy="${cy}" r="${f(r * .16)}" fill="${k1}"/>`;
+  const ring = (cx, cy, rad, n, fn, rot = 0) => { let s = ""; for (let i = 0; i < n; i++) { const a = (rot + i * 360 / n) * R;
+      s += fn(cx + rad * Math.cos(a), cy + rad * Math.sin(a), rot + i * 360 / n); } return s; };
+  const petal = (cx, cy, ang, l, w, fill, st) => `<ellipse cx="${f(cx)}" cy="${f(cy)}" rx="${l}" ry="${w}" transform="rotate(${f(ang)} ${f(cx)} ${f(cy)})" fill="${fill}" stroke="${st}" stroke-width=".7"/>`;
+  const dot = (r, col) => (x, y) => `<circle cx="${f(x)}" cy="${f(y)}" r="${r}" fill="${col}"/>`;
+  const rosette = (cx, cy, s) =>
+      ring(cx, cy, 22 * s, 16, (x, y, a) => petal(x, y, a, 9 * s, 3.6 * s, k3, k5)) +
+      ring(cx, cy, 31 * s, 16, (x, y, a) => petal(x, y, a, 4 * s, 2 * s, k2, k5), 11.25) +
+      ring(cx, cy, 36 * s, 32, dot(1.1 * s, k5)) +
+      ring(cx, cy, 13 * s, 12, (x, y, a) => petal(x, y, a, 4.2 * s, 2.2 * s, k5, k1)) +
+      `<circle cx="${cx}" cy="${cy}" r="${f(9 * s)}" fill="${k1}" stroke="${k3}" stroke-width="${f(1.2 * s)}"/>` + eye(cx, cy, 7 * s);
+  // the tile: 120 x 120 - a rosette in the middle, quarter rosettes and spiral eyes on the corners, scales between
+  const T = 120;
+  let tile = `<rect width="${T}" height="${T}" fill="${k2}"/>`;
+  for (let i = 0; i < 6; i++) for (let j = 0; j < 6; j++) {                         // fish-scale ground
+    const x = i * 24 + (j % 2) * 12, y = j * 24 - 6;
+    tile += `<path d="M${x - 12} ${y + 12}a12 12 0 0 1 24 0" fill="none" stroke="${k1}" stroke-opacity=".55" stroke-width="1.2"/>`; }
+  for (const [x, y] of [[0, 0], [T, 0], [0, T], [T, T]]) tile += rosette(x, y, .62);
+  for (const [x, y] of [[T / 2, 0], [0, T / 2], [T, T / 2], [T / 2, T]]) tile += eye(x, y, 6) + ring(x, y, 10, 10, dot(1, k5));
+  for (const [x, y] of [[T / 4, T / 4], [3 * T / 4, T / 4], [T / 4, 3 * T / 4], [3 * T / 4, 3 * T / 4]])   // the gaps
+    tile += ring(x, y, 7.5, 8, (px, py, a) => petal(px, py, a, 3, 1.3, k3, k5), 22.5) + eye(x, y, 4.2);
+  tile += rosette(T / 2, T / 2, 1);
+  tile = `<svg xmlns="http://www.w3.org/2000/svg" width="${T}" height="${T}" viewBox="0 0 ${T} ${T}">${tile}</svg>`;
+  // the big mandala: 24-fold rings around one centre
+  const C = 400; let m = "";
+  const rings = [[360, 48, (x, y, a) => petal(x, y, a, 26, 8, k3, k5)], [330, 48, (x, y) => eye(x, y, 9), 3.75],
+    [298, 96, dot(2.2, k5)], [270, 24, (x, y, a) => petal(x, y, a, 30, 12, k2, k5) + petal(x, y, a, 16, 5, k3, k5)],
+    [232, 36, (x, y) => eye(x, y, 11), 5], [200, 72, dot(2.4, k5)], [176, 24, (x, y, a) => petal(x, y, a, 22, 9, k3, k5), 7.5],
+    [140, 24, (x, y) => eye(x, y, 10)], [112, 48, dot(2, k5)], [92, 16, (x, y, a) => petal(x, y, a, 18, 7, k5, k1)],
+    [62, 16, (x, y, a) => petal(x, y, a, 12, 5, k3, k5), 11.25]];
+  for (const [rad, n, fn, rot] of rings) m += `<circle cx="${C}" cy="${C}" r="${rad}" fill="none" stroke="${k5}" stroke-opacity=".35" stroke-width="1"/>` + ring(C, C, rad, n, fn, rot || 0);
+  m += `<circle cx="${C}" cy="${C}" r="44" fill="${k1}" stroke="${k5}" stroke-width="2"/>` + eye(C, C, 36);
+  m = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="800" viewBox="0 0 800 800">${m}</svg>`;
+  const u = x => `url("data:image/svg+xml,${encodeURIComponent(x)}")`;
+  return {tile: u(tile), big: u(m)};
+}
+const KCOL = {ember: ["#2a0608", "#8e1a14", "#e8581c", "#2c5fd6", "#ffc46b"], ocean: ["#04172a", "#0c4f78", "#19b3c4", "#f2b23a", "#bff3ff"],
+  jade: ["#06200f", "#12663a", "#3fcf7a", "#d63f9b", "#f4e27a"], violet: ["#170828", "#4c1a86", "#c04de0", "#2fd1d6", "#ffb3f0"],
+  gold: ["#241604", "#7a4a0c", "#e0a21c", "#c8302a", "#fff0b8"]};
+const KSVG = {};
+function kPaint() {                        // draw the pattern for the chosen colours (only while Kaleidoscope is on)
+  const de = document.documentElement;
+  if (de.getAttribute("data-theme") !== "kaleido") return;
+  const sc = de.getAttribute("data-scheme") || "ember";
+  try { const k = KSVG[sc] || (KSVG[sc] = kSvg(KCOL[sc] || KCOL.ember));
+    de.style.setProperty("--kTile", k.tile); de.style.setProperty("--kBig", k.big); } catch (e) {}
+}
 function setScheme(sc) {
   if (!(sc in SCHEMES)) sc = "ember";
   document.documentElement.setAttribute("data-scheme", sc);
+  kPaint();
   try { localStorage.setItem("calldesk_scheme", sc); } catch (e) {}
   document.querySelectorAll("#schemeBox .th").forEach(b => b.classList.toggle("on", b.dataset.s === sc));
   if (document.documentElement.getAttribute("data-theme") === "kaleido") { const m = document.querySelector('meta[name="theme-color"]'); if (m) m.setAttribute("content", SCHEMES[sc]); }
@@ -2619,7 +2667,7 @@ function setTheme(t) {
   try { localStorage.setItem("calldesk_theme", t); } catch (e) {}
   const m = document.querySelector('meta[name="theme-color"]'); if (m) m.setAttribute("content", THEMES[t]);
   document.querySelectorAll("#themeBox .th").forEach(b => b.classList.toggle("on", b.dataset.t === t));
-  if (t === "kaleido") { const sc = document.documentElement.getAttribute("data-scheme") || "ember"; if (m) m.setAttribute("content", SCHEMES[sc] || THEMES.kaleido); }
+  if (t === "kaleido") { const sc = document.documentElement.getAttribute("data-scheme") || "ember"; if (m) m.setAttribute("content", SCHEMES[sc] || THEMES.kaleido); try { kPaint(); } catch (e) {} }
   try { if (typeof CH !== "undefined") { CH.sc = {}; if (CH.open && typeof drawCharts === "function") drawCharts(); } } catch (e) {}
 }
 setTheme(document.documentElement.getAttribute("data-theme") || "");
