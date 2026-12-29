@@ -2515,11 +2515,30 @@ async function matchOthers() {
   }
 }
 function matchGo(k, uid) { CLSELS[k] = uid; if (k === CLKIND) { clOpen(uid); return; } tab({callers: "Callers", bettors: "Bettors", poly: "Poly"}[k]); }
+// 12-28 19:11 the owner: "Can you make me a turn off matching toggle?" - one switch for Callers, Bettors and Poly
+// matching (CALLERS_ENABLED / BETTORS_ENABLED / POLY_ENABLED); off also cancels their resting orders
+const MSW = ["CALLERS_ENABLED", "BETTORS_ENABLED", "POLY_ENABLED"];
+function matchOn() { const st = (S && S.settings) || {}; return MSW.some(k => st[k] && st[k].v); }
+async function matchToggle() {
+  if (!S || !S.settings) return;
+  const on = matchOn();
+  if (!on && !confirm("Turn matching back on? Your Callers, Bettors and Poly matches bet real money again.")) return;
+  const ch = {}; for (const k of MSW) if (S.settings[k]) ch[k] = !on;
+  banner("sending", on ? "TURNING MATCHING OFF…" : "TURNING MATCHING ON…");
+  try { const r = await api("/api/settings", {changes: ch});
+    banner(r.status, r.status === "confirmed" ? (on ? "MATCHING OFF" : "MATCHING ON") : "NOT CHANGED",
+      r.status === "confirmed" ? [on ? "No new matched bets - resting match orders are cancelled within seconds" : "Your matches bet again on their next call or bet"] : r.msgs);
+    if (r.status === "confirmed") { const st = await api("/api/state?coin=" + COIN); render(st); fillCallers && fillCallers(); } }
+  catch (e) { if (e.message !== "401") banner("no_answer", "NO CONNECTION to your PC"); }
+}
+function matchSwitch() { const on = matchOn();
+  return `<button class="small ${on ? "green" : "red"}" style="padding:4px 10px" onclick="event.stopPropagation(); matchToggle()">MATCHING: ${on ? "ON" : "OFF"}</button>`; }
 function matchCard() {
   matchOthers();
   const rows = [];
   for (const k of [CLKIND, ...["callers", "bettors", "poly"].filter(x => x !== CLKIND)]) for (const m of (MATCHALL[k] || [])) rows.push([k, m]);
-  if (!rows.length) return "";
+  if (!rows.length) return (S && S.settings && MSW.some(k => S.settings[k])) ? `<div class="card ccard mcard"><div class="clhd"><b>Matching</b><span class="sp"></span>${matchSwitch()}</div></div>` : "";
+  const isOn = matchOn();
   const line = ([k, m]) => {
     const o = m.open || (m.now ? {side: m.now.side} : null);
     return `<div class="mline" data-k="${k}" data-u="${clEsc(m.user_id)}" onclick="matchGo(this.dataset.k, this.dataset.u)">
@@ -2527,12 +2546,13 @@ function matchCard() {
       ${k !== CLKIND ? `<span class="ktag">${KLAB[k]}</span>` : ""}<span class="sp"></span>
       <span class="dim">$${m.stake}</span>
       ${m.bets ? `<span>${m.won}-${m.bets - m.won}</span><b class="${m.pnl >= 0 ? "pos" : "neg"}">${money(m.pnl)}</b>` : `<span class="dim">no bets yet</span>`}<span class="chev">›</span></div>
-      <div class="msub">${!m.listed ? `<span class="neg">Paused - off the list</span>` : o ? `<span class="pos">In this window: ${o.side === "YES" ? "UP" : "DOWN"}${o.n ? " " + o.n + (o.entry ? " at " + Math.round(o.entry * 100) + "¢" : "") : ""}${o.state === "resting" ? " (resting)" : ""}</span>` : `<span class="dim">Waiting for their next ${k === "callers" ? "call" : "bet"}</span>`}
+      <div class="msub">${!isOn ? `<span class="neg">Paused - matching is OFF</span>` : !m.listed ? `<span class="neg">Paused - off the list</span>` : o ? `<span class="pos">In this window: ${o.side === "YES" ? "UP" : "DOWN"}${o.n ? " " + o.n + (o.entry ? " at " + Math.round(o.entry * 100) + "¢" : "") : ""}${o.state === "resting" ? " (resting)" : ""}</span>` : `<span class="dim">Waiting for their next ${k === "callers" ? "call" : "bet"}</span>`}
         ${m.today_n ? ` · <span class="dim">today</span> <span class="${m.today >= 0 ? "pos" : "neg"}">${money(m.today)}</span>` : ""}</div>`; };
   const tot = rows.reduce((t, [k, m]) => t + (m.pnl || 0), 0), tod = rows.reduce((t, [k, m]) => t + (m.today || 0), 0);
   return `<div class="card ccard mcard"><div class="clhd"><b>✓ You're matching ${rows.length}</b><span class="sp"></span>
     <span class="dim" style="font-size:12px">today</span>&nbsp;<b class="${tod >= 0 ? "pos" : "neg"}">${money(tod)}</b>&nbsp;
-    <span class="dim" style="font-size:12px">· recent</span>&nbsp;<b class="${tot >= 0 ? "pos" : "neg"}">${money(tot)}</b></div>${rows.map(line).join("")}</div>`;
+    <span class="dim" style="font-size:12px">· recent</span>&nbsp;<b class="${tot >= 0 ? "pos" : "neg"}">${money(tot)}</b></div>
+    <div class="row" style="margin:6px 0 2px">${matchSwitch()}</div>${rows.map(line).join("")}</div>`;
 }
 // 12-25 22:22 the owner's video: typed Stake/Double Down values were wiped by the 3 s refresh as soon as the
 // keyboard closed, so the checkbox then went out with no stake and was refused. Unsaved values now live here
