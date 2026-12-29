@@ -720,6 +720,9 @@
   .clhd { display:flex; align-items:center; gap:4px; min-width:0; }
   .clhd .cname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
   .clhd .sp { flex:1; }
+  .schbars { display:grid; grid-template-columns:repeat(24, 1fr); gap:2px; align-items:end; height:32px; }
+  .schb { display:block; background:#2ee6a0; border-radius:2px 2px 0 0; }
+  .schax { display:flex; justify-content:space-between; font-size:10px; margin:2px 0 4px; }
   .l5 { display:flex; align-items:center; gap:4px; margin-top:5px; font-size:12px; flex-wrap:wrap; }
   .l5 .dim { margin-right:2px; } .l5b { padding:2px 6px; border-radius:7px; font-weight:800; font-size:11px; letter-spacing:.3px; }
   .l5b.w { background:rgba(46,230,160,.16); color:#2ee6a0; } .l5b.l { background:rgba(255,77,94,.15); color:#ff4d5e; }
@@ -2766,6 +2769,16 @@ function renderCallers(v, force) {
         ${statRow(v.days + "d", {k: c.k, n: c.n, acc: c.acc, odds: c.odds, edge: c.edge})}${statRow("24h", c.d1)}</div>
       ${last5(c)}${nowTxt(c)}
     </div>`; };
+  // 12-28 23:51 the owner: their "Typical Schedule" - regular hours, around the clock, or sporadic (23:52)
+  function schedCard(c) { const S_ = c.sched;
+    if (!S_) return `<div class="card ccard"><b>Typical Schedule</b><div class="dim" style="font-size:13px">Not enough ${W.calls} yet to tell</div></div>`;
+    const mx = Math.max(...S_.hours, 1);
+    const bars = S_.hours.map((x, h) => `<span class="schb" style="height:${4 + Math.round(26 * x / mx)}px; opacity:${x ? 1 : .18}" title="${(h % 12 || 12) + (h < 12 ? "a" : "p")}: ${x}"></span>`).join("");
+    const tag = S_.kind === "24/7" ? "24/7" : S_.kind === "regular" ? "REGULAR" : "SPORADIC";
+    return `<div class="card ccard"><div class="clhd"><b>Typical Schedule</b><span class="sp"></span><span class="hstag">${tag}</span></div>
+      <div style="font-size:14px; margin:3px 0 6px">${clEsc(S_.text)}</div>
+      <div class="schbars">${bars}</div><div class="schax dim"><span>12a</span><span>6a</span><span>12p</span><span>6p</span><span>12a</span></div>
+      <div class="dim" style="font-size:12px">${S_.windows} windows over ${S_.days} of the last 7 days · busiest hour ${(S_.peak % 12 || 12) + (S_.peak < 12 ? " AM" : " PM")} CT</div></div>`; }
   // 12-28 21:47 the owner: "add to bettors and callers their last 5 bets and whether or not they won" - newest first
   function last5(c) { const L = c.last5 || []; if (!L.length) return "";
     return `<div class="l5"><span class="dim">Last ${L.length}</span>${L.map(([sd, w, o]) =>
@@ -2823,6 +2836,7 @@ function renderCallers(v, force) {
         <div style="font-size:13px"><b>Last ${v.days} days:</b> ${c.k} of ${c.n} ${W.calls} ${BW ? "won" : "right"} (${c.acc}%)${edgeTxt(c.edge, c.odds)}</div>
         <div style="font-size:13px"><b>Last 24 hours:</b> ${c.d1 ? `${c.d1.k} of ${c.d1.n} ${BW ? "won" : "right"} (${c.d1.acc}%)${edgeTxt(c.d1.edge, c.d1.odds)}` : "no calls"}</div>
         <div class="dim" style="font-size:13px">${BW ? "Bets" : "Calls"} UP ${c.ups} times, DOWN ${c.n - c.ups} times${c.verified ? " · verified (over " + v.verified_calls + " " + W.calls + ")" : ""}${BW ? ". Cost = the ask of their side when their position showed - what copying them costs." : ""}</div></div>
+      ${schedCard(c)}
       <div class="card ccard"><b>Match ${W.One}</b>
         <div class="mrow"><label><input type="checkbox" id="mOn" ${m.on ? "checked" : ""} ${v.owner ? "" : "disabled"} onchange="saveMatch(true)">Match this ${W.one}</label></div>
         <div class="mrow"><span class="dim" style="width:150px">Stake $ per ${W.call}</span><input id="mSt" inputmode="decimal" value="${clEsc(stV)}" placeholder="10" oninput="clDraft('stake', this.value)"></div>
