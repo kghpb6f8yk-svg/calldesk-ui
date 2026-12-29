@@ -2642,7 +2642,7 @@ function matchCard() {
   const line = ([k, m]) => {
     const o = m.open || (m.now ? {side: m.now.side} : null);
     return `<div class="mline" data-k="${k}" data-u="${clEsc(m.user_id)}" onclick="matchGo(this.dataset.k, this.dataset.u)">
-      <span class="adot ${m.listed ? "on" : "off"}"></span><b class="cname">${clEsc(m.user)}</b>
+      <span class="adot ${(m.active ?? m.listed) ? "on" : "off"}" title="${m.active ? "Active in the last hour" : "Not active in the last hour"}"></span><b class="cname">${clEsc(m.user)}</b>
       ${k !== CLKIND ? `<span class="ktag">${KLAB[k]}</span>` : ""}<span class="sp"></span>
       <span class="dim">$${m.stake}</span>
       ${m.bets ? `<span>${m.won}-${m.bets - m.won}</span><b class="${m.pnl >= 0 ? "pos" : "neg"}">${money(m.pnl)}</b>` : `<span class="dim">no bets yet</span>`}<span class="chev">›</span></div>
