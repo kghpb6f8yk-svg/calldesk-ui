@@ -328,6 +328,11 @@
   .hssum .c { text-align:right; font-variant-numeric:tabular-nums; } .hssum .tot { font-weight:800; font-size:15px; border-top:1px solid rgba(255,255,255,.15); padding-top:3px; }
   #hsSpan button.on { outline:2px solid currentColor; }
   #tabs button.setrow svg { width:15px !important; height:15px !important; display:block !important; margin:0 !important; }
+  /* 12-28 19:54 the owner: "the bubbles are now different sizes can we make it all even? ... instead of it saying settings,
+     just show the settings icon" - the second row's buttons take the first row's height (--tbH, measured), same letters */
+  #tabs .trow2 button.setrow { height:var(--tbH, auto); font-size:12px !important; letter-spacing:.6px !important; }
+  #tabs #tbSet { flex:0 0 52px !important; } #tabs #tbSet span { display:none; }
+  #tabs #tbSet svg { width:19px !important; height:19px !important; }
   @media (max-height: 760px) {            /* shorter phones: the same tiles, a little tighter */
     .bk { padding:3px 8px; } .bk b { font-size:17px; } .book { margin-top:4px; }
     #ring { width:26px; height:26px; } .big { font-size:22px; } .side button { padding:9px 8px; } }
@@ -1109,6 +1114,8 @@ function tab(t) {
 }
 let HLAT = null, HLANIM = null;
 function moveHL(instant) {                                   // the glass droplet moves to the chosen button
+  { const b1 = document.querySelector("#tabs .trow button"); if (b1 && b1.offsetHeight)   // 12-28: both rows the same height
+      document.documentElement.style.setProperty("--tbH", b1.offsetHeight + "px"); }
   const tb = $("tabs"), b = $("tb" + TAB), h = $("hl"), r = tb.getBoundingClientRect(), q = b.getBoundingClientRect();
   if (!q.width) return;
   const to = {x: q.left - r.left - tb.clientLeft, y: q.top - r.top - tb.clientTop, w: q.width, h: q.height};
