@@ -2546,7 +2546,7 @@ function matchCard() {
       ${k !== CLKIND ? `<span class="ktag">${KLAB[k]}</span>` : ""}<span class="sp"></span>
       <span class="dim">$${m.stake}</span>
       ${m.bets ? `<span>${m.won}-${m.bets - m.won}</span><b class="${m.pnl >= 0 ? "pos" : "neg"}">${money(m.pnl)}</b>` : `<span class="dim">no bets yet</span>`}<span class="chev">›</span></div>
-      <div class="msub">${!isOn ? `<span class="neg">Paused - matching is OFF</span>` : !m.listed ? `<span class="neg">Paused - off the list</span>` : o ? `<span class="pos">In this window: ${o.side === "YES" ? "UP" : "DOWN"}${o.n ? " " + o.n + (o.entry ? " at " + Math.round(o.entry * 100) + "¢" : "") : ""}${o.state === "resting" ? " (resting)" : ""}</span>` : `<span class="dim">Waiting for their next ${k === "callers" ? "call" : "bet"}</span>`}
+      <div class="msub">${!isOn ? `<span class="neg">Paused - matching is OFF</span>` : !m.listed ? `<span class="neg">Paused - off the list</span>` : o ? `<span class="pos">In this window: ${o.side === "YES" ? "UP" : "DOWN"}${o.n ? " " + o.n + (o.entry ? " at " + Math.round(o.entry * 100) + "¢" : "") : ""}${o.state === "resting" ? " (resting)" : o.state === "sold" ? " - sold" : ""}</span>` : `<span class="dim">Waiting for their next ${k === "callers" ? "call" : "bet"}</span>`}
         ${m.today_n ? ` · <span class="dim">today</span> <span class="${m.today >= 0 ? "pos" : "neg"}">${money(m.today)}</span>` : ""}</div>`; };
   const tot = rows.reduce((t, [k, m]) => t + (m.pnl || 0), 0), tod = rows.reduce((t, [k, m]) => t + (m.today || 0), 0);
   return `<div class="card ccard mcard"><div class="clhd"><b>✓ You're matching ${rows.length}</b><span class="sp"></span>
