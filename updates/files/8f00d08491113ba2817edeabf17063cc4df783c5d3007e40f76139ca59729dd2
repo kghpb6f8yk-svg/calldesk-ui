@@ -1,0 +1,2705 @@
+"""Callers - who calls the BTC 15-minute windows in Kalshi's live chat, and how often they are right.
+
+12-25 21:21 the owner: "Add "Callers" to the app. The bot will track callers and their accuracy in calling.
+It needs to know the difference between a call and random junk. Callers with more than a 67% accuracy will be
+listed in the app. Callers with more than 50 calls that have 67%+ accuracy will have a "verified" checkmark ...
+All callers listed will have a "Match Caller" box that will allow bets to be placed immediately as the bot
+reads the call (Not to exceed 70 cents per contract, can adjust this limitation in settings). If matching a
+caller you'll have the option to put in how much money you'd like to stake per call, as well as a double down
+option that will allow you to buy at a cheaper price if it arrives (stake the same amount as you did on the
+call, but on the Double Down you can put something like ".30" which will place a resting order at that price)."
+
+How it reads the chat
+  Kalshi's chat runs on Stream (getstream.io). The BTC 15-minute room is the public livestream channel
+  kxbtc15m_<ET date>, and it can be read WITHOUT signing in: anonymous connection, Kalshi's public client key
+  (the one their website ships to every visitor - config CALLERS_STREAM_KEY can replace it). Tested 12-25:
+  the live push brings each message ~1.5 s after it is posted; if the push drops, a REST poll every 1.5 s
+  takes over until it is back. This never uses the owner's Kalshi sign-in and never posts anything.
+
+What counts as a call (classify())
+  A short message (80 characters at most) that names ONE direction - up/down (also "pump/dump", arrows) in
+  up to 10 words; green/red, bull/bear, long/short, over/under only when that is nearly the whole message.
+  Junk is thrown out: questions, links, @mentions, past tense and reactions ("went down", "should have held
+  up", "cashed", "scam"), negations ("not up"), state descriptions ("it's up", "still down"), money talk
+  ("down $50", "up 200"), and phrases where up/down isn't a direction ("what's up", "calm down", "down bad").
+
+How a call is scored
+  A call belongs to the window it was posted in, and counts only with at least 3 minutes left (posted in the
+  first 12:00 - CALLERS_CALL_MAX_SECS) - later lines are mostly reactions to a window already decided. Only a
+  caller's FIRST call in a window counts, so flip-flopping or spamming both sides can't pad the record.
+  Each call is checked against Kalshi's result. Accuracy is over the last 7 days (CALLERS_DAYS).
+  Listed: 67%+ (CALLERS_LIST_ACC) over at least 20 calls (CALLERS_MIN_CALLS - without a floor, anyone with
+  one lucky call would be 100%). Verified: listed with more than 50 calls (CALLERS_VERIFIED_CALLS).
+  Activity (12-25 22:03 the owner: "a green glowing dot next to the callers name if they've been active
+  within the past hour. Red dot if they haven't been active. Callers not active for more than a week will
+  still be listed but dropped down to an "inactive" list"): active = posted anything in the chat (not only
+  a call) in the last hour (CALLERS_ACTIVE_SECS). Inactive = nothing for over 7 days (CALLERS_INACTIVE_DAYS);
+  an inactive caller is judged on their last 7 days of calls before they went quiet, and calls are kept
+  30 days (CALLERS_KEEP_DAYS) so they can be.
+  Each call also records the market's price for the called side at that moment ("odds"), so the app can show
+  whether a caller beats the market or only calls the favourite.
+
+Match Caller (REAL MONEY)
+  When a matched caller's first call of a window comes in (with 3+ minutes left - CALLERS_MATCH_MAX_SECS),
+  the bot buys that side at once for the stake, never above CALLERS_MAX_PRICE (70c) a contract - an
+  immediate-or-cancel order, so nothing is left resting at a worse price. If a Double Down price is set and
+  is below what was paid, a resting order for the same stake goes in at that price; it is cancelled at the
+  close if it never fills. A caller who drops off the list is not matched (the setting is kept and resumes
+  if they come back). Skipped: CALLERS_ENABLED off, balance under MIN_BALANCE, the account holding the other
+  side of that window (Kalshi would net it against another bot's position), or the caller already matched
+  this window.
+
+Files: callers_calls.csv (every scored call), callers_bets.csv (every matched bet), callers_match.json (the
+app's Match Caller settings), callers_status.json (what the app shows), callers_state.json, callers_console.log.
+"""
+import asyncio
+import collections
+import csv
+import json
+import math
+import os
+import sys
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timedelta, timezone
+
+try:
+    import kalshi_trade as kt
+except Exception:                       # the self-test runs without the trading module
+    kt = None
+
+CONSOLE = "callers_console.log"
+LOCK = "callers.lock"
+CALLS = "callers_calls.csv"
+BETS = "callers_bets.csv"
+STATUS = "callers_status.json"
+MATCH = "callers_match.json"
+STATE = "callers_state.json"
+STATE_BAK = "callers_state.bak.json"
+PAPER = "callers_paper.json"            # 12-27: paper trading per caller - the settings (budget, stake, DD, rest, started)
+PAPER_BETS = "callers_paper_bets.csv"   # every paper bet, and every call it skipped (n 0, note says why)
+CALL_COLS = ["close", "user_id", "user", "side", "secs", "ok", "odds", "text", "msg_id"]
+BET_COLS = ["at", "close", "ticker", "user_id", "user", "side", "n", "entry", "cost", "dd_price", "dd_n", "dd_cost",
+            "result", "payout", "pnl", "note"]
+PAPER_COLS = ["at", "close", "ticker", "user_id", "user", "side", "secs", "n", "entry", "cost", "how", "dd_price", "dd_n",
+              "dd_cost", "result", "payout", "pnl", "note"]
+PERIOD = 900
+SERIES = "KXBTC15M"
+STREAM_KEY = "2urravkby52v"
+STREAM_HOST = "chat.stream-io-api.com"
+KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
+DEF = {"CALLERS_ENABLED": True, "CALLERS_MAX_PRICE": 0.70, "CALLERS_LIST_ACC": 0.67, "CALLERS_MIN_CALLS": 20,
+       "CALLERS_VERIFIED_CALLS": 50, "CALLERS_DAYS": 7, "CALLERS_CALL_MAX_SECS": 720,
+       "CALLERS_MATCH_MAX_SECS": 720, "CALLERS_MAX_STAKE": 500, "MIN_BALANCE": 0.0,
+       "CALLERS_KEEP_DAYS": 30, "CALLERS_ACTIVE_SECS": 3600, "CALLERS_INACTIVE_DAYS": 7,
+       # 12-27 Bettors: listed by edge (win rate minus the ask when their position showed), 20+ bets
+       "BETTORS_ENABLED": True, "BETTORS_LIST_EDGE": 3.0, "BETTORS_MIN_BETS": 20,
+       "POLY_ENABLED": True}      # 12-28 Polymarket bettors (listed with the Bettors bar)
+FILES = {"callers": {"match": MATCH, "paper": PAPER},
+         "bettors": {"match": "bettors_match.json", "paper": "bettors_paper.json"},
+         "poly": {"match": "poly_match.json", "paper": "poly_paper.json"}}
+
+
+# ---------------------------------------------------------------- call or junk
+_W = r"[a-z0-9'’]+"
+UP_CORE = r"up+|ups|upward|pump|pumping|pumpin|moon|mooning|higher"
+DN_CORE = r"down+|downs|downward|dump|dumping|dumpin|lower|tank|tanking"
+UP_SOFT = r"green|bull|bullish|long|longs|over"
+DN_SOFT = r"red|bear|bearish|short|shorts|under"
+UP_EMO = "📈⬆🔼🟢🚀☝👆"
+DN_EMO = "📉⬇🔽🔴👇"
+JUNK_WORDS = (r"went|was|were|had|should|shoulda|would|woulda|could|coulda|lost|lose|losing|won|win|winning|sold|sell|"
+              r"selling|sells|ate|cooked|scam|scammed|rigged|cheat|cheated|cheating|why|wtf|if|not|dont|don't|don’t|"
+              r"never|lol|lmao|lmfao|cashed|cash|cashing|slid|already|been|stayed|closed|hit|hits|ended|finished|"
+              r"who|what|whats|what's|when|how|bro\?|imagine|hope|hoping|pray|praying|please|pls|plz|wish|"
+              r"told|called|said|say|says|yesterday|last")
+STATE_RX = re.compile(r"\b(it'?s|it’s|its|is|are|was|still|stays?|staying)\s+(" + UP_CORE + "|" + DN_CORE + "|" +
+                      UP_SOFT + "|" + DN_SOFT + r")\b", re.I)
+NOT_UP = re.compile(r"\b(what'?s|whats|wake|wakes|woke|pull|set|give|gave|shut|hurry|catch|speed|show|pick|blow|blew|"
+                    r"blown|end|ends|mess|messed|screw|screwed|fed|line|hang|sign|signed|cheer|follow|back|step|"
+                    r"link|load|loaded|add|look|beat|tear|man|fired|hype|hyped|lit|grow|growing|stand|stood|sit|"
+                    r"open|opened|run|ran|light|warm|warming|heat|heated|bring|brought|make|made|keep|kept|lock|"
+                    r"locked|turn|turnt|split|gear|geared|team|teamed|tie|tied|sum|summed|eat|meet|rack|racked|"
+                    r"double|doubled|level|leveled|stock|stocked|backed|pay|paid|throw|threw|jack|jacked|"
+                    r"wrap|wrapped|cleaned|clean|fill|filled|size|sized|ramp|ramped)\s+up\b|\bup\s+(to|\$|\d)|"
+                    r"\bup\s+(and|n)\s+down\b|\bupdate|\bupset|\b(game|it'?s|it’s|its|all|start|starting|done|so|pass|passed|took|move|moving)\s+over\b|"
+                    r"\bover\s+(it|here|there|and|now|with|\d|\$)", re.I)
+NOT_DN = re.compile(r"\b(calm|slow|let|count|shut|break|broke|sit|settle|cool|lay|laid|knock|knocked|marked|write|"
+                    r"wrote|tone|wind|wound|back|backed|bring|brought|go\s+back|step|stepped|turned|turn|put|"
+                    r"cut|track|tracked|hunt|hunted|melt|melted|burn|burned|burnt|wash|washed|water|watered|"
+                    r"die|died|dying|chill|chilled|simmer|look|looked|kneel|bow|lie|thumbs|upside|top|touch)\s+down\b|"
+                    r"\bdown\s+(bad|\$|\d|to|for|with|here|there|horrendous|astronomical|tremendous|so|like|"
+                    r"crazy|alot|a\s+lot|big|huge|money|my|on\s+my)\b|\b(in\s+the|seeing|see)\s+red\b|"
+                    r"\bred\s+(flag|flags|candle|day|days)\b|\bshort\s+(on|of|term|squeeze|people)\b", re.I)
+
+
+def _count(rx, s):
+    return len(re.findall(rx, s, re.I))
+
+
+def classify(text):
+    """"YES" (an UP call), "NO" (a DOWN call), or None (not a call)."""
+    if not isinstance(text, str):
+        return None
+    s = text.strip()
+    if not s or len(s) > 80:
+        return None
+    low = s.lower()
+    if "?" in s or "@" in s or "http" in low or "www." in low or ".com" in low:
+        return None
+    if re.search(r"\b(" + JUNK_WORDS + r")\b", low):
+        return None
+    if STATE_RX.search(low):
+        return None
+    words = re.findall(_W, low)
+    nwords = len(words)
+    if nwords > 10:
+        return None
+    clean_up = NOT_UP.sub(" ", low)
+    clean_dn = NOT_DN.sub(" ", low)
+    up = _count(r"\b(" + UP_CORE + r")\b", clean_up) + sum(low.count(e) for e in UP_EMO)
+    dn = _count(r"\b(" + DN_CORE + r")\b", clean_dn) + sum(low.count(e) for e in DN_EMO)
+    if nwords <= 3:                     # the soft words only when they ARE the message ("GREEN", "red 🔥", "over")
+        up += _count(r"\b(" + UP_SOFT + r")\b", clean_up)
+        dn += _count(r"\b(" + DN_SOFT + r")\b", clean_dn)
+    if up and not dn:
+        return "YES"
+    if dn and not up:
+        return "NO"
+    return None
+
+
+# ---------------------------------------------------------------- windows and tickers
+def window_of(ts):
+    """(close, secs into the window) for a time stamp."""
+    close = int(math.floor(ts / PERIOD) * PERIOD + PERIOD)
+    return close, ts - (close - PERIOD)
+
+
+def _et(ts):
+    if kt is not None and hasattr(kt, "ET"):
+        return datetime.fromtimestamp(ts, timezone.utc).astimezone(kt.ET)
+    # fallback for the self-test: US Eastern by the 2007 rules
+    d = datetime.fromtimestamp(ts, timezone.utc)
+    y = d.year
+    mar = datetime(y, 3, 8, 7, tzinfo=timezone.utc)
+    mar += timedelta(days=(6 - mar.weekday()) % 7)
+    nov = datetime(y, 11, 1, 6, tzinfo=timezone.utc)
+    nov += timedelta(days=(6 - nov.weekday()) % 7)
+    off = -4 if mar <= d < nov else -5
+    return d.astimezone(timezone(timedelta(hours=off)))
+
+
+def ticker_of(close):
+    e = _et(close)
+    return "%s-%s-%s" % (SERIES, e.strftime("%y%b%d%H%M").upper(), e.strftime("%M"))
+
+
+def channel_of(ts):
+    return "kxbtc15m_" + _et(ts).strftime("%Y%m%d")
+
+
+def parse_ts(s):
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def num(v):
+    try:
+        x = float(v)
+        return x if x > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def write_atomic(path, text, tries=8):
+    """Writes text to path through a .tmp file. Windows refuses the swap while another program (the app)
+    has the file open - "Access is denied" - so it retries for ~2 s instead of giving up (12-26)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    for i in range(tries):
+        try:
+            os.replace(tmp, path)
+            return True
+        except PermissionError:
+            time.sleep(0.25)
+    return False
+
+
+def fee(n, p):
+    return math.ceil(0.07 * n * p * (1 - p) * 100 - 1e-9) / 100.0
+
+
+def wilson_low(k, n, z=1.96):
+    if n <= 0:
+        return 0.0
+    p = k / n
+    return (p + z * z / (2 * n) - z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / (1 + z * z / n)
+
+
+# ---------------------------------------------------------------- the network (anonymous, read-only)
+def http_json(url, body=None, timeout=15):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method="POST" if body is not None else "GET",
+                                 headers={"Content-Type": "application/json", "stream-auth-type": "anonymous",
+                                          "User-Agent": "callers/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode() or "{}")
+        except Exception:
+            return e.code, {}
+
+
+class Callers:
+    def __init__(self, pk=None, here=None, say=print, clock=time.time, net=http_json, trade=None):
+        self.pk = pk
+        self.here = here or os.path.dirname(os.path.abspath(__file__))
+        self.say = say
+        self.clock = clock
+        self.net = net
+        self.tr = trade or KalshiTrade(pk)
+        self.lock = threading.RLock()
+        self.calls = {}          # user_id -> [[close, side, ok, odds], ...] (settled, last CALLERS_DAYS)
+        self.names = {}          # user_id -> latest display name
+        self.seen_at = {}        # user_id -> newest message of ANY kind (activity dot)
+        self.pending = {}        # close -> {user_id: {side, secs, odds, text, msg_id, name}}
+        self.seen = {}           # msg_id -> ts (dedupe live push / poll / backfill)
+        self.bets = []           # matched bets not settled yet
+        self.tried = set()       # (user_id, close) a match was already tried for
+        self.recent_bets = []    # settled, newest last
+        self.feed = []           # recent calls (all), newest last
+        self.mid = {}            # ticker -> (yes mid, at)
+        self.ws_alive = False
+        self.ws_at = 0.0         # last event from the push
+        self.last_msg = 0.0      # created_at of the newest message read
+        self.lag = []            # seconds from posted to read
+        self.msgs = 0
+        self.backfill = {"state": "waiting"}
+        self.list_cache = (0.0, [])
+        self.paper_open = []     # 12-27: paper bets of windows not settled yet
+        self.paper_rows = []     # settled paper bets and skips (from callers_paper_bets.csv), oldest first
+        self.started = clock()
+        self.load()
+
+    # -- what kind of record (12-27: Bettors - class Bettors below - reads the same chat for people's positions)
+    KIND = "callers"
+    F_CALLS, F_BETS, F_STATUS, F_MATCH = CALLS, BETS, STATUS, MATCH
+    F_STATE, F_STATE_BAK, F_PAPER, F_PAPER_BETS = STATE, STATE_BAK, PAPER, PAPER_BETS
+    F_ODDS_FIX = "callers_odds_fix.json"
+
+    def extract(self, m, ts):
+        """The side a chat message calls, or None."""
+        return classify(m.get("text") or "")
+
+    def label(self, m):
+        return (m.get("text") or "")[:80]
+
+    def enabled(self, c):
+        return bool(c["CALLERS_ENABLED"])
+
+    def qualifies(self, s, c):
+        return s["n"] >= c["CALLERS_MIN_CALLS"] and s["acc"] >= c["CALLERS_LIST_ACC"] - 1e-9
+
+    def rank(self, s):
+        return (-s["acc"], -s["n"])
+
+    # -- files
+    def p(self, name):
+        return os.path.join(self.here, name)
+
+    def cfg(self):
+        try:
+            with open(self.p("config.json")) as f:
+                c = json.load(f)
+        except Exception:
+            c = {}
+        out = dict(DEF)
+        out.update({k: c[k] for k in c if k in DEF})
+        return out
+
+    def matches(self):
+        try:
+            with open(self.p(self.F_MATCH)) as f:
+                m = json.load(f)
+            return m if isinstance(m, dict) else {}
+        except Exception:
+            return {}
+
+    def apply_odds_fix(self):
+        """callers_odds_fix.json {msg_id: ask}: re-prices calls already in callers_calls.csv (12-26: history
+        re-scored at the real ask from the PC's second-by-second order book). Applied once, then renamed."""
+        fp = self.p(self.F_ODDS_FIX)
+        if not os.path.exists(fp) or not os.path.exists(self.p(self.F_CALLS)):
+            return 0
+        try:
+            with open(fp) as f:
+                fix = json.load(f)
+            with open(self.p(self.F_CALLS), newline="", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+            n = 0
+            for r in rows:
+                v = fix.get(r.get("msg_id"))
+                if v is not None:
+                    r["odds"] = v
+                    n += 1
+                elif r.get("odds") not in (None, ""):
+                    r["odds"] = ""                       # a candle price we couldn't check: drop it, not guess
+            tmp = self.p(self.F_CALLS) + ".tmp"
+            with open(tmp, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=CALL_COLS, extrasaction="ignore")
+                w.writeheader()
+                for r in rows:
+                    w.writerow(r)
+            os.replace(self.p(self.F_CALLS), self.p(self.F_CALLS) + ".before_fix")
+            os.replace(tmp, self.p(self.F_CALLS))
+            os.replace(fp, fp + ".applied")
+            self.say("  callers: %d calls re-priced at the real ask (callers_odds_fix.json)" % n)
+            return n
+        except Exception as e:
+            self.say("  callers: odds fix failed (%s) - left as it was" % str(e)[:120])
+            return 0
+
+    def load(self):
+        self.apply_odds_fix()
+        c = self.cfg()
+        cut = self.clock() - c["CALLERS_KEEP_DAYS"] * 86400
+        try:
+            with open(self.p(self.F_CALLS), newline="", encoding="utf-8") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        close = int(r["close"])
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                    if close < cut:
+                        continue
+                    odds = float(r["odds"]) if r.get("odds") not in (None, "") else None
+                    self.calls.setdefault(r["user_id"], []).append([close, r["side"], r["ok"] == "1", odds])
+                    self.names[r["user_id"]] = r["user"]
+                    if r.get("msg_id"):
+                        self.seen[r["msg_id"]] = close
+        except FileNotFoundError:
+            pass
+        cut2 = self.clock() - 120 * 86400
+        try:
+            with open(self.p(self.F_PAPER_BETS), newline="", encoding="utf-8") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        if int(r["close"]) >= cut2:
+                            self.paper_rows.append(r)
+                    except (TypeError, ValueError, KeyError):
+                        pass
+        except FileNotFoundError:
+            pass
+        st = None
+        for name in (self.F_STATE, self.F_STATE_BAK):              # 12-26: a broken state file falls back to the backup
+            try:
+                with open(self.p(name), encoding="utf-8") as f:
+                    st = json.load(f)
+                if name == self.F_STATE_BAK:
+                    self.say("  callers: %s unreadable - started from the backup" % self.F_STATE)
+                break
+            except Exception:
+                st = None
+        try:
+            st = st or {}
+            self.bets = st.get("bets") or []
+            self.tried = {(b["user_id"], b["close"]) for b in self.bets}
+            self.recent_bets = st.get("recent_bets") or []
+            self.paper_open = st.get("paper_open") or []
+            self.backfill = st.get("backfill") or {"state": "waiting"}
+            self.pending = {int(k): v for k, v in (st.get("pending") or {}).items()}
+            self.seen_at = {k: float(v) for k, v in (st.get("seen_at") or {}).items()}
+            for v in self.pending.values():
+                for u in v.values():
+                    if u.get("msg_id"):
+                        self.seen[u["msg_id"]] = 1
+        except Exception:
+            pass
+
+    def save(self):
+        """12-26: the state is turned into text while holding the lock (the live reader can't change it
+        half-way - "dictionary changed size during iteration"), the swap is retried, a copy of the last good
+        one is kept (callers_state.bak.json), and a failure is said, not skipped."""
+        try:
+            with self.lock:
+                text = json.dumps({"bets": self.bets, "recent_bets": self.recent_bets[-200:],
+                                   "paper_open": self.paper_open,
+                                   "backfill": self.backfill,
+                                   "pending": {str(k): v for k, v in list(self.pending.items())},
+                                   "seen_at": {k: round(v, 1) for k, v in list(self.seen_at.items())
+                                               if k in self.calls}})
+            if write_atomic(self.p(self.F_STATE), text):
+                if time.time() - getattr(self, "_bak_at", 0) > 300:
+                    self._bak_at = time.time()
+                    write_atomic(self.p(self.F_STATE_BAK), text)
+            else:
+                self.say("  callers: couldn't save %s (Windows kept it locked) - will try again" % self.F_STATE)
+        except Exception as e:
+            self.say("  callers: save failed (%s)" % str(e)[:120])
+
+    def append(self, path, cols, rows):
+        if not rows:
+            return
+        new = not os.path.exists(self.p(path))
+        try:
+            with open(self.p(path), "a", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+                if new:
+                    w.writeheader()
+                for r in rows:
+                    w.writerow(r)
+        except OSError as e:
+            self.say("  callers: can't write %s (%s)" % (path, e))
+
+    # -- reading one message
+    def on_message(self, m, live=True, src="ws"):
+        """One chat message (Stream's dict). Returns the side if it was a counted call, else None."""
+        mid_ = m.get("id")
+        if not mid_ or mid_ in self.seen:
+            return None
+        ts = parse_ts(m.get("created_at"))
+        if ts is None:
+            return None
+        self.seen[mid_] = ts
+        if live:
+            self.msgs += 1
+            self.last_msg = max(self.last_msg, ts)
+            lag = self.clock() - ts
+            if src == "ws" and -5 < lag < 120:          # the push only - a poll's first page is a backlog
+                self.lag = (self.lag + [lag])[-200:]
+        if m.get("type") not in (None, "regular", "reply") or m.get("deleted_at") or m.get("shadowed"):
+            return None
+        u = m.get("user") or {}
+        uid = str(u.get("id") or "")
+        if not uid:
+            return None
+        if ts > self.seen_at.get(uid, 0):
+            self.seen_at[uid] = ts
+        name = str(u.get("name") or uid)[:40]
+        side = self.extract(m, ts)
+        if not side:
+            return None
+        c = self.cfg()
+        close, secs = window_of(ts)
+        if secs > c["CALLERS_CALL_MAX_SECS"]:
+            return None
+        with self.lock:
+            self.names[uid] = name
+            w = self.pending.setdefault(close, {})
+            if uid in w:
+                if ts < w[uid].get("ts", ts):          # the backfill can bring an earlier one later
+                    pass
+                else:
+                    return None
+            odds = self.odds_now(close, side) if live else None
+            w[uid] = {"side": side, "secs": round(secs, 1), "odds": odds, "text": self.label(m),
+                      "msg_id": mid_, "name": name, "ts": ts}
+            if live:
+                self.feed = (self.feed + [{"at": ts, "user_id": uid, "user": name, "side": side,
+                                           "text": self.label(m), "close": close}])[-300:]
+        if live and secs <= c["CALLERS_MATCH_MAX_SECS"]:
+            self.maybe_match(uid, name, close, side, ts)
+            try:
+                self.paper_call(uid, name, close, side, secs, odds)
+            except Exception as e:
+                self.say("  callers: paper bet failed (%s)" % str(e)[:120])
+        return side
+
+    def odds_now(self, close, side):
+        """12-26 00:05: the ASK of the called side - what following the call costs - not the mid. (The first
+        version scored history on 1-minute candle mids that lag the call: eloedge read +10 edge, +1.4 at the
+        real ask.)"""
+        t = ticker_of(close)
+        v = self.mid.get(t)
+        if not v or self.clock() - v[-1] > 10:
+            return None
+        if len(v) == 3:                                   # (yes bid, yes ask, at)
+            return round(v[1] if side == "YES" else 1 - v[0], 3)
+        return round(v[0] if side == "YES" else 1 - v[0], 3)
+
+    # -- the record
+    def stats(self, now=None):
+        """{user_id: {...}} - each caller's last CALLERS_DAYS days of calls: the last 7 days for anyone who has
+        called in them, and for a caller who went quiet, the 7 days before their last call."""
+        now = now or self.clock()
+        c = self.cfg()
+        span = c["CALLERS_DAYS"] * 86400
+        out = {}
+        with self.lock:
+            items = list(self.calls.items())
+        for uid, rs in items:
+            if not rs:
+                continue
+            last = max(r[0] for r in rs)
+            end = now if last >= now - span else last
+            rs = [r for r in rs if end - span <= r[0] <= end]
+            if not rs:
+                continue
+            n = len(rs)
+            k = sum(1 for r in rs if r[2])
+            okod = [r for r in rs if r[3] is not None]
+            if len(okod) < max(3, 0.5 * n):     # not enough priced calls to say anything about the edge
+                okod = []
+            od = [r[3] for r in okod]
+            out[uid] = {"n": n, "k": k, "acc": k / n, "ups": sum(1 for r in rs if r[1] == "YES"),
+                        "odds": (sum(od) / len(od)) if od else None,
+                        "edge": ((sum(1 for r in okod if r[2]) / len(okod)) - sum(od) / len(od)) if od else None,
+                        "low": wilson_low(k, n), "last": last,
+                        "seen": max(self.seen_at.get(uid, 0), last - PERIOD)}
+        return out
+
+    def last_day(self, uid, now=None):
+        """12-25 22:52 the owner: "an edge and accuracy reading for the callers over the past 24 hours" -
+        (calls, right, accuracy, avg market price, edge) over the last 24 hours, or None."""
+        now = now or self.clock()
+        with self.lock:
+            rs = [r for r in self.calls.get(uid, []) if now - 86400 <= r[0] <= now]
+        if not rs:
+            return None
+        n = len(rs)
+        k = sum(1 for r in rs if r[2])
+        od = [r for r in rs if r[3] is not None]
+        if len(od) < max(3, 0.5 * n):          # 22:58: an edge from 1-2 priced calls read +32 next to 66.7% vs 68c
+            od = []
+        odds = sum(r[3] for r in od) / len(od) if od else None
+        edge = (sum(1 for r in od if r[2]) / len(od) - odds) if od else None
+        return {"n": n, "k": k, "acc": round(100 * k / n, 1),
+                "odds": None if odds is None else round(odds * 100, 1),
+                "edge": None if edge is None else round(edge * 100, 1)}
+
+    def listed(self, now=None, fresh=False):
+        now = now or self.clock()
+        if not fresh and now - self.list_cache[0] < 15:
+            return self.list_cache[1]
+        c = self.cfg()
+        out = []
+        for uid, s in self.stats(now).items():
+            if self.qualifies(s, c):
+                s = dict(s, user_id=uid, user=self.names.get(uid, uid),
+                         verified=s["n"] > c["CALLERS_VERIFIED_CALLS"],
+                         active=now - s["seen"] <= c["CALLERS_ACTIVE_SECS"],
+                         inactive=now - s["seen"] > c["CALLERS_INACTIVE_DAYS"] * 86400)
+                out.append(s)
+        out.sort(key=self.rank)
+        self.list_cache = (now, out)
+        return out
+
+    def is_listed(self, uid):
+        return any(s["user_id"] == uid for s in self.listed())
+
+    # -- settling windows
+    def settle(self, now=None):
+        now = now or self.clock()
+        due = [cl for cl in list(self.pending) if now >= cl + 20]
+        for cl in sorted(due):
+            res = self.tr.result(ticker_of(cl))
+            if not res:
+                if now > cl + 3 * 3600:          # never settled? drop it
+                    with self.lock:
+                        self.pending.pop(cl, None)
+                continue
+            yes = res == "yes"
+            rows = []
+            with self.lock:
+                w = self.pending.pop(cl, {})
+                for uid, v in w.items():
+                    ok = (v["side"] == "YES") == yes
+                    self.calls.setdefault(uid, []).append([cl, v["side"], ok, v.get("odds")])
+                    rows.append({"close": cl, "user_id": uid, "user": v.get("name", ""), "side": v["side"],
+                                 "secs": v.get("secs"), "ok": 1 if ok else 0,
+                                 "odds": "" if v.get("odds") is None else v["odds"], "text": v.get("text", ""),
+                                 "msg_id": v.get("msg_id", "")})
+            self.append(self.F_CALLS, CALL_COLS, rows)
+            self.list_cache = (0.0, [])
+        self.settle_bets(now)
+        # trim
+        c = self.cfg()
+        cut = now - c["CALLERS_KEEP_DAYS"] * 86400
+        with self.lock:
+            for uid in list(self.calls):
+                rs = [r for r in self.calls[uid] if r[0] >= cut]
+                if rs:
+                    self.calls[uid] = rs
+                else:
+                    del self.calls[uid]
+            self.tried = {k for k in self.tried if k[1] > now - 3600}
+            if len(self.seen) > 400000:
+                keep = sorted(list(self.seen.items()), key=lambda kv: kv[1])[-200000:]
+                self.seen = dict(keep)
+
+    # -- Match Caller
+    def maybe_match(self, uid, name, close, side, ts):
+        m = self.matches().get(uid)
+        if not isinstance(m, dict) or not m.get("on"):
+            return
+        if (uid, close) in self.tried:
+            return
+        self.tried.add((uid, close))
+        threading.Thread(target=self.match, args=(uid, name, close, side, m), daemon=True,
+                         name="callers-match").start()
+
+    def match(self, uid, name, close, side, m):
+        c = self.cfg()
+        t = ticker_of(close)
+        word = "UP" if side == "YES" else "DOWN"
+        tag = "%s %s %s" % (time.strftime("%H:%M:%S"), name, word)
+        if not self.enabled(c):
+            return self.say("  %s callers: would match %s - CALLERS_ENABLED is off" % (tag, name))
+        if not self.is_listed(uid):
+            return self.say("  %s callers: %s is matched but not on the list now (under %d%% or under %d calls) - skipped"
+                            % (tag, name, round(c["CALLERS_LIST_ACC"] * 100), c["CALLERS_MIN_CALLS"]))
+        with self.lock:
+            if any(b["user_id"] == uid and b["close"] == close for b in self.bets):
+                return
+            self.bets.append({"user_id": uid, "user": name, "close": close, "ticker": t, "side": side,
+                              "n": 0, "entry": 0.0, "cost": 0.0, "dd": None, "state": "buying",
+                              "at": self.clock()})
+            bet = self.bets[-1]
+        try:
+            stake = float(m.get("stake") or 0)
+        except (TypeError, ValueError):
+            stake = 0.0
+        stake = min(stake, float(c["CALLERS_MAX_STAKE"]))
+        cap = float(c["CALLERS_MAX_PRICE"])
+
+        def give_up(why):
+            with self.lock:
+                if bet in self.bets:
+                    self.bets.remove(bet)
+            self.say("  %s callers: match skipped - %s" % (tag, why))
+
+        if stake < 1:
+            return give_up("no stake set")
+        bal = self.tr.balance()
+        if bal is not None and bal - stake < float(c["MIN_BALANCE"]):
+            return give_up("balance $%.2f would go under the $%.2f floor" % (bal, c["MIN_BALANCE"]))
+        held = self.tr.held(t)
+        if held is None:
+            return give_up("can't read the account's position")
+        if (side == "YES" and held < 0) or (side == "NO" and held > 0):
+            return give_up("the account holds the other side of this window")
+        yb, ya = self.tr.book(t)
+        if not (yb and ya and 0 < yb < ya < 1):
+            return give_up("no book")
+        ask = ya if side == "YES" else round(1 - yb, 4)
+        dd = num(m.get("dd"))
+        if ask > cap + 1e-9:
+            # 12-25 22:35 the owner: "If a call is made and I match it, but the price is over .70, we should have
+            # an option to place a resting order at a designated price in case it shows up"
+            rp = num(m.get("rest"))
+            if not rp:
+                return give_up("%s costs %.0fc - over the %.0fc limit" % (word, ask * 100, cap * 100))
+            rp = min(rp, cap)
+            rn = int(stake // rp)
+            while rn > 1 and rn * rp > stake + 1e-9:
+                rn -= 1
+            if rn < 1:
+                return give_up("$%.2f buys no contract at %.0fc" % (stake, rp * 100))
+            oid, xi = self.tr.rest(t, side, rp, rn)
+            if not oid:
+                yb2, ya2 = self.tr.book(t)                 # refused as post-only: the price came down to it
+                ask2 = (ya2 if side == "YES" else round(1 - yb2, 4)) if (yb2 and ya2) else 1.0
+                if ask2 <= rp + 1e-9:
+                    got, _ = self.tr.buy(t, side, rn, rp)
+                    got = int(got or 0)
+                    if got > 0:
+                        cost = round(got * ask2 + fee(got, ask2), 4)
+                        with self.lock:
+                            bet.update({"n": got, "entry": ask2, "cost": cost, "state": "open"})
+                        self.say("  %s callers MATCH: bought %d %s at %.0fc ($%.2f) on %s's call" % (
+                            tag, got, word, ask2 * 100, cost, name))
+                        self.place_dd(bet, t, side, ask2, stake, dd, tag, word)
+                        self.save()
+                        return
+                return give_up("%s costs %.0fc and the resting order at %.0fc was refused" % (word, ask * 100, rp * 100))
+            with self.lock:
+                bet.update({"state": "resting", "entry": rp, "stake": stake, "dd_want": dd,
+                            "rest": {"oid": oid, "xi": xi, "price": rp, "n_want": rn, "n": 0}})
+            self.say("  %s callers: %s costs %.0fc (over %.0fc) - resting %d at %.0fc on %s's call" % (
+                tag, word, ask * 100, cap * 100, rn, rp * 100, name))
+            self.save()
+            return
+        lim = min(cap, round(ask + 0.03, 2))
+        n = int(stake / (lim + 0.02))
+        while n > 1 and n * ask + fee(n, ask) > stake + 1e-9:
+            n -= 1
+        if n < 1:
+            return give_up("$%.2f buys no contract at %.0fc" % (stake, ask * 100))
+        got, px = self.tr.buy(t, side, n, lim)
+        got = int(got or 0)
+        if got <= 0:
+            return give_up("no fill at %.0fc or better" % (lim * 100))
+        entry = px if px else ask
+        cost = round(got * entry + fee(got, entry), 4)
+        with self.lock:
+            bet.update({"n": got, "entry": entry, "cost": cost, "state": "open"})
+        self.say("  %s callers MATCH: bought %d %s at %.0fc ($%.2f) on %s's call" % (
+            tag, got, word, entry * 100, cost, name))
+        self.place_dd(bet, t, side, entry, stake, dd, tag, word)
+        self.save()
+
+    def place_dd(self, bet, t, side, entry, stake, dd, tag, word):
+        if dd and 0.01 <= dd < entry - 1e-9:
+            dn = int(stake // dd)
+            while dn > 1 and dn * dd + fee(dn, dd) > stake + 1e-9:
+                dn -= 1
+            if dn >= 1:
+                oid, xi = self.tr.rest(t, side, dd, dn)
+                if oid:
+                    with self.lock:
+                        bet["dd"] = {"oid": oid, "xi": xi, "price": dd, "n_want": dn, "n": 0}
+                    self.say("  %s callers: Double Down resting %d %s at %.0fc" % (tag, dn, word, dd * 100))
+                else:
+                    self.say("  %s callers: Double Down order refused" % tag)
+
+    def late_join(self, now=None):
+        """12-25 23:04 the owner: "I matched after he had called it. I'd like the matching function to allow us to
+        enter the current window if I check that box and the parameters match" - a caller matched AFTER their call
+        in the window open now is entered at once, while there are still 3+ minutes left (CALLERS_MATCH_MAX_SECS)
+        and the usual limits pass (price, balance, the other side)."""
+        now = now or self.clock()
+        close, secs = window_of(now)
+        if secs > self.cfg()["CALLERS_MATCH_MAX_SECS"]:
+            return
+        mt = self.matches()
+        with self.lock:
+            w = dict(self.pending.get(close) or {})
+        for uid, v in w.items():
+            m = mt.get(uid)
+            if not isinstance(m, dict) or not m.get("on") or (uid, close) in self.tried:
+                continue
+            self.tried.add((uid, close))
+            self.say("  %s callers: %s was matched after their %s call this window - joining now" % (
+                time.strftime("%H:%M:%S"), v.get("name", uid), "UP" if v["side"] == "YES" else "DOWN"))
+            threading.Thread(target=self.match, args=(uid, v.get("name", uid), close, v["side"], m), daemon=True,
+                             name="callers-late").start()
+
+    def watch_rest(self, now=None):
+        """The resting entry of a call that was over the max price: its fills, Double Down once it fills, and
+        the cancel at the close."""
+        now = now or self.clock()
+        off = self.switched_off()
+        for b in list(self.bets):
+            r = b.get("rest")
+            if b.get("state") != "resting" or not r:
+                continue
+            if now - r.get("read", 0) < 3 and now < b["close"] - 5 and not off:
+                continue
+            r["read"] = now
+            f = self.tr.filled(r["oid"])
+            word = "UP" if b["side"] == "YES" else "DOWN"
+            if f is not None and int(f) > r["n"]:
+                r["n"] = int(f)
+                with self.lock:
+                    b["n"] = r["n"]
+                    b["cost"] = round(r["n"] * r["price"], 4)        # a resting (maker) fill pays no fee here
+                self.say("  %s callers MATCH: resting %s filled %d of %d at %.0fc (%s)" % (
+                    time.strftime("%H:%M:%S"), word, r["n"], r["n_want"], r["price"] * 100, b["user"]))
+                if not b.get("dd"):
+                    self.place_dd(b, b["ticker"], b["side"], r["price"], b.get("stake", 0), b.get("dd_want"),
+                                  time.strftime("%H:%M:%S") + " " + b["user"] + " " + word, word)
+                self.save()
+            full = r["n"] >= r["n_want"]
+            if full or now >= b["close"] - 5 or off:
+                if not full:
+                    self.tr.cancel(r["oid"], r.get("xi"))
+                    f = self.tr.filled(r["oid"])
+                    if f is not None and int(f) > r["n"]:
+                        r["n"] = int(f)
+                        b["n"] = r["n"]
+                        b["cost"] = round(r["n"] * r["price"], 4)
+                with self.lock:
+                    if b["n"] > 0:
+                        b["state"] = "open"
+                    else:
+                        self.bets.remove(b)
+                        self.say("  %s callers: %s's resting %s at %.0fc never filled - cancelled" % (
+                            time.strftime("%H:%M:%S"), b["user"], word, r["price"] * 100))
+                self.save()
+
+    def switched_off(self):
+        """12-28 19:11 the owner: "Can you make me a turn off matching toggle?" - with matching switched off,
+        this tab's resting entries and Double Downs are cancelled too, not left resting to the close."""
+        try:
+            return not self.enabled(self.cfg())
+        except Exception:
+            return False
+
+    def watch_dd(self, now=None):
+        now = now or self.clock()
+        off = self.switched_off()
+        for b in list(self.bets):
+            d = b.get("dd")
+            if not d or not d.get("oid") or d.get("done"):
+                continue
+            if now - d.get("read", 0) < 5 and now < b["close"] - 5 and not off:
+                continue
+            d["read"] = now
+            f = self.tr.filled(d["oid"])
+            if f is not None and f > d.get("n", 0):
+                self.say("  %s callers: Double Down filled %d of %d at %.0fc (%s)" % (
+                    time.strftime("%H:%M:%S"), f, d["n_want"], d["price"] * 100, b["user"]))
+                d["n"] = int(f)
+            if d["n"] >= d["n_want"]:
+                d["done"] = True
+            elif now >= b["close"] - 5 or off:
+                if off and now < b["close"] - 5:
+                    self.say("  %s callers: matching switched off - Double Down for %s cancelled" % (
+                        time.strftime("%H:%M:%S"), b["user"]))
+                self.tr.cancel(d["oid"], d.get("xi"))
+                f = self.tr.filled(d["oid"])
+                if f is not None:
+                    d["n"] = int(f)
+                d["done"] = True
+
+    def watch_sold(self, now=None):
+        """12-28 17:22 Michael: "I scalped the match caller but it says I still hold the up" - a matched bet the
+        account no longer holds (sold from the Scalp tab, Insurance or on Kalshi) is marked sold at the bid seen
+        then, shown as sold, and booked at that price instead of waiting for the result."""
+        now = now or self.clock()
+        for b in list(self.bets):
+            if b.get("state") != "open" or b.get("sold") or now >= b["close"] - 3 or b.get("n", 0) <= 0:
+                continue
+            if now - b.get("sold_read", 0) < 10:
+                continue
+            b["sold_read"] = now
+            h = self.tr.held(b["ticker"])
+            if h is None:
+                continue
+            ours = h if b["side"] == "YES" else -h
+            if ours > 0.5:
+                b["unheld"] = 0
+                continue
+            b["unheld"] = b.get("unheld", 0) + 1
+            if b["unheld"] < 2:        # two reads 10 s apart, so a position Kalshi hasn't shown yet isn't "sold"
+                continue
+            try:
+                yb, ya = self.tr.book(b["ticker"])
+            except Exception:
+                yb = ya = None
+            px = (yb if b["side"] == "YES" else (1.0 - ya if ya else None)) or None
+            with self.lock:
+                b["sold"] = {"at": now, "price": round(px, 2) if px else None}
+            d = b.get("dd") or {}
+            if d.get("oid") and not d.get("done"):      # its Double Down would buy back in - cancelled
+                self.tr.cancel(d["oid"], d.get("xi"))
+                f = self.tr.filled(d["oid"])
+                d["n"] = int(f) if f is not None else int(d.get("n") or 0)
+                d["done"] = True
+            self.say("  %s callers: %s's %s is no longer held on the account - marked sold%s" % (
+                time.strftime("%H:%M:%S"), b["user"], "UP" if b["side"] == "YES" else "DOWN",
+                (" at about %.0fc" % (px * 100)) if px else ""))
+            self.save()
+
+    def settle_bets(self, now):
+        for b in list(self.bets):
+            if b.get("state") == "resting" and now >= b["close"] - 5:
+                self.watch_rest(now)
+            if b.get("state") == "buying" and now - b.get("at", now) > 120:
+                with self.lock:
+                    self.bets.remove(b)
+                continue
+            if now < b["close"] + 20 or b.get("state") != "open":
+                continue
+            d = b.get("dd") or {}
+            if d.get("oid") and not d.get("done"):
+                self.watch_dd(b["close"])
+                d = b.get("dd") or {}
+            res = self.tr.result(b["ticker"])
+            if not res:
+                continue
+            win = (b["side"] == "YES") == (res == "yes")
+            dn = int(d.get("n") or 0)
+            dcost = round(dn * d["price"] + fee(dn, d["price"]), 4) if dn else 0.0
+            payout = float(b["n"] + dn) if win else 0.0
+            sold = b.get("sold") or {}
+            if sold:                   # sold before the close: booked at the bid seen then (or $0 if none was seen)
+                payout = round((b["n"] + dn) * float(sold.get("price") or 0), 4)
+                win = payout - b["cost"] - dcost >= 0
+            pnl = round(payout - b["cost"] - dcost, 2)
+            row = {"at": datetime.now(timezone.utc).isoformat(), "close": b["close"], "ticker": b["ticker"],
+                   "user_id": b["user_id"], "user": b["user"], "side": b["side"], "n": b["n"],
+                   "entry": b["entry"], "cost": b["cost"], "dd_price": d.get("price", ""), "dd_n": dn,
+                   "dd_cost": dcost, "result": res, "payout": payout, "pnl": pnl,
+                   "note": "sold" if sold else ("won" if win else "lost")}
+            self.append(self.F_BETS, BET_COLS, [row])
+            with self.lock:
+                self.bets.remove(b)
+                self.recent_bets.append(row)
+                self.recent_bets = self.recent_bets[-200:]
+            self.say("  %s callers: %s's %s %s - %s" % (time.strftime("%H:%M:%S"), b["user"],
+                                                        "UP" if b["side"] == "YES" else "DOWN",
+                                                        "sold early" if sold else ("WON" if win else "lost"),
+                                                        ("+$%.2f" % pnl) if pnl >= 0 else ("-$%.2f" % -pnl)))
+            self.save()
+
+
+    # -- Paper trading (12-27 01:00 the owner: "For each caller let's add a paper trading option. Basically we can say
+    # how much we'll bet with a budget and can check in on the paper results over time.")
+    # Same rules as Match Caller, no money: their first call each window with 3+ minutes left, bought at the ASK the
+    # bot saw when the call was read (plus the taker fee); over the max price it rests at the "rest at" price and
+    # counts as filled once the ask comes down to it (no fee - a resting order); a Double Down fills the same way.
+    # Resting orders end 5 s before the close. It runs for any caller, listed or not, and doesn't need
+    # CALLERS_ENABLED - it bets nothing. A call it can't afford from the budget is skipped and counted.
+    def papers(self):
+        try:
+            with open(self.p(self.F_PAPER)) as f:
+                m = json.load(f)
+            return m if isinstance(m, dict) else {}
+        except Exception:
+            return {}
+
+    def paper_cash(self, uid, pp=None):
+        """The budget, plus the settled P&L since it started, less what the open paper bets have tied up."""
+        pp = pp or self.papers().get(uid) or {}
+        start = float(pp.get("started") or 0)
+        cash = float(pp.get("budget") or 0)
+        for r in self.paper_rows:
+            if r.get("user_id") == uid and num(r.get("close")) and float(r["close"]) >= start and r.get("pnl") not in (None, ""):
+                cash += float(r["pnl"])
+        for b in self.paper_open:
+            if b["user_id"] == uid and b.get("started", 0) >= start:
+                cash -= b["cost"] + b.get("dd_cost", 0.0) + (b["stake"] if b["how"] == "resting" else 0.0) + \
+                    (b["stake"] if b.get("dd") and not b["dd"].get("n") and not b["dd"].get("done") else 0.0)
+        return round(cash, 2)
+
+    def paper_skip(self, uid, name, close, side, secs, why, pp):
+        self.append(self.F_PAPER_BETS, PAPER_COLS, [{"at": datetime.now(timezone.utc).isoformat(), "close": close,
+                                              "ticker": ticker_of(close), "user_id": uid, "user": name, "side": side,
+                                              "secs": round(secs), "n": 0, "note": "skipped: " + why}])
+        with self.lock:
+            self.paper_rows.append({"close": str(close), "user_id": uid, "user": name, "side": side, "n": "0",
+                                    "pnl": "", "note": "skipped: " + why, "started": pp.get("started")})
+
+    def paper_call(self, uid, name, close, side, secs, ask):
+        pp = self.papers().get(uid)
+        if not isinstance(pp, dict) or not pp.get("on"):
+            return
+        with self.lock:
+            if any(b["user_id"] == uid and b["close"] == close for b in self.paper_open):
+                return
+        c = self.cfg()
+        cap = float(c["CALLERS_MAX_PRICE"])
+        stake = float(pp.get("stake") or 0)
+        word = "UP" if side == "YES" else "DOWN"
+        if stake <= 0:
+            return
+        if ask is None:
+            return self.paper_skip(uid, name, close, side, secs, "no price when the call was read", pp)
+        if self.paper_cash(uid, pp) < stake - 1e-9:
+            return self.paper_skip(uid, name, close, side, secs, "out of budget", pp)
+        b = {"user_id": uid, "user": name, "close": close, "ticker": ticker_of(close), "side": side,
+             "secs": round(secs), "stake": stake, "n": 0, "entry": 0.0, "cost": 0.0, "how": "",
+             "dd": None, "dd_cost": 0.0, "started": float(pp.get("started") or 0), "ask": ask}
+        if ask <= cap + 1e-9:
+            n = int(stake // ask)
+            while n > 0 and n * ask + fee(n, ask) > stake + 1e-9:
+                n -= 1
+            if n < 1:
+                return self.paper_skip(uid, name, close, side, secs, "stake buys no contract at %.0fc" % (ask * 100), pp)
+            b.update({"n": n, "entry": ask, "cost": round(n * ask + fee(n, ask), 4), "how": "bought"})
+            self.paper_add_dd(b, pp.get("dd"))
+        else:
+            rp = num(pp.get("rest"))
+            if not rp:
+                return self.paper_skip(uid, name, close, side, secs, "%s cost %.0fc - over the %.0fc max" % (
+                    word, ask * 100, cap * 100), pp)
+            rp = min(rp, cap)
+            b.update({"how": "resting", "entry": rp, "rest_n": int(stake // rp), "dd_want": pp.get("dd")})
+            if b["rest_n"] < 1:
+                return self.paper_skip(uid, name, close, side, secs, "stake buys no contract at %.0fc" % (rp * 100), pp)
+        with self.lock:
+            self.paper_open.append(b)
+        self.say("  %s callers PAPER: %s %s %s" % (time.strftime("%H:%M:%S"), name, word,
+                 ("%d at %.0fc ($%.2f)" % (b["n"], ask * 100, b["cost"])) if b["how"] == "bought"
+                 else "resting at %.0fc (cost %.0fc, over the max)" % (b["entry"] * 100, ask * 100)))
+
+    def paper_add_dd(self, b, dd):
+        dd = num(dd)
+        if dd and 0.01 <= dd < b["entry"] - 1e-9:
+            dn = int(b["stake"] // dd)
+            while dn > 1 and dn * dd + fee(dn, dd) > b["stake"] + 1e-9:
+                dn -= 1
+            if dn >= 1:
+                b["dd"] = {"price": dd, "n_want": dn, "n": 0}
+
+    def paper_watch(self, now=None):
+        """Resting paper orders and Double Downs: filled when the ask of their side comes down to their price
+        (the book the bot reads every 2 s), ended 5 s before the close."""
+        now = now or self.clock()
+        for b in list(self.paper_open):
+            if now >= b["close"] + 20:
+                continue
+            v = self.mid.get(b["ticker"])
+            ask = None
+            if v and len(v) == 3 and now - v[-1] <= 10:
+                ask = v[1] if b["side"] == "YES" else round(1 - v[0], 3)
+            live = now < b["close"] - 5
+            if b["how"] == "resting":
+                if live and ask is not None and ask <= b["entry"] + 1e-9:
+                    with self.lock:
+                        b.update({"how": "rested", "n": b["rest_n"], "cost": round(b["rest_n"] * b["entry"], 4)})
+                    self.paper_add_dd(b, b.get("dd_want"))
+                elif not live:
+                    with self.lock:
+                        if b in self.paper_open:
+                            self.paper_open.remove(b)
+                    self.paper_skip(b["user_id"], b["user"], b["close"], b["side"], b["secs"],
+                                    "resting order at %.0fc never filled" % (b["entry"] * 100), {"started": b["started"]})
+                    continue
+            d = b.get("dd")
+            if d and not d.get("n") and not d.get("done"):
+                if live and ask is not None and ask <= d["price"] + 1e-9:
+                    d["n"] = d["n_want"]
+                    b["dd_cost"] = round(d["n"] * d["price"] + fee(d["n"], d["price"]), 4)   # as the real DD is counted
+                elif not live:
+                    d["done"] = True
+
+    def paper_settle(self, now):
+        for b in list(self.paper_open):
+            if now < b["close"] + 20:
+                continue
+            res = self.tr.result(b["ticker"])
+            if not res:
+                if now > b["close"] + 3 * 3600:
+                    with self.lock:
+                        self.paper_open.remove(b)
+                continue
+            win = (b["side"] == "YES") == (res == "yes")
+            d = b.get("dd") or {}
+            dn = int(d.get("n") or 0)
+            payout = float(b["n"] + dn) if win else 0.0
+            pnl = round(payout - b["cost"] - b.get("dd_cost", 0.0), 2)
+            row = {"at": datetime.now(timezone.utc).isoformat(), "close": b["close"], "ticker": b["ticker"],
+                   "user_id": b["user_id"], "user": b["user"], "side": b["side"], "secs": b["secs"], "n": b["n"],
+                   "entry": b["entry"], "cost": b["cost"], "how": b["how"], "dd_price": d.get("price", ""),
+                   "dd_n": dn, "dd_cost": b.get("dd_cost", 0.0), "result": res, "payout": payout, "pnl": pnl,
+                   "note": "won" if win else "lost"}
+            self.append(self.F_PAPER_BETS, PAPER_COLS, [row])
+            with self.lock:
+                self.paper_open.remove(b)
+                self.paper_rows.append({k: str(v) for k, v in row.items()})
+
+    def paper_view(self, uid, pp, now):
+        start = float(pp.get("started") or 0)
+        rows = [r for r in self.paper_rows if r.get("user_id") == uid and num(r.get("close")) and float(r["close"]) >= start]
+        bets = [r for r in rows if r.get("pnl") not in (None, "")]
+        skips = {}
+        for r in rows:
+            if r.get("pnl") in (None, "") and str(r.get("note", "")).startswith("skipped: "):
+                why = r["note"][9:]
+                why = "over the max price" if "over the" in why else "never filled" if "never filled" in why else why
+                skips[why] = skips.get(why, 0) + 1
+        won = sum(1 for r in bets if r.get("note") == "won")
+        pnl = round(sum(float(r["pnl"]) for r in bets), 2)
+        staked = round(sum(float(r.get("cost") or 0) + float(r.get("dd_cost") or 0) for r in bets), 2)
+        bud = float(pp.get("budget") or 0)
+        bal, peak, low, dd_max = bud, bud, bud, 0.0
+        curve = []
+        for r in bets:
+            bal += float(r["pnl"])
+            peak = max(peak, bal)
+            low = min(low, bal)
+            dd_max = max(dd_max, peak - bal)
+            curve.append(round(bal, 2))
+        opn = [{"close": b["close"], "side": b["side"], "n": b["n"], "entry": b["entry"], "how": b["how"],
+                "dd": b.get("dd"), "ask": b.get("ask")} for b in self.paper_open if b["user_id"] == uid and b.get("started", 0) >= start]
+        return {"on": bool(pp.get("on")), "stake": pp.get("stake"), "budget": pp.get("budget"), "dd": pp.get("dd"),
+                "rest": pp.get("rest"), "started": start, "user": pp.get("user") or self.names.get(uid, uid),
+                "cash": self.paper_cash(uid, pp), "balance": round(bud + pnl, 2), "bets": len(bets), "won": won,
+                "pnl": pnl, "staked": staked, "roi": round(pnl / staked * 100, 1) if staked else None,
+                "low": round(low, 2), "max_dd": round(dd_max, 2), "skips": skips, "open": opn,
+                "curve": curve[-200:],
+                "last": [{"close": int(float(r["close"])), "side": r["side"], "n": int(float(r.get("n") or 0)),
+                          "entry": float(r.get("entry") or 0), "how": r.get("how", ""),
+                          "dd_n": int(float(r.get("dd_n") or 0)), "dd_price": r.get("dd_price", ""),
+                          "pnl": float(r["pnl"]), "won": r.get("note") == "won"} for r in bets[-15:]][::-1]}
+
+    # -- 12-27 19:28 the owner: "I need an alert the next time 5 windows go the same direction"
+    # streak_alert.json {"armed_at": ts, "n": 5}: once a window closing after armed_at makes a run of exactly n
+    # results the same way, one push to the owner's phone (kt.notify - a desk without the owner's alerts sends
+    # nothing) and the file is disarmed. Checked once per window, 30 s+ after the close.
+    def publish_check(self):
+        """12-28 11:44 the owner, away from home: "Yes remote publishing is what we need" (publish_update.bat
+        needs a double-click at the PC). A file publish.request in this folder runs calldesk_publish.py once,
+        the same as the .bat (the owner's PC only - desks have no calldesk_publish.py); its output goes to
+        publish.done.txt."""
+        req = self.p("publish.request")
+        if not os.path.exists(req) or not os.path.exists(self.p("calldesk_publish.py")):
+            return
+        try:
+            os.remove(req)
+        except OSError:
+            return
+        threading.Thread(target=self._publish, daemon=True, name="callers-publish").start()
+
+    def _publish(self):                # its own thread: matching goes on while it runs
+        import subprocess
+        self.say("  %s callers: publish.request - running calldesk_publish.py" % time.strftime("%H:%M:%S"))
+        try:
+            r = subprocess.run([sys.executable, "-u", "calldesk_publish.py"], cwd=self.here, capture_output=True,
+                               text=True, timeout=900, stdin=subprocess.DEVNULL,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            out = "exit %s\n%s\n%s" % (r.returncode, r.stdout[-6000:], r.stderr[-3000:])
+        except Exception as e:
+            out = "failed to run: %s" % e
+        write_atomic(self.p("publish.done.txt"), time.strftime("%Y-%m-%d %H:%M:%S ") + out)
+        self.say("  callers: publish finished - see publish.done.txt")
+
+    def notify(self, msg, title):
+        if kt is not None and hasattr(kt, "notify"):
+            kt.notify(msg, priority="high", title=title)
+
+    def streak_check(self, now):
+        cl = int(now // PERIOD * PERIOD)
+        if now - cl < 30 or getattr(self, "_streak_done", 0) == cl:
+            return
+        try:
+            with open(self.p("streak_alert.json")) as f:
+                a = json.load(f)
+        except Exception:
+            self._streak_done = cl
+            return
+        if not a.get("armed_at") or a.get("fired_at"):
+            self._streak_done = cl
+            return
+        n = int(a.get("n") or 5)
+        if cl <= float(a["armed_at"]):
+            self._streak_done = cl
+            return
+        res = [self.tr.result(ticker_of(cl - i * PERIOD)) for i in range(n + 1)]
+        if res[0] not in ("yes", "no"):
+            return                                   # not settled yet - try again in 2 s
+        self._streak_done = cl
+        if all(r == res[0] for r in res[:n]) and res[n] != res[0]:
+            word = "UP" if res[0] == "yes" else "DOWN"
+            when = time.strftime("%H:%M", time.localtime(cl))
+            msg = "%d windows in a row went %s (the last closed %s). The next window is open now." % (n, word, when)
+            try:
+                self.notify(msg, "%d %s IN A ROW" % (n, word))
+            except Exception as e:
+                self.say("  streak alert: push failed (%s)" % e)
+            a.update({"fired_at": round(now), "side": word, "close": cl})
+            write_atomic(self.p("streak_alert.json"), json.dumps(a))
+            self.say("  %s STREAK ALERT sent: %s" % (time.strftime("%H:%M:%S"), msg))
+
+    # -- what the app shows
+    def view(self, now=None):
+        now = now or self.clock()
+        c = self.cfg()
+        mt = self.matches()
+        lst = self.listed(now)
+        open_ = {}
+        with self.lock:
+            for cl, w in self.pending.items():
+                for uid, v in w.items():
+                    if cl > now:
+                        open_[uid] = {"side": v["side"], "at": v.get("ts"), "close": cl}
+            bets = [dict(b) for b in self.bets]
+            recent = list(self.recent_bets[-40:])
+            feed = [f for f in self.feed[-120:]]
+        pnl = {}
+        for r in self.recent_bets:
+            pnl.setdefault(r["user_id"], [0, 0, 0.0])
+            pnl[r["user_id"]][0] += 1
+            pnl[r["user_id"]][1] += 1 if r["note"] == "won" else 0
+            pnl[r["user_id"]][2] += float(r["pnl"])
+        ids = {s["user_id"] for s in lst}
+        callers = []
+        for s in lst:
+            uid = s["user_id"]
+            mm = mt.get(uid) or {}
+            callers.append({"user_id": uid, "user": s["user"], "n": s["n"], "k": s["k"],
+                            "acc": round(s["acc"] * 100, 1), "verified": s["verified"],
+                            "odds": None if s["odds"] is None else round(s["odds"] * 100, 1),
+                            "edge": None if s["edge"] is None else round(s["edge"] * 100, 1),
+                            "ups": s["ups"], "now": open_.get(uid), "seen": round(s["seen"], 1),
+                            "active": s["active"], "inactive": s["inactive"], "d1": self.last_day(uid, now),
+                            "match": {"on": bool(mm.get("on")), "stake": mm.get("stake"), "dd": mm.get("dd"), "rest": mm.get("rest")},
+                            "bets": pnl.get(uid)})
+        # 12-28 16:26 the owner: "I need it to tell me who I'm matching ... so I can easily track it"
+        today0 = now - (now - 6 * 3600) % 86400            # midnight CT (UTC-6)
+        matching = []
+        for uid, mm in mt.items():
+            if not (isinstance(mm, dict) and mm.get("on")):
+                continue
+            rs = [r for r in self.recent_bets if r.get("user_id") == uid]
+            td = [r for r in rs if float(r.get("close") or 0) > today0]
+            ob = next((b for b in bets if b.get("user_id") == uid), None)
+            matching.append({"user_id": uid, "user": self.names.get(uid) or mm.get("user") or uid,
+                             "listed": uid in ids, "stake": mm.get("stake"), "dd": mm.get("dd"), "rest": mm.get("rest"),
+                             "now": open_.get(uid), "bets": len(rs), "won": sum(1 for r in rs if r.get("note") == "won"),
+                             "pnl": round(sum(float(r["pnl"]) for r in rs), 2), "today": round(sum(float(r["pnl"]) for r in td), 2),
+                             "today_n": len(td), "open": {"side": ob["side"], "n": ob.get("n"), "entry": ob.get("entry"),
+                                                          "state": "sold" if ob.get("sold") else ob.get("state")} if ob else None})
+        matching.sort(key=lambda x: (not x["listed"], x["user"].lower()))
+        paper = {}
+        for u, pp in self.papers().items():
+            if isinstance(pp, dict) and (pp.get("on") or pp.get("started")):
+                try:
+                    paper[u] = self.paper_view(u, pp, now)
+                except Exception as e:
+                    self.say("  callers: paper view failed for %s (%s)" % (u, str(e)[:100]))
+        lag = sorted(self.lag)
+        st = self.stats(now)
+        per_day = collections.Counter()      # 12-28: calls per day, so a desk's feedback shows where it's thin
+        with self.lock:
+            for rs in list(self.calls.values()):
+                for r in rs:
+                    if r[0] >= now - 8 * 86400:
+                        per_day[channel_of(r[0] - PERIOD)[-4:]] += 1
+        return {"per_day": dict(sorted(per_day.items())),"at": now, "reading": {"live": self.ws_alive, "lag": round(lag[len(lag) // 2], 1) if lag else None,
+                                       "last_msg_age": round(now - self.last_msg, 1) if self.last_msg else None,
+                                       "msgs": self.msgs},
+                "backfill": self.backfill, "tracked": sum(1 for s in st.values() if s["last"] >= now - c["CALLERS_DAYS"] * 86400),
+                "calls_week": sum(s["n"] for s in st.values() if s["last"] >= now - c["CALLERS_DAYS"] * 86400),
+                "enabled": self.enabled(c), "max_price": c["CALLERS_MAX_PRICE"], "kind": self.KIND,
+                "list_edge": c["BETTORS_LIST_EDGE"], "min_bets": c["BETTORS_MIN_BETS"],
+                "list_acc": round(c["CALLERS_LIST_ACC"] * 100), "min_calls": c["CALLERS_MIN_CALLS"],
+                "verified_calls": c["CALLERS_VERIFIED_CALLS"], "days": c["CALLERS_DAYS"],
+                "active_secs": c["CALLERS_ACTIVE_SECS"], "inactive_days": c["CALLERS_INACTIVE_DAYS"],
+                "callers": [x for x in callers if not x["inactive"]],
+                "inactive": [x for x in callers if x["inactive"]], "bets": bets, "recent_bets": recent,
+                "feed": [f for f in feed if f["user_id"] in ids][-30:],
+                "matching": matching,
+                "paper": paper, "paper_off_list": [{"user_id": u, "user": p["user"]} for u, p in paper.items() if u not in ids],
+                "matched_off_list": [{"user_id": u, "user": self.names.get(u, u)} for u, v in mt.items()
+                                     if isinstance(v, dict) and v.get("on") and u not in ids]}
+
+    def write_status(self):
+        try:
+            v = self.view()
+            write_atomic(self.p(self.F_STATUS), json.dumps(v), tries=3)    # skipped quietly if still locked: 2 s later again
+        except Exception as e:
+            self.say("  callers: status write failed (%s)" % str(e)[:120])
+
+    # -- the live push (anonymous websocket), with a poll when it is down
+    def stream_url(self):
+        key = str(self.cfg_raw().get("CALLERS_STREAM_KEY") or STREAM_KEY)
+        uid = "anon_" + uuid.uuid4().hex[:10]
+        j = json.dumps({"user_id": uid, "user_details": {"id": uid}, "server_determines_connection_id": True})
+        return key, ("wss://%s/connect?json=%s&api_key=%s&authorization=anonymous&stream-auth-type=anonymous"
+                     "&X-Stream-Client=stream-chat-python" % (STREAM_HOST, urllib.parse.quote(j), key))
+
+    def cfg_raw(self):
+        try:
+            with open(self.p("config.json")) as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def query(self, chan, body, key=None, cid=None):
+        key = key or str(self.cfg_raw().get("CALLERS_STREAM_KEY") or STREAM_KEY)
+        url = "https://%s/channels/livestream/%s/query?api_key=%s" % (STREAM_HOST, chan, key)
+        if cid:
+            url += "&connection_id=" + cid
+        return self.net(url, body)
+
+    async def ws_session(self):
+        import websockets
+        key, url = self.stream_url()
+        # no library pings: Stream doesn't answer them in time (12-25 21:33 "keepalive ping timeout") - its own
+        # health.check every 25 s keeps the connection, and 60 s with no event at all reconnects
+        async with websockets.connect(url, ping_interval=None, max_size=2 ** 22, open_timeout=15) as ws:
+            cid, chan, beat = None, None, time.time()
+            self.ws_at = time.time()
+            while True:
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    raw = None
+                now = time.time()
+                if raw:
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        d = {}
+                    t = d.get("type")
+                    if t == "health.check" and not cid:
+                        cid = d.get("connection_id")
+                    if t == "message.new" and isinstance(d.get("message"), dict):
+                        self.ws_at = now
+                        try:
+                            self.on_message(d["message"])
+                        except Exception as e:
+                            self.say("  callers: message failed (%s)" % str(e)[:120])
+                    elif t:
+                        self.ws_at = max(self.ws_at, now - 0.0)
+                if cid and chan != channel_of(now):
+                    want = channel_of(now)
+                    code, _ = await asyncio.get_running_loop().run_in_executor(
+                        None, lambda: self.query(want, {"state": True, "watch": True, "presence": False,
+                                                        "messages": {"limit": 1}}, key, cid))
+                    if code in (200, 201):
+                        chan = want
+                        self.ws_alive = True
+                        self.ws_at = now
+                        self.say("  %s callers: reading %s live" % (time.strftime("%H:%M:%S"), want))
+                    else:
+                        raise RuntimeError("watch refused (%s)" % code)
+                if cid and now - beat >= 25:
+                    beat = now
+                    await ws.send(json.dumps([{"type": "health.check", "client_id": cid}]))
+                if now - self.ws_at > 60:
+                    raise RuntimeError("no events for 60 s")
+
+    def ws_forever(self):
+        wait = 2.0
+        while True:
+            try:
+                asyncio.run(self.ws_session())
+            except Exception as e:
+                if self.ws_alive:
+                    self.say("  %s callers: live push dropped (%s) - polling until it is back"
+                             % (time.strftime("%H:%M:%S"), str(e)[:100]))
+            self.ws_alive = False
+            time.sleep(wait)
+            wait = min(wait * 2, 60)
+            if self.clock() - self.ws_at < 120:
+                wait = 2.0
+
+    def poll_forever(self):
+        while True:
+            if self.ws_alive and time.time() - self.ws_at < 15:
+                time.sleep(1.0)
+                continue
+            try:
+                code, d = self.query(channel_of(time.time()), {"state": True, "watch": False, "presence": False,
+                                                               "messages": {"limit": 100}})
+                for m in (d.get("messages") or []):
+                    self.on_message(m, src="poll")
+            except Exception:
+                pass
+            time.sleep(1.5)
+
+    def mids_forever(self):
+        """The yes price of the window open now, every 2 s - the 'odds' a call is made at."""
+        while True:
+            try:
+                close, _ = window_of(time.time())
+                t = ticker_of(close)
+                yb, ya = self.tr.book(t)
+                if yb and ya and 0 < yb < ya < 1:
+                    self.mid[t] = (yb, ya, time.time())
+            except Exception:
+                pass
+            time.sleep(2.0)
+
+    # -- the week before the bot started (anonymous history, read once)
+    def backfill_run(self):
+        """Reads the chat history day by day, newest first, and scores each day as soon as it is read - so the
+        list fills in minutes (12-25 21:39 the owner: "Why are there no callers listed?" - the first version
+        read the whole week, ~900k messages, before scoring any of it)."""
+        c = self.cfg()
+        now = self.clock()
+        days = c["CALLERS_DAYS"]
+        # 12-28 the owner: "Dom doesn't see that account as a caller" (FR33.M0N3Y, 21 calls on this desk) - a desk
+        # that was off for some hours kept those hours missing for good: a day counted as done once it had been
+        # read (even while it was still today) or had 200+ calls. Now a day is done only when its calls cover
+        # nearly every window (94 of 96); today, and any day with a hole, is read again (calls already
+        # recorded are skipped, so a re-read only adds what's missing).
+        with self.lock:
+            cover = collections.defaultdict(set)
+            for rs in list(self.calls.values()):
+                for r in rs:
+                    cover[channel_of(r[0] - PERIOD)].add(r[0])
+        today = channel_of(now)
+        lo_ = now - days * 86400
+
+        def want(ch):                  # windows of that day inside the last `days` days
+            return len({c_ for c_ in range(int(lo_ // PERIOD * PERIOD), int(now), PERIOD) if channel_of(c_ - PERIOD) == ch})
+        done = {ch for ch, cls_ in cover.items()
+                if ch != today and len([c_ for c_ in cls_ if c_ >= lo_]) >= want(ch) - 4}
+        # 12-28 19:26 Michael: "Ryan seems to have alot of callers. I dont. Why?" - his desk had ~2,900 calls a day
+        # against ~10,000 on the owner's: days its older versions read only partly still had a call in nearly every
+        # window, so they passed as done. Every desk reads the whole week once more (calls already recorded are
+        # skipped, so it only adds what's missing); the marker file says it's been done.
+        reread = self.p(self.F_STATE + ".reread1")
+        if self.KIND == "callers" and not os.path.exists(reread):
+            done = set()
+        todo = [channel_of(now - i * 86400) for i in range(days + 1)]
+        todo = [ch for ch in todo if ch not in done]
+        if not todo:
+            self.backfill["state"] = "done"
+            return
+        self.backfill.update({"state": "reading", "days_done": sorted(done), "days_left": len(todo), "msgs": 0,
+                              "calls": self.backfill.get("calls", 0) if done else 0})
+        cut_live = self.started        # the live reader has everything after this
+        for ch in todo:
+            first = {}                 # (uid, close) -> (ts, side, secs, text, msg_id, name)
+            lt, msgs, fails = None, 0, 0
+            self.backfill["day"] = ch
+            while True:
+                body = {"state": True, "watch": False, "presence": False, "messages": {"limit": 300}}
+                if lt:
+                    body["messages"]["id_lt"] = lt
+                try:
+                    code, d = self.query(ch, body)
+                except Exception:
+                    code, d = 0, {}
+                if code == 429 or not isinstance(d.get("messages"), list):
+                    fails += 1
+                    if fails > 60:
+                        break
+                    # 12-28: a desk Stream slows down (429) waits longer each time instead of giving up on the day
+                    time.sleep(min(30, (5 if code == 429 else 3) * (1 + fails // 10)))
+                    continue
+                fails = 0
+                ms = d["messages"]
+                if not ms:
+                    break
+                for m in ms:
+                    ts = parse_ts(m.get("created_at"))
+                    if ts is None or ts >= cut_live or m.get("id") in self.seen:
+                        continue
+                    au = str((m.get("user") or {}).get("id") or "")
+                    if au and ts > self.seen_at.get(au, 0):
+                        self.seen_at[au] = ts
+                    if m.get("type") not in (None, "regular", "reply") or m.get("deleted_at") or m.get("shadowed"):
+                        continue
+                    side = self.extract(m, ts)
+                    if not side:
+                        continue
+                    close, secs = window_of(ts)
+                    if secs > c["CALLERS_CALL_MAX_SECS"] or close < now - days * 86400:
+                        continue
+                    u = m.get("user") or {}
+                    uid = str(u.get("id") or "")
+                    if not uid:
+                        continue
+                    k = (uid, close)
+                    if k not in first or ts < first[k][0]:
+                        first[k] = (ts, side, round(secs, 1), self.label(m), m.get("id"),
+                                    str(u.get("name") or uid)[:40])
+                msgs += len(ms)
+                self.backfill["msgs"] = self.backfill.get("msgs", 0) + len(ms)
+                if not ms[0].get("id") or ms[0].get("id") == lt:
+                    break                  # no older page (or the same one again)
+                lt = ms[0].get("id")
+                # 12-28 Michael's desk read ~30k messages a day against ~130k here: a page shorter than 300 ended
+                # the day. Now only an empty page does (one more read per day)
+                time.sleep(0.12)
+            self.backfill["state"] = "scoring"
+            n = self.score_history(first)
+            pdm = self.backfill.setdefault("day_msgs", {})
+            pdm[ch[-4:]] = msgs
+            if fails > 60:             # Stream kept refusing: score what was read, but read this day again next time
+                self.say("  %s callers: Stream kept refusing %s after %d messages - it is read again later" % (
+                    time.strftime("%H:%M:%S"), ch, msgs))
+                self.save()
+                continue
+            done.add(ch)
+            self.backfill.update({"state": "reading", "days_done": sorted(done),
+                                  "days_left": len([x for x in todo if x not in done]),
+                                  "calls": self.backfill.get("calls", 0) + n})
+            self.save()
+            self.say("  %s callers: history %s scored (%d messages, %d calls) - %d callers listed now" % (
+                time.strftime("%H:%M:%S"), ch, msgs, n, len(self.listed(fresh=True))))
+        self.backfill.update({"state": "done", "finished": self.clock()})
+        self.save()
+        if self.KIND == "callers":
+            try:
+                with open(reread, "w") as f:
+                    f.write(str(int(self.clock())))
+            except OSError:
+                pass
+
+    def score_history(self, first):
+        """Scores one day of history calls (results + the price each was made at). Returns how many."""
+        closes = sorted({k[1] for k in first if k[1] + 20 <= self.clock()})
+        if not closes:
+            return 0
+        res = self.tr.results_since(min(closes) - PERIOD)
+        candles = {}
+        for i, cl in enumerate(closes):
+            candles[cl] = self.tr.minute_asks(ticker_of(cl), cl)
+            self.backfill["scored"] = "%d/%d" % (i + 1, len(closes))
+            time.sleep(0.1)
+        rows = []
+        with self.lock:
+            live_keys = {(u, cl) for cl, w in self.pending.items() for u in w}
+            have = {(u, r[0]) for u, rs in self.calls.items() for r in rs}
+            for (uid, cl), (ts, side, secs, text, mid_, name) in sorted(first.items(), key=lambda kv: kv[1][0]):
+                if (uid, cl) in live_keys or (uid, cl) in have or cl not in res:
+                    continue
+                ok = (side == "YES") == (res[cl] == "yes")
+                # the minute the call was made in, at that minute's closing ask: a little after the call, so if
+                # anything it charges the caller MORE than the real price (an edge it shows is not inflated)
+                arr = candles.get(cl) or []
+                i = min(int(secs // 60), 14)
+                ba = None
+                for j in list(range(i, len(arr))) + list(range(i - 1, -1, -1)):
+                    if 0 <= j < len(arr) and arr[j] is not None:
+                        ba = arr[j]
+                        break
+                odds = None if ba is None else round(ba[1] if side == "YES" else 1 - ba[0], 3)
+                self.calls.setdefault(uid, []).append([cl, side, ok, odds])
+                self.names.setdefault(uid, name)
+                self.seen[mid_] = ts
+                rows.append({"close": cl, "user_id": uid, "user": name, "side": side, "secs": secs,
+                             "ok": 1 if ok else 0, "odds": "" if odds is None else odds, "text": text,
+                             "msg_id": mid_})
+        rows.sort(key=lambda r: r["close"])
+        self.append(self.F_CALLS, CALL_COLS, rows)
+        self.list_cache = (0.0, [])
+        return len(rows)
+
+    def loop(self):
+        last_save = 0.0
+        while True:
+            try:
+                now = self.clock()
+                self.late_join(now)
+                self.watch_rest(now)
+                self.watch_dd(now)
+                self.watch_sold(now)
+                self.paper_watch(now)
+                self.settle(now)
+                self.paper_settle(now)
+                if self.KIND == "callers":
+                    self.streak_check(now)
+                    self.publish_check()
+                self.write_status()
+                if now - last_save > 30:
+                    last_save = now
+                    self.save()
+            except Exception as e:
+                self.say("  callers: loop failed (%s)" % str(e)[:160])
+            time.sleep(2.0)
+
+
+# ---------------------------------------------------------------- Kalshi (trading through kalshi_trade)
+class KalshiTrade:
+    def __init__(self, pk):
+        self.pk = pk
+        self._xi = {}
+        self._bal = (None, 0.0)
+
+    def book(self, t):
+        return kt.book_now(t)
+
+    def balance(self):
+        b, at = self._bal
+        if b is None or time.time() - at > 30:
+            try:
+                v = kt.balances(self.pk)[0]
+                if v is not None:
+                    b = float(v)
+            except Exception:
+                pass
+            self._bal = (b, time.time())
+        return b
+
+    def held(self, t):
+        """Net yes contracts on this market (negative = holds NO), or None if it can't be read."""
+        try:
+            return float((kt.positions(self.pk) or {}).get(t, 0.0))
+        except Exception:
+            return None
+
+    def xi(self, t):
+        if t not in self._xi:
+            try:
+                m = (kt.public("/markets/%s" % t) or {}).get("market") or {}
+                self._xi[t] = int(m["exchange_index"]) if m.get("exchange_index") not in (None, "") \
+                    else getattr(kt, "TRADE_SHARD", 2)
+            except Exception:
+                return getattr(kt, "TRADE_SHARD", 2)
+        return self._xi[t]
+
+    def buy(self, t, side, n, lim):
+        """Immediate-or-cancel buy of `side` at `lim` (that side's price) or better. (filled, None) - the
+        caller books it at the ask it saw (kt.taker doesn't return the fill price)."""
+        oside = "bid" if side == "YES" else "ask"
+        ref = kt.cents(lim) if side == "YES" else kt.cents(1 - lim)
+        got, px, resp = kt.taker(self.pk, t, oside, n, self.xi(t), ref, 0)
+        try:
+            return float(got or 0), None
+        except (TypeError, ValueError):
+            return 0, None
+
+    def rest(self, t, side, price, n):
+        oside = "bid" if side == "YES" else "ask"
+        q = price if side == "YES" else round(1 - price, 2)
+        xi = self.xi(t)
+        oid = kt.rest_one(self.pk, t, oside, q, n, xi, what="callers: double down")
+        return oid, xi
+
+    def filled(self, oid):
+        return kt.order_filled(kt.order_by_id(self.pk, oid))
+
+    def cancel(self, oid, xi):
+        kt.batch_cancel(self.pk, [oid], xi if xi is not None else getattr(kt, "TRADE_SHARD", 2))
+
+    def result(self, t):
+        return kt.market_result(t)
+
+    def results_since(self, ts):
+        out, cur = {}, ""
+        for _ in range(20):
+            r = kt.public("/markets?series_ticker=%s&status=settled&limit=1000&min_close_ts=%d%s"
+                          % (SERIES, int(ts), "&cursor=" + cur if cur else ""))
+            for m in r.get("markets") or []:
+                ct = parse_ts(m.get("close_time"))
+                if ct and m.get("result") in ("yes", "no"):
+                    out[int(round(ct))] = m["result"]
+            cur = r.get("cursor") or ""
+            if not cur:
+                break
+        return out
+
+    def minute_asks(self, t, close):
+        """[(yes bid, yes ask) at each minute's close] x15, None where Kalshi has no quote."""
+        arr = [None] * 15
+        try:
+            r = kt.public("/series/%s/markets/%s/candlesticks?start_ts=%d&end_ts=%d&period_interval=1"
+                          % (SERIES, t, close - PERIOD, close))
+        except Exception:
+            return arr
+        for k in r.get("candlesticks") or []:
+            i = int(round((k.get("end_period_ts", 0) - (close - PERIOD)) / 60)) - 1
+            try:
+                b = float((k.get("yes_bid") or {}).get("close_dollars") or 0)
+                a = float((k.get("yes_ask") or {}).get("close_dollars") or 0)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= i < 15 and 0 < b < a < 1:
+                arr[i] = (b, a)
+        return arr
+
+    def minute_mids(self, t, close):
+        arr = [None] * 15
+        try:
+            r = kt.public("/series/%s/markets/%s/candlesticks?start_ts=%d&end_ts=%d&period_interval=1"
+                          % (SERIES, t, close - PERIOD, close))
+        except Exception:
+            return arr
+        for k in r.get("candlesticks") or []:
+            i = int(round((k.get("end_period_ts", 0) - (close - PERIOD)) / 60)) - 1
+            try:
+                b = float((k.get("yes_bid") or {}).get("close_dollars") or 0)
+                a = float((k.get("yes_ask") or {}).get("close_dollars") or 0)
+                v = (b + a) / 2 if b > 0 and a > 0 else float((k.get("price") or {}).get("close_dollars") or 0) or None
+            except (TypeError, ValueError):
+                v = None
+            if 0 <= i < 15 and v:
+                arr[i] = v
+        return arr
+
+
+class Bettors(Callers):
+    """12-27 12:19 the owner (a chat message with an "UP $15" badge): "Instead of people calling let's track their
+    bets." Kalshi's chat puts the poster's position in this window on their message (position_side,
+    position_cost_usd, position_market_ticker...). The same record as Callers, one bet per person per window:
+    the first message showing a position in THIS window's market with 3+ minutes left, priced at the ask of that
+    side when it showed (what copying them would have cost). Listed by edge, BETTORS_LIST_EDGE points or more over
+    BETTORS_MIN_BETS+ bets. Match and paper trading work as for callers, with their own files."""
+    KIND = "bettors"
+    F_CALLS, F_BETS, F_STATUS, F_MATCH = "bettors_seen.csv", "bettors_bets.csv", "bettors_status.json", "bettors_match.json"
+    F_STATE, F_STATE_BAK = "bettors_state.json", "bettors_state.bak.json"
+    F_PAPER, F_PAPER_BETS = "bettors_paper.json", "bettors_paper_bets.csv"
+    F_ODDS_FIX = "bettors_odds_fix.json"
+
+    def extract(self, m, ts):
+        side = str(m.get("position_side") or "").lower()
+        if side not in ("yes", "no"):
+            return None
+        close, _ = window_of(ts)
+        if str(m.get("position_market_ticker") or "") != ticker_of(close):
+            return None                      # a position in another window's market
+        try:
+            if float(m.get("position_cost_usd") or 0) <= 0:
+                return None
+        except (TypeError, ValueError):
+            return None
+        return "YES" if side == "yes" else "NO"
+
+    def label(self, m):
+        t = str(m.get("position_text") or "")
+        return ("%s · %s" % (t, (m.get("text") or "")))[:80] if t else (m.get("text") or "")[:80]
+
+    def enabled(self, c):
+        return bool(c["BETTORS_ENABLED"])
+
+    def qualifies(self, s, c):
+        return s["n"] >= c["BETTORS_MIN_BETS"] and s["edge"] is not None and s["edge"] * 100 >= c["BETTORS_LIST_EDGE"] - 1e-9
+
+    def rank(self, s):
+        return (-(s["edge"] if s["edge"] is not None else -9), -s["n"])
+
+
+class PolyBettors(Bettors):
+    """12-28 15:14 the owner: "Build it and let's get the data" - Polymarket's BTC 15-minute markets
+    ("btc-updown-15m-<window start>"). Polymarket's chat there is dead (about one comment a day), but every trade
+    is public: data-api.polymarket.com/trades lists each one with the wallet, Up/Down, price and size. A bet here
+    = a wallet's first BUY in that window with 3+ minutes left, scored on KALSHI's result for the same window and
+    priced at KALSHI's ask of that side when it happened (what copying them on Kalshi would cost). Polymarket
+    settles on Chainlink's price, so their own win/loss can differ from Kalshi's now and then. Listed, matched
+    and paper traded like Bettors, with its own files."""
+    KIND = "poly"
+    F_CALLS, F_BETS, F_STATUS, F_MATCH = "poly_seen.csv", "poly_bets.csv", "poly_status.json", "poly_match.json"
+    F_STATE, F_STATE_BAK = "poly_state.json", "poly_state.bak.json"
+    F_PAPER, F_PAPER_BETS = "poly_paper.json", "poly_paper_bets.csv"
+    F_ODDS_FIX = "poly_odds_fix.json"
+    GAMMA = "https://gamma-api.polymarket.com"
+    DATA = "https://data-api.polymarket.com"
+
+    def extract(self, m, ts):
+        return m.get("poly_side")
+
+    def label(self, m):
+        return str(m.get("text") or "")[:80]
+
+    def enabled(self, c):
+        return bool(c["POLY_ENABLED"])
+
+    def pm_get(self, url):
+        rq = urllib.request.Request(url, headers={"User-Agent": "calldesk/1.0", "Accept": "application/json"})
+        with urllib.request.urlopen(rq, timeout=15) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def market_of(self, close):
+        """Polymarket's event id for the window closing at `close` (its slug carries the window START)."""
+        cache = self.__dict__.setdefault("_cid", {})
+        if close in cache:
+            return cache[close]
+        try:
+            ev = self.pm_get("%s/events/slug/btc-updown-15m-%d" % (self.GAMMA, close - PERIOD))
+            cid = ev.get("id")
+        except Exception:
+            cid = None
+        if cid or len(cache) > 2000:
+            cache[close] = cid
+        return cid
+
+    def trades(self, eid, cursor=None, limit=500):
+        """One page of an event's trades, newest first, and the cursor for the next (older) page. 12-28: the old
+        /trades answers 410 Gone - Polymarket's own page reads /v2/trades?event_id=..., paged by cursor."""
+        # 12-28 16:46: the same address every 3 s came back as the same (cached) answer for minutes - the live
+        # reader stopped seeing new trades at 16:39. A changing "_" makes every read a fresh one.
+        d = self.pm_get("%s/v2/trades?event_id=%s&limit=%d&taker_only=true%s&_=%d" % (
+            self.DATA, eid, limit, ("&cursor=" + urllib.parse.quote(cursor)) if cursor else "", int(time.time() * 1000)))
+        if isinstance(d, list):
+            return d, None
+        pg = d.get("pagination") or {}
+        return (d.get("data") or []), (pg.get("next_cursor") if pg.get("has_more") else None)
+
+    def as_msg(self, t, close):
+        """One Polymarket trade -> the message shape on_message reads (BUYs only)."""
+        if str(t.get("side") or "").upper() != "BUY":
+            return None
+        o = str(t.get("outcome") or "").lower()
+        side = "YES" if o == "up" else "NO" if o == "down" else None
+        w = str(t.get("proxy_wallet") or t.get("proxyWallet") or "").lower()
+        try:
+            ts = float(t.get("timestamp"))
+            px = float(t.get("price") or 0)
+            sz = float(t.get("size") or 0)
+        except (TypeError, ValueError):
+            return None
+        if not side or not w or not (close - PERIOD <= ts < close):
+            return None
+        name = str(t.get("name") or t.get("pseudonym") or (w[:6] + "…" + w[-4:]))[:40]
+        mid_ = "pm:%s:%s:%s:%s" % (t.get("transaction_hash") or t.get("transactionHash") or "", w, side, t.get("timestamp"))
+        return {"id": mid_, "type": "regular", "poly_side": side, "user": {"id": w, "name": name},
+                "created_at": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
+                "text": "%s %g at %.0fc ($%.0f)" % ("Up" if side == "YES" else "Down", round(sz, 1), px * 100, px * sz)}
+
+    def ws_forever(self):
+        """Live: this window's trades every 3 s."""
+        while True:
+            try:
+                now = self.clock()
+                close, _ = window_of(now)
+                cid = self.market_of(close)
+                if not cid:
+                    self.ws_alive = False
+                if cid:
+                    ts_, _ = self.trades(cid)
+                    newest = max([float(t.get("timestamp") or 0) for t in ts_] or [0])
+                    # alive = the newest trade it sees is recent (a window always has trades within a minute)
+                    self.ws_alive = bool(ts_) and (now - newest < 90 or now - (close - PERIOD) < 90)
+                    self.ws_at = time.time()
+                    if not self.ws_alive and now - self.__dict__.get("_stale_said", 0) > 300:
+                        self._stale_said = now
+                        self.say("  %s poly: the newest trade Polymarket gives is %ds old - reading again" % (
+                            time.strftime("%H:%M:%S"), now - newest))
+                    for t in reversed(ts_):            # oldest first, so a wallet's first buy is counted first
+                        m = self.as_msg(t, close)
+                        if m:
+                            self.on_message(m, src="poll")
+            except Exception as e:
+                if self.ws_alive:
+                    self.say("  %s poly: live read failed (%s)" % (time.strftime("%H:%M:%S"), str(e)[:100]))
+                self.ws_alive = False
+            time.sleep(3.0)
+
+    def poll_forever(self):
+        return
+
+    def backfill_run(self):
+        """The last CALLERS_DAYS days, window by window, newest first; windows already scored are skipped."""
+        c = self.cfg()
+        days = c["CALLERS_DAYS"]
+        now = self.clock()
+        with self.lock:
+            have = {r[0] for rs in self.calls.values() for r in rs}
+        done = set(self.backfill.get("windows_done") or []) | have
+        last = int(now // PERIOD * PERIOD)               # the window open now is the live reader's
+        todo = [cl for cl in range(last, int(now - days * 86400), -PERIOD) if cl not in done]
+        self.backfill.update({"state": "reading", "days_left": round(len(todo) / 96.0, 1), "msgs": 0,
+                              "windows_left": len(todo)})
+        self.save()
+        first, batch = {}, 0
+        for i, cl in enumerate(todo):
+            try:
+                cid = self.market_of(cl)
+                n_tr = 0
+                if cid:
+                    cur = None
+                    for _pg in range(40):
+                        ts_, cur = self.trades(cid, cur)
+                        n_tr += len(ts_)
+                        for t in ts_:
+                            m = self.as_msg(t, cl)
+                            if not m:
+                                continue
+                            ts = parse_ts(m["created_at"])
+                            secs = ts - (cl - PERIOD)
+                            if secs > c["CALLERS_CALL_MAX_SECS"]:
+                                continue
+                            k = (m["user"]["id"], cl)
+                            if k not in first or ts < first[k][0]:
+                                first[k] = (ts, m["poly_side"], round(secs, 1), m["text"], m["id"], m["user"]["name"])
+                        if not cur or not ts_:
+                            break
+                        time.sleep(0.15)
+                self.backfill["msgs"] = self.backfill.get("msgs", 0) + n_tr
+            except Exception as e:
+                self.say("  poly: history %s failed (%s)" % (ticker_of(cl), str(e)[:100]))
+                time.sleep(3)
+                continue
+            batch += 1
+            done.add(cl)
+            if batch >= 12 or i == len(todo) - 1:
+                self.backfill["state"] = "scoring"
+                n = self.score_history(first)
+                self.backfill.update({"state": "reading", "windows_done": sorted(done)[-800:],
+                                      "windows_left": len(todo) - i - 1,
+                                      "days_left": round((len(todo) - i - 1) / 96.0, 1),
+                                      "calls": self.backfill.get("calls", 0) + n})
+                self.save()
+                self.say("  %s poly: history to %s scored (%d bets) - %d windows left, %d listed" % (
+                    time.strftime("%H:%M:%S"), ticker_of(cl), n, len(todo) - i - 1, len(self.listed(fresh=True))))
+                first, batch = {}, 0
+            time.sleep(0.1)
+        self.backfill.update({"state": "done", "finished": self.clock()})
+        self.save()
+
+
+# ---------------------------------------------------------------- the app's Match Caller box
+def set_match(here, user_id, on=None, stake=None, dd=None, max_stake=None, rest=None, kind="callers"):
+    """Called by app_server for POST /api/callers (kind "bettors": /api/bettors). Returns (status, message)."""
+    uid = str(user_id or "")
+    if not uid:
+        return "refused", "Which caller?"
+    path = os.path.join(here, FILES.get(kind, FILES["callers"])["match"])
+    try:
+        with open(path) as f:
+            m = json.load(f)
+        if not isinstance(m, dict):
+            m = {}
+    except Exception:
+        m = {}
+    cur = dict(m.get(uid) or {})
+    if stake is not None and stake != "":
+        try:
+            s = round(float(stake), 2)
+        except (TypeError, ValueError):
+            return "refused", "Stake must be a dollar amount"
+        top = float(max_stake or DEF["CALLERS_MAX_STAKE"])
+        if not 1 <= s <= top:
+            return "refused", "Stake must be between $1 and $%g" % top
+        cur["stake"] = s
+    if dd is not None:
+        if dd == "" or dd is False:
+            cur["dd"] = None
+        else:
+            try:
+                x = float(dd)
+            except (TypeError, ValueError):
+                return "refused", "Double Down must be a price like .30"
+            if x >= 1:
+                x = x / 100.0                 # "30" means 30c
+            x = round(x, 2)
+            if not 0.01 <= x <= 0.99:
+                return "refused", "Double Down must be between 1c and 99c"
+            cur["dd"] = x
+    if rest is not None:
+        if rest == "" or rest is False:
+            cur["rest"] = None
+        else:
+            try:
+                x = float(rest)
+            except (TypeError, ValueError):
+                return "refused", "Over max: rest at must be a price like .65"
+            if x >= 1:
+                x = x / 100.0
+            x = round(x, 2)
+            if not 0.01 <= x <= 0.99:
+                return "refused", "Over max: rest at must be between 1c and 99c"
+            cur["rest"] = x
+    if on is not None:
+        cur["on"] = bool(on)
+    if cur.get("on") and not cur.get("stake"):
+        return "refused", "Set a stake before matching"
+    m[uid] = cur
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(m, f, indent=1)
+    os.replace(tmp, path)
+    extra = (", Double Down at %dc" % round(cur["dd"] * 100) if cur.get("dd") else "") + \
+        (", over max rest at %dc" % round(cur["rest"] * 100) if cur.get("rest") else "")
+    return "confirmed", ("Matching ON - $%g a call%s" % (cur["stake"], extra)) if cur.get("on") else \
+        ("Saved - not matching" if cur.get("stake") else "Matching OFF")
+
+
+def set_paper(here, user_id, user=None, on=None, stake=None, budget=None, dd=None, rest=None, reset=False,
+              kind="callers"):
+    """POST /api/callers_paper. Paper trading settings for one caller (callers_paper.json). Turning it on the first
+    time, or Reset, starts the results over from now. Returns (status, message)."""
+    uid = str(user_id or "")
+    if not uid:
+        return "refused", "Which caller?"
+    path = os.path.join(here, FILES.get(kind, FILES["callers"])["paper"])
+    try:
+        with open(path) as f:
+            m = json.load(f)
+        if not isinstance(m, dict):
+            m = {}
+    except Exception:
+        m = {}
+    cur = dict(m.get(uid) or {})
+
+    def money_(x, what, lo, hi):
+        try:
+            v = round(float(str(x).replace("$", "").replace(",", "")), 2)
+        except (TypeError, ValueError):
+            raise ValueError("%s must be a dollar amount" % what)
+        if not lo <= v <= hi:
+            raise ValueError("%s must be between $%g and $%g" % (what, lo, hi))
+        return v
+
+    def price_(x, what):
+        if x == "" or x is False:
+            return None
+        try:
+            v = float(str(x).replace("c", "").replace("¢", ""))
+        except (TypeError, ValueError):
+            raise ValueError("%s must be a price like .30" % what)
+        if v >= 1:
+            v = v / 100.0
+        v = round(v, 2)
+        if not 0.01 <= v <= 0.99:
+            raise ValueError("%s must be between 1c and 99c" % what)
+        return v
+    try:
+        if budget not in (None, ""):
+            cur["budget"] = money_(budget, "Budget", 1, 1000000)
+        if stake not in (None, ""):
+            cur["stake"] = money_(stake, "Stake", 0.5, 100000)
+        if dd is not None:
+            cur["dd"] = price_(dd, "Double Down")
+        if rest is not None:
+            cur["rest"] = price_(rest, "Over max: rest at")
+    except ValueError as e:
+        return "refused", str(e)
+    if user:
+        cur["user"] = str(user)[:40]
+    if on is not None:
+        cur["on"] = bool(on)
+    if cur.get("on"):
+        if not cur.get("budget") or not cur.get("stake"):
+            return "refused", "Set a budget and a stake per call first"
+        if cur["stake"] > cur["budget"]:
+            return "refused", "The stake is more than the whole budget"
+    fresh = False
+    if reset or (cur.get("on") and not cur.get("started")):
+        cur["started"] = round(time.time(), 1)
+        fresh = True
+    m[uid] = cur
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(m, f, indent=1)
+    os.replace(tmp, path)
+    if reset:
+        return "confirmed", "Paper results start over from now - $%g budget" % (cur.get("budget") or 0)
+    if cur.get("on"):
+        return "confirmed", "Paper trading %s - $%g a call from a $%g budget%s%s" % (
+            "started" if fresh else "ON", cur["stake"], cur["budget"],
+            (", Double Down at %dc" % round(cur["dd"] * 100)) if cur.get("dd") else "",
+            (", over max rest at %dc" % round(cur["rest"] * 100)) if cur.get("rest") else "")
+    return "confirmed", "Paper trading OFF - results kept" if cur.get("started") else "Saved - paper trading off"
+
+
+def run(log=None, lock_path=LOCK):
+    here = os.path.dirname(os.path.abspath(__file__))
+    os.chdir(here)
+
+    def say(*a):
+        line = " ".join(str(x) for x in a)
+        if log:
+            try:
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:
+                pass
+        else:
+            print(line)
+    try:
+        import martingale as mg
+        lock = mg.take_lock(lock_path)
+        while lock is None:
+            time.sleep(30)
+            lock = mg.take_lock(lock_path)
+    except Exception:
+        pass
+    cb = Callers(kt.load_key(), here=here, say=say)
+    c = cb.cfg()
+    say("===== callers started %s =====" % datetime.now(timezone.utc).isoformat())
+    say("  reading Kalshi's BTC 15-min chat anonymously (no sign-in). Listing callers %d%%+ over %d+ calls, "
+        "verified over %d. Match Caller %s, max %.0fc a contract." % (
+            round(c["CALLERS_LIST_ACC"] * 100), c["CALLERS_MIN_CALLS"], c["CALLERS_VERIFIED_CALLS"],
+            "ON" if c["CALLERS_ENABLED"] else "OFF", c["CALLERS_MAX_PRICE"] * 100))
+    for f, nm in ((cb.ws_forever, "callers-ws"), (cb.poll_forever, "callers-poll"),
+                  (cb.mids_forever, "callers-mids"), (cb.backfill_run, "callers-history")):
+        threading.Thread(target=f, daemon=True, name=nm).start()
+    threading.Thread(target=run_bettors, args=(log, cb), daemon=True, name="bettors").start()
+    threading.Thread(target=run_bettors, args=(log, cb, PolyBettors, "poly"), daemon=True, name="poly").start()
+    cb.loop()
+
+
+def run_bettors(log=None, cb=None, cls=None, word="bettors"):
+    """12-27: Bettors beside Callers, in the same process (its own chat connection, files and log)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    cls = cls or Bettors
+    blog = os.path.join(os.path.dirname(log) or here, "%s_console.log" % word) if log else None
+
+    def say(*a):
+        line = " ".join(str(x) for x in a)
+        if blog:
+            try:
+                with open(blog, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:
+                pass
+        else:
+            print(line)
+    try:
+        bb = cls(kt.load_key(), here=here, say=say)
+        if cb is not None:
+            bb.mid = cb.mid              # one book reader for both (Kalshi rate-limits): Callers' 2 s prices
+        c = bb.cfg()
+        say("===== %s started %s =====" % (word, datetime.now(timezone.utc).isoformat()))
+        say("  reading %s. Listing bettors +%g edge over %d+ bets. Match %s." % (
+            "Polymarket's BTC 15-min trades" if word == "poly" else "the positions on Kalshi's BTC 15-min chat",
+            c["BETTORS_LIST_EDGE"], c["BETTORS_MIN_BETS"], "ON" if bb.enabled(c) else "OFF"))
+        for f, nm in ((bb.ws_forever, word + "-ws"), (bb.poll_forever, word + "-poll"),
+                      (bb.backfill_run, word + "-history")) + (((bb.mids_forever, word + "-mids"),) if cb is None else ()):
+            threading.Thread(target=f, daemon=True, name=nm).start()
+        bb.loop()
+    except Exception as e:
+        say("  %s stopped: %s" % (word, e))
+
+
+
+# ---------------------------------------------------------------- self-test
+def selftest():
+    import tempfile
+    ok = [0, 0]
+
+    def check(name, cond):
+        ok[0 if cond else 1] += 1
+        print(("  PASS " if cond else "  FAIL ") + name)
+
+    calls = {"Down": "NO", "DOWN!!": "NO", "Up": "YES", "UPPPP": "YES", "going up": "YES", "Down we go!": "NO",
+             "Hold up up": "YES", "This ends down": "NO", "Up will win": None, "Ending will be up": "YES",
+             "claude leaning down, nothing wild yet": "NO", "read changed: down": "NO",
+             "pivot time, bot moved over to up": "YES", "📉📉": "NO", "🚀🚀🚀": "YES", "GREEN": "YES", "red 🔴": "NO",
+             "over": "YES", "under": "NO", "Full ride down": "NO", "Take the down": "NO", "pump it": "YES",
+             "Now it goes up": "YES", "Ts going down": "NO",
+             # junk
+             "what's up guys": None, "calm down": None, "down bad": None, "down $50 today": None,
+             "It's up": None, "it's down": None, "still up": None, "should have held my down": None,
+             "went down": None, "who's calling?": None, "up or down?": None, "Up then down": None,
+             "not up": None, "scam": None, "the market is red today and we are all crying about it": None,
+             "✅ CASHED OUT 40 UP @ 95¢": None, "I called the down last time": None, "up 200 today": None,
+             "game over": None, "red flag": None, "in the red": None, "wake up": None, "Cash them UPs": None,
+             "we are going to see a big move soon": None, "slid down": None, "lol up": None,
+             "x" * 90 + " up": None, "This down is very real": "NO", "Ups": "YES"}
+    for t, want in calls.items():
+        got = classify(t)
+        check("classify %r -> %s" % (t[:40], want), got == want)
+
+    # windows and tickers
+    close, secs = window_of(1798251300 - 600)
+    check("window_of: close and seconds", close == 1798251300 and abs(secs - 300) < 1e-9)
+    check("ticker for 12-25 21:30 ET", ticker_of(1798252200) == "KXBTC15M-26DEC252130-30")
+    check("channel for 12-25 21:00 ET", channel_of(1798250400) == "kxbtc15m_20261225")
+
+    class FakeTrade:
+        def __init__(s):
+            s.buys, s.rests, s.cancels, s.res, s.yb, s.ya, s.bal, s.h, s.fill = [], [], [], {}, 0.40, 0.42, 500.0, 0.0, 0
+
+        def book(s, t): return (s.yb, s.ya)
+        def balance(s): return s.bal
+        def held(s, t): return s.h
+
+        def buy(s, t, side, n, lim):
+            s.buys.append((t, side, n, lim))
+            return n, (s.ya if side == "YES" else round(1 - s.yb, 2))
+
+        def rest(s, t, side, price, n):
+            s.rests.append((t, side, price, n))
+            return "oid1", 2
+
+        def filled(s, oid): return s.fill
+        def cancel(s, oid, xi): s.cancels.append(oid)
+        def result(s, t): return s.res.get(t, "")
+        def results_since(s, ts): return {}
+        def minute_mids(s, t, close): return [None] * 15
+        def minute_asks(s, t, close): return [None] * 15
+
+    d = tempfile.mkdtemp()
+    with open(os.path.join(d, "config.json"), "w") as f:
+        json.dump({"CALLERS_MIN_CALLS": 3, "CALLERS_VERIFIED_CALLS": 4, "MIN_BALANCE": 5.0}, f)
+    T = [1798250400.0]
+    tr = FakeTrade()
+    out = []
+    cb = Callers(here=d, say=out.append, clock=lambda: T[0], trade=tr)
+    cb.match = lambda *a: Callers.match(cb, *a)            # run matches inline in the test
+    cb.maybe_match = lambda uid, name, close, side, ts: (cb.matches().get(uid) or {}).get("on") and \
+        cb.match(uid, name, close, side, cb.matches()[uid])
+
+    def msg(i, uid, text, ts):
+        return {"id": "m%d" % i, "type": "regular", "created_at": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
+                "user": {"id": uid, "name": uid.upper()}, "text": text}
+
+    # 5 windows: alice calls right 4 of 5, bob right 1 of 5, carl only after 12:00 (ignored)
+    i = 0
+    for w in range(5):
+        start = 1798250400 + w * 900
+        close = start + 900
+        T[0] = start + 100
+        i += 1
+        cb.on_message(msg(i, "alice", "up", start + 60))
+        i += 1
+        cb.on_message(msg(i, "alice", "down", start + 90))          # a flip - first call counts
+        i += 1
+        cb.on_message(msg(i, "bob", "down", start + 120))
+        i += 1
+        cb.on_message(msg(i, "carl", "up", start + 800))            # 13:20 in - not a call that counts
+        i += 1
+        cb.on_message(msg(i, "dan", "what's up", start + 30))       # junk
+        tr.res[ticker_of(close)] = "yes" if w < 4 else "no"
+        T[0] = close + 30
+        cb.settle()
+    st = cb.stats()
+    check("alice 4 of 5 (first call per window counts, not the flip)", st["alice"]["n"] == 5 and st["alice"]["k"] == 4)
+    check("bob 1 of 5", st["bob"]["n"] == 5 and st["bob"]["k"] == 1)
+    check("carl's late calls don't count", "carl" not in st)
+    check("junk isn't a call", "dan" not in st)
+    lst = cb.listed(fresh=True)
+    check("only alice is listed (80%, 5 calls >= 3)", [s["user_id"] for s in lst] == ["alice"])
+    check("alice verified (more than 4 calls)", lst[0]["verified"] is True)
+    check("calls file written", os.path.exists(os.path.join(d, CALLS)))
+    cb2 = Callers(here=d, say=out.append, clock=lambda: T[0], trade=tr)
+    check("record survives a restart", cb2.stats()["alice"]["k"] == 4)
+
+    # the odds fix re-prices calls once
+    import csv as _csv
+    with open(os.path.join(d, CALLS), newline="", encoding="utf-8") as f:
+        ids = [r["msg_id"] for r in _csv.DictReader(f)]
+    with open(os.path.join(d, "callers_odds_fix.json"), "w") as f:
+        json.dump({ids[0]: 0.66}, f)
+    cbf = Callers(here=d, say=out.append, clock=lambda: T[0], trade=tr)
+    with open(os.path.join(d, CALLS), newline="", encoding="utf-8") as f:
+        rr = list(_csv.DictReader(f))
+    check("odds fix: one call re-priced to 66c, file renamed", rr[0]["odds"] == "0.66" and
+          os.path.exists(os.path.join(d, "callers_odds_fix.json.applied")) and cbf.stats()["alice"]["n"] == 5)
+    # live odds are the ask of the called side
+    cb.mid[ticker_of(1798250400 + 900 * 30)] = (0.40, 0.42, T[0])
+    check("live odds: UP pays the yes ask 42c, DOWN pays 60c",
+          cb.odds_now(1798250400 + 900 * 30, "YES") == 0.42 and cb.odds_now(1798250400 + 900 * 30, "NO") == 0.6)
+    # Match Caller
+    st_, m_ = set_match(d, "alice", on=True)
+    check("can't match without a stake", st_ == "refused")
+    st_, m_ = set_match(d, "alice", on=True, stake=20, dd=".30")
+    check("match set: $20, dd 30c", st_ == "confirmed" and cb.matches()["alice"] == {"on": True, "stake": 20.0, "dd": 0.30})
+    st_, m_ = set_match(d, "alice", dd="25")
+    check("dd '25' means 25c", cb.matches()["alice"]["dd"] == 0.25)
+    set_match(d, "alice", dd=".30")
+    start = 1798250400 + 5 * 900
+    close = start + 900
+    T[0] = start + 61
+    i += 1
+    cb.on_message(msg(i, "alice", "UP", start + 60))
+    check("matched: bought UP at 42c, limit 45c", tr.buys and tr.buys[-1][1] == "YES" and tr.buys[-1][3] == 0.45)
+    n = tr.buys[-1][2]
+    check("stake respected ($20 at 42c = %d contracts)" % n, n * 0.42 + fee(n, 0.42) <= 20 and n >= 40)
+    check("double down resting at 30c for the same $20", tr.rests and tr.rests[-1][2] == 0.30 and
+          tr.rests[-1][3] * 0.30 <= 20 and tr.rests[-1][3] >= 60)
+    i += 1
+    cb.on_message(msg(i, "alice", "UP", start + 70))
+    check("one match per caller per window", len(tr.buys) == 1)
+    # DD fills 30 of them, then settles a win
+    tr.fill = 30
+    T[0] = close - 4
+    cb.watch_dd()
+    check("dd cancelled at the close, 30 filled", tr.cancels == ["oid1"] and cb.bets[0]["dd"]["n"] == 30)
+    tr.res[ticker_of(close)] = "yes"
+    T[0] = close + 30
+    cb.settle()
+    r = cb.recent_bets[-1]
+    want = round((n + 30) - (n * 0.42 + fee(n, 0.42)) - (30 * 0.30 + fee(30, 0.30)), 2)
+    check("bet settled won, pnl %.2f" % want, r["note"] == "won" and abs(r["pnl"] - want) < 0.02)
+    # the cap
+    start += 900
+    close = start + 900
+    T[0] = start + 61
+    tr.yb, tr.ya = 0.72, 0.74
+    i += 1
+    cb.on_message(msg(i, "alice", "up", start + 60))
+    check("over 70c: not bought", len(tr.buys) == 1 and any("over the 70c limit" in x for x in out))
+    # over max with "rest at" set: a resting order instead, filled later, then Double Down, cancelled at close
+    set_match(d, "alice", rest=".65")
+    check("rest '.65' saved", cb.matches()["alice"]["rest"] == 0.65)
+    start += 900
+    close = start + 900
+    T[0] = start + 61
+    tr.yb, tr.ya = 0.72, 0.74
+    nr = len(tr.rests)
+    i += 1
+    cb.on_message(msg(i, "alice", "up", start + 60))
+    check("over 70c with rest at 65c: resting order placed", len(tr.rests) == nr + 1 and tr.rests[-1][2] == 0.65
+          and len(tr.buys) == 1 and cb.bets and cb.bets[-1]["state"] == "resting")
+    tr.fill = 10
+    T[0] = start + 200
+    cb.watch_rest()
+    b = cb.bets[-1]
+    check("resting order fills 10 -> Double Down goes in at 30c", b["n"] == 10 and b.get("dd") and len(tr.rests) == nr + 2)
+    T[0] = close - 4
+    cb.watch_rest()
+    check("at the close the rest is cancelled and the bet is open with 10", b["state"] == "open" and b["n"] == 10)
+    tr.fill = 0
+    cb.watch_dd()
+    tr.res[ticker_of(close)] = "no"
+    T[0] = close + 30
+    cb.settle()
+    check("lost: pnl = -(10 x 65c)", abs(cb.recent_bets[-1]["pnl"] + 6.5) < 0.01)
+    # 12-28 Michael: a matched bet sold from the Scalp tab shows sold and is booked at the bid seen then
+    start += 900
+    close = start + 900
+    sb = {"state": "open", "ticker": ticker_of(close), "side": "YES", "n": 10, "cost": 5.0, "entry": 0.5,
+          "close": close, "user": "ZED", "user_id": "zed", "at": start + 60}
+    cb.bets.append(sb)
+    tr.h, tr.yb, tr.ya = 10, 0.80, 0.82
+    T[0] = start + 200
+    cb.watch_sold()
+    check("sold check: still held -> not sold", not sb.get("sold"))
+    tr.h = 0
+    T[0] += 11
+    cb.watch_sold()
+    check("... one read showing it gone isn't enough", not sb.get("sold"))
+    T[0] += 11
+    cb.watch_sold()
+    check("... two reads -> marked sold at the 80c bid", (sb.get("sold") or {}).get("price") == 0.8
+          and cb.view()["matching"] is not None)
+    tr.res[ticker_of(close)] = "no"
+    T[0] = close + 30
+    cb.settle()
+    check("... booked as sold: 10 x 80c - $5.00 = +$3.00 (not the -$5 loss at the result)",
+          cb.recent_bets[-1]["note"] == "sold" and abs(cb.recent_bets[-1]["pnl"] - 3.0) < 0.01)
+    # never fills -> dropped
+    start += 900
+    close = start + 900
+    T[0] = start + 61
+    i += 1
+    cb.on_message(msg(i, "alice", "up", start + 60))
+    T[0] = close - 4
+    cb.watch_rest()
+    check("a rest that never fills is cancelled and dropped", not any(x["close"] == close for x in cb.bets)
+          and any("never filled" in x for x in out))
+    # 12-28 the turn-off-matching toggle: a resting match is cancelled as soon as matching is switched off
+    cfgp_ = os.path.join(d, "config.json")
+    cfg_was = open(cfgp_).read() if os.path.exists(cfgp_) else None
+    start += 900
+    close = start + 900
+    T[0] = start + 61
+    i += 1
+    cb.on_message(msg(i, "alice", "up", start + 60))
+    check("(rest placed for the switch-off test)", any(x["close"] == close and x["state"] == "resting" for x in cb.bets))
+    c_ = json.loads(cfg_was) if cfg_was else {}
+    with open(cfgp_, "w") as f:
+        json.dump(dict(c_, CALLERS_ENABLED=False), f)
+    T[0] = start + 70
+    cb.watch_rest()
+    check("matching switched off: the resting match is cancelled at once, minutes before the close",
+          not any(x["close"] == close for x in cb.bets))
+    if cfg_was is None:
+        os.remove(cfgp_)
+    else:
+        with open(cfgp_, "w") as f:
+            f.write(cfg_was)
+    set_match(d, "alice", rest="")
+    # holds the other side
+    tr.yb, tr.ya, tr.h = 0.40, 0.42, -10
+    start += 900
+    T[0] = start + 61
+    i += 1
+    cb.on_message(msg(i, "alice", "up", start + 60))
+    check("account holds DOWN: no UP match", len(tr.buys) == 1 and any("other side" in x for x in out))
+    tr.h = 0
+    # floor
+    tr.bal = 20.0
+    start += 900
+    T[0] = start + 61
+    i += 1
+    cb.on_message(msg(i, "alice", "up", start + 60))
+    check("balance floor respected", len(tr.buys) == 1 and any("floor" in x for x in out))
+    tr.bal = 500.0
+    # off the list -> not matched
+    set_match(d, "bob", on=True, stake=10)
+    start += 900
+    T[0] = start + 61
+    i += 1
+    cb.on_message(msg(i, "bob", "down", start + 60))
+    check("a matched caller off the list isn't matched", len(tr.buys) == 1 and any("not on the list" in x for x in out))
+    # CALLERS_ENABLED off
+    with open(os.path.join(d, "config.json"), "w") as f:
+        json.dump({"CALLERS_MIN_CALLS": 3, "CALLERS_VERIFIED_CALLS": 4, "CALLERS_ENABLED": False}, f)
+    start += 900
+    T[0] = start + 61
+    i += 1
+    cb.on_message(msg(i, "alice", "up", start + 60))
+    check("master switch off: no buy", len(tr.buys) == 1 and any("CALLERS_ENABLED is off" in x for x in out))
+    v = cb.view()
+    check("view lists alice with her match settings", v["callers"][0]["user"] == "ALICE" and
+          v["callers"][0]["match"]["on"] and v["callers"][0]["bets"][0] == 2)
+    check("view shows bob as matched but off the list", any(x["user_id"] == "bob" for x in v["matched_off_list"]))
+    # activity: alice posted a minute ago -> active; an hour and a bit of silence -> not active
+    T[0] = cb.seen_at["alice"] + 60
+    v = cb.view()
+    check("alice active (posted in the last hour)", v["callers"][0]["active"] is True)
+    T[0] = cb.seen_at["alice"] + 3700
+    cb.list_cache = (0.0, [])
+    check("alice not active after an hour", cb.view()["callers"][0]["active"] is False)
+    i += 1
+    cb.on_message(msg(i, "alice", "lol nice", T[0] - 5))                    # chatting counts as active
+    cb.list_cache = (0.0, [])
+    check("any message makes her active again", cb.view()["callers"][0]["active"] is True)
+    T[0] = cb.seen_at["alice"] + 8 * 86400
+    cb.list_cache = (0.0, [])
+    v = cb.view()
+    check("quiet 8 days: on the inactive list, still judged on her last week",
+          not v["callers"] and v["inactive"] and v["inactive"][0]["user_id"] == "alice" and v["inactive"][0]["n"] >= 5)
+    cb.save()
+    cb3 = Callers(here=d, say=out.append, clock=lambda: T[0], trade=tr)
+    check("activity survives a restart", abs(cb3.seen_at.get("alice", 0) - cb.seen_at["alice"]) < 1)
+    d1 = cb.last_day("alice", T[0])
+    check("24h reading: none for alice 8 days later", d1 is None)
+    d1 = cb.last_day("alice", 1798250400 + 5 * 900 + 30)
+    check("24h reading: alice 4 of 5 in her day", d1 and d1["n"] == 5 and d1["k"] == 4 and d1["acc"] == 80.0)
+    st_, m_ = set_match(d, "alice", on=False)
+    check("match off", st_ == "confirmed" and cb.matches()["alice"]["on"] is False and cb.matches()["alice"]["stake"] == 20)
+    # late join: carl calls first, THEN gets matched (he has to be listed - give him a record)
+    for w in range(5):
+        cb.calls.setdefault("carl", []).append([1798250400 + (30 + w) * 900, "YES", True, 0.5])
+    T[0] = 1798250400 + 40 * 900 + 100
+    cb.list_cache = (0.0, [])
+    tr.h, tr.bal = 0, 500.0
+    with open(os.path.join(d, "config.json"), "w") as f:
+        json.dump({"CALLERS_MIN_CALLS": 3, "CALLERS_VERIFIED_CALLS": 4}, f)
+    tr.yb, tr.ya = 0.40, 0.42
+    start = 1798250400 + 40 * 900
+    close = start + 900
+    T[0] = start + 100
+    i += 1
+    cb.on_message(msg(i, "carl", "down", start + 90))
+    nb = len(tr.buys)
+    set_match(d, "carl", on=True, stake=10)
+    cb.match = lambda *a: Callers.match(cb, *a)
+    import threading as _th
+    _orig = _th.Thread
+    class _Now:                                   # run the join inline
+        def __init__(s, target=None, args=(), **k): s.t, s.a = target, args
+        def start(s): s.t(*s.a)
+    _th.Thread = _Now
+    try:
+        T[0] = start + 200
+        cb.late_join()
+        check("matched after the call: joins the window now", len(tr.buys) == nb + 1 and tr.buys[-1][1] == "NO")
+        cb.late_join()
+        check("...only once", len(tr.buys) == nb + 1)
+        start += 900
+        close = start + 900
+        T[0] = start + 30
+        i += 1
+        cb.on_message(msg(i, "carl", "up", start + 20))
+        nb = len(tr.buys)
+        T[0] = start + 800                         # 13:20 in: too late to join
+        set_match(d, "carl", on=True, stake=10)
+        cb.tried.discard(("carl", close))
+        cb.late_join()
+        check("no late join with under 3 minutes left", len(tr.buys) == nb)
+    finally:
+        _th.Thread = _orig
+    set_match(d, "carl", on=False)
+    # 12-26: a broken state file -> the backup; days already in the calls file aren't read again
+    cb.backfill = {"state": "done", "days_done": ["x"]}
+    cb._bak_at = 0
+    cb.save()
+    with open(os.path.join(d, STATE), "w") as f:
+        f.write("{broken")
+    cbk = Callers(here=d, say=out.append, clock=lambda: T[0], trade=tr)
+    check("broken state file: started from the backup", cbk.backfill.get("days_done") == ["x"] and
+          any("from the backup" in x for x in out))
+    reads = []
+    cbk.query = lambda ch, body, *a, **k: (reads.append(ch), (200, {"messages": []}))[1]
+    for w in range(210):                       # a full day of calls on 12-24 ET
+        cbk.calls.setdefault("u%d" % w, []).append([1798088400 + 900 + w * 300, "YES", True, 0.5])
+    cbk.backfill = {"state": "waiting"}
+    T0 = T[0]
+    T[0] = 1798088400 + 3 * 86400
+    cbk.clock = lambda: T[0]
+    mk_ = os.path.join(d, cbk.F_STATE + ".reread1")
+    if os.path.exists(mk_):
+        os.remove(mk_)
+    cbk.backfill_run()
+    check("12-28: the one full re-read reads every day once (12-24 included) and leaves its marker",
+          "kxbtc15m_20261224" in reads and os.path.exists(mk_))
+    del reads[:]
+    cbk.backfill = {"state": "waiting"}
+    cbk.backfill_run()
+    check("a day already in the calls file isn't read again", "kxbtc15m_20261224" not in reads and reads)
+    # 12-28 Michael: a page shorter than 300 no longer ends the day - only an empty page does
+    pages = {"n": 0}
+
+    def q2(ch, body, *a, **k):
+        if ch != "kxbtc15m_20261227":
+            return 200, {"messages": []}
+        pages["n"] += 1
+        if pages["n"] > 3:
+            return 200, {"messages": []}
+        base = 1798088400 + 3 * 86400 - pages["n"] * 2000
+        return 200, {"messages": [{"id": "pg%d-%d" % (pages["n"], j), "created_at": time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(base + j)), "text": "hi", "type": "regular",
+            "user": {"id": "x%d" % j}} for j in range(120)]}
+    cbk.query = q2
+    cbk.backfill = {"state": "waiting"}
+    cbk.backfill_run()
+    check("... it keeps paging past short pages (3 pages of 120 read, then the empty one)",
+          pages["n"] == 4 and cbk.backfill.get("day_msgs", {}).get("1227") == 360)
+    T[0] = T0
+    # 12-27: paper trading
+    dp = tempfile.mkdtemp()
+    with open(os.path.join(dp, "config.json"), "w") as f:
+        json.dump({"CALLERS_MAX_PRICE": 0.70}, f)
+    TP = [1798250400.0]
+    trp = FakeTrade()
+    cp = Callers(here=dp, say=out.append, clock=lambda: TP[0], trade=trp)
+    cp.maybe_match = lambda *a: None
+    check("paper: refused without a budget", set_paper(dp, "pam", on=True, stake=10)[0] == "refused")
+    check("paper: stake over the budget refused", set_paper(dp, "pam", on=True, stake=50, budget=20)[0] == "refused")
+    st, ms = set_paper(dp, "pam", user="PAM", on=True, stake=10, budget=25, dd=".30", rest=".65")
+    check("paper: turned on", st == "confirmed" and cp.papers()["pam"]["started"] > 0)
+    _pm = cp.papers()
+    _pm["pam"]["started"] = TP[0]                       # the test clock is behind the real one
+    with open(os.path.join(dp, PAPER), "w") as f:
+        json.dump(_pm, f)
+    cl1 = 1798250400 + 900
+    cp.mid[ticker_of(cl1)] = (0.48, 0.50, TP[0] + 60)
+    TP[0] += 60
+    cp.on_message(msg(9001, "pam", "up", TP[0]))
+    b = cp.paper_open[0] if cp.paper_open else {}
+    check("paper: bought at the ask with the fee", b.get("n") == 19 and b.get("entry") == 0.5 and
+          abs(b.get("cost", 0) - (9.5 + fee(19, 0.5))) < 1e-6)
+    check("paper: Double Down waiting at 30c", (b.get("dd") or {}).get("price") == 0.30)
+    check("paper: cash holds the bet and the DD back", abs(cp.paper_cash("pam") - (25 - b["cost"] - 10)) < 0.01)
+    cp.on_message(msg(9002, "pam", "down", TP[0] + 5))
+    check("paper: first call only", len(cp.paper_open) == 1)
+    TP[0] += 100
+    cp.mid[ticker_of(cl1)] = (0.71, 0.72, TP[0])                 # UP ask 72, DOWN ask 29
+    cp.paper_watch(TP[0])
+    check("paper: DD not filled while the UP ask is 72c", not b["dd"]["n"])
+    cp.mid[ticker_of(cl1)] = (0.28, 0.30, TP[0])
+    cp.paper_watch(TP[0])
+    check("paper: DD filled when the ask came down to 30c", b["dd"]["n"] == 31 and abs(b["dd_cost"] - (9.3 + fee(31, .3))) < 1e-6)
+    TP[0] = cl1 + 30
+    trp.res[ticker_of(cl1)] = "yes"
+    cp.paper_settle(TP[0])
+    v = cp.paper_view("pam", cp.papers()["pam"], TP[0])
+    want = round(50 - b["cost"] - b["dd_cost"], 2)
+    check("paper: settled a win with the DD", not cp.paper_open and v["bets"] == 1 and v["won"] == 1 and abs(v["pnl"] - want) < 0.01)
+    check("paper: balance = budget + P&L", abs(v["balance"] - (25 + want)) < 0.01)
+    cl2 = cl1 + 900
+    TP[0] = cl1 + 60
+    cp.mid[ticker_of(cl2)] = (0.79, 0.80, TP[0])
+    cp.on_message(msg(9003, "pam", "up", TP[0]))
+    b2 = cp.paper_open[0] if cp.paper_open else {}
+    check("paper: over the max -> resting at 65c", b2.get("how") == "resting" and b2.get("entry") == 0.65)
+    TP[0] = cl2 - 3
+    cp.paper_watch(TP[0])
+    v = cp.paper_view("pam", cp.papers()["pam"], TP[0])
+    check("paper: a rest that never filled is a skip, not a bet", not cp.paper_open and v["bets"] == 1 and
+          v["skips"].get("never filled") == 1)
+    set_paper(dp, "pam", budget=5)
+    cl3 = cl2 + 900
+    TP[0] = cl2 + 60
+    cp.mid[ticker_of(cl3)] = (0.48, 0.50, TP[0])
+    cp.on_message(msg(9004, "pam", "up", TP[0]))
+    v = cp.paper_view("pam", cp.papers()["pam"], TP[0])
+    check("paper: out of budget is skipped", (v["cash"] >= 10) or v["skips"].get("out of budget") == 1)
+    cp2 = Callers(here=dp, say=out.append, clock=lambda: TP[0], trade=trp)
+    v2 = cp2.paper_view("pam", cp2.papers()["pam"], TP[0])
+    check("paper: results read back after a restart", v2["bets"] == 1 and v2["won"] == 1)
+    check("paper: reset starts over", set_paper(dp, "pam", reset=True)[0] == "confirmed" and
+          cp2.paper_view("pam", cp2.papers()["pam"], TP[0] + 1)["bets"] == 0)
+    check("paper: shows in the app's view", "pam" in cp2.view(TP[0]).get("paper", {}))
+    # 12-27: Bettors - the position badge on chat messages
+    db = tempfile.mkdtemp()
+    with open(os.path.join(db, "config.json"), "w") as f:
+        json.dump({"BETTORS_MIN_BETS": 3, "BETTORS_LIST_EDGE": 3}, f)
+    TB = [1798250400.0]
+    trb = FakeTrade()
+    bb = Bettors(here=db, say=out.append, clock=lambda: TB[0], trade=trb)
+    bb.maybe_match = lambda *a: None
+
+    def pmsg(i, uid, ts, side, tk, cost=15, text="Oh yeah up is goated"):
+        m = msg(i, uid, text, ts)
+        m.update({"position_side": side, "position_market_ticker": tk, "position_cost_usd": cost,
+                  "position_text": ("Up $%g" if side == "yes" else "Down $%g") % cost})
+        return m
+    w0 = 1798250400 + 900
+    check("bettors: a badge on this window is a bet", bb.extract(pmsg(1, "x", w0 - 600, "yes", ticker_of(w0)), w0 - 600) == "YES")
+    check("bettors: a badge on another window isn't", bb.extract(pmsg(1, "x", w0 - 600, "no", ticker_of(w0 + 900)), w0 - 600) is None)
+    check("bettors: no badge, no bet - whatever the text says", bb.extract(msg(1, "x", "UP UP UP", w0 - 600), w0 - 600) is None)
+    check("bettors: label shows the badge", bb.label(pmsg(1, "x", w0, "yes", "t")).startswith("Up $15"))
+    # sharp wins 4 of 5 at ~50c (edge +30), lucky wins 4 of 5 at ~90c (edge -10)
+    for w in range(5):
+        cl = 1798250400 + (w + 1) * 900
+        t0 = cl - 600
+        TB[0] = t0
+        bb.mid[ticker_of(cl)] = (0.48, 0.50, t0)
+        win_yes = w != 4
+        bb.on_message(pmsg(100 + w, "sharp", t0, "yes" if win_yes else "yes", ticker_of(cl)))
+        bb.mid[ticker_of(cl)] = (0.88, 0.90, t0 + 1)
+        TB[0] = t0 + 1
+        bb.on_message(pmsg(200 + w, "lucky", t0 + 1, "yes", ticker_of(cl)))
+        bb.on_message(pmsg(300 + w, "sharp", t0 + 2, "no", ticker_of(cl)))      # a later badge doesn't change it
+        trb.res[ticker_of(cl)] = "yes" if w != 4 else "no"
+        TB[0] = cl + 30
+        bb.settle(TB[0])
+    st = bb.stats(TB[0])
+    check("bettors: one bet per person per window, the first badge", st["sharp"]["n"] == 5 and st["sharp"]["k"] == 4)
+    check("bettors: edge from the ask when the badge showed", abs(st["sharp"]["edge"] - 0.30) < 1e-6 and abs(st["lucky"]["edge"] + 0.10) < 1e-6)
+    ls = bb.listed(TB[0], fresh=True)
+    check("bettors: listed by edge - same 80% but only the one who beat the price", [x["user_id"] for x in ls] == ["sharp"])
+    v = bb.view(TB[0])
+    check("bettors: own status, kind bettors", v["kind"] == "bettors" and v["callers"][0]["user_id"] == "sharp")
+    check("bettors: own files", os.path.exists(os.path.join(db, "bettors_seen.csv")) and not os.path.exists(os.path.join(db, CALLS)))
+    st_, _ = set_match(db, "sharp", on=True, stake=5, kind="bettors")
+    check("bettors: Match writes bettors_match.json, not the callers file", st_ == "confirmed" and
+          os.path.exists(os.path.join(db, "bettors_match.json")) and not os.path.exists(os.path.join(db, MATCH)))
+    st_, _ = set_paper(db, "sharp", on=True, stake=5, budget=50, kind="bettors")
+    check("bettors: paper writes bettors_paper.json", st_ == "confirmed" and "sharp" in bb.papers())
+    # 12-27: the 5-in-a-row alert
+    ds = tempfile.mkdtemp()
+    TS = [1798250400.0 + 30]
+    trs = FakeTrade()
+    sent = []
+    cs_ = Callers(here=ds, say=out.append, clock=lambda: TS[0], trade=trs)
+    cs_.notify = lambda msg, title: sent.append(title)
+    with open(os.path.join(ds, "streak_alert.json"), "w") as f:
+        json.dump({"armed_at": 1798250400.0 - 10 * 900, "n": 5}, f)
+    seq = ["no", "yes", "yes", "yes", "yes", "yes", "yes"]     # oldest first
+    base = 1798250400 - 6 * 900
+    for i, r in enumerate(seq):
+        trs.res[ticker_of(base + i * 900)] = r
+    for i in range(len(seq)):
+        TS[0] = base + i * 900 + 31
+        cs_.streak_check(TS[0])
+    check("streak: one push, at exactly 5 in a row", sent == ["5 UP IN A ROW"])
+    a_ = json.load(open(os.path.join(ds, "streak_alert.json")))
+    check("streak: fired once, then off", a_.get("fired_at") and a_.get("side") == "UP")
+    # 12-28: Polymarket bettors - trades from data-api.polymarket.com
+    dpm = tempfile.mkdtemp()
+    with open(os.path.join(dpm, "config.json"), "w") as f:
+        json.dump({"BETTORS_MIN_BETS": 3, "BETTORS_LIST_EDGE": 3}, f)
+    TPM = [1798250400.0]
+    trp2 = FakeTrade()
+    pb = PolyBettors(here=dpm, say=out.append, clock=lambda: TPM[0], trade=trp2)
+    pb.maybe_match = lambda *a: None
+    pb.paper_call = lambda *a: None
+    W = {}                                              # close -> trades (newest first, like the API)
+
+    def fake_get(url):
+        if "/events/slug/btc-updown-15m-" in url:
+            st = int(url.rsplit("-", 1)[1])
+            return {"id": "c%d" % (st + 900)}
+        cid = url.split("event_id=")[1].split("&")[0]
+        off = int(url.split("cursor=")[1].split("&")[0]) if "cursor=" in url else 0
+        rows = W.get(int(cid[1:]), [])
+        return {"data": rows[off:off + 2], "pagination": {"has_more": off + 2 < len(rows), "next_cursor": str(off + 2)}}
+    pb.pm_get = fake_get
+
+    def tr_(w, side, ts, px=0.5, kind="BUY"):
+        return {"proxy_wallet": w, "side": kind, "outcome": "Up" if side == "YES" else "Down", "price": px,
+                "size": 10, "timestamp": ts, "name": w.upper(), "transaction_hash": "0x%s%d" % (w, ts)}
+    base = 1798250400 - 6 * 900
+    for k in range(6):
+        cl = base + (k + 1) * 900
+        st = cl - 900
+        win = "YES" if k != 5 else "NO"
+        trp2.res[ticker_of(cl)] = "yes" if win == "YES" else "no"
+        W[cl] = sorted([tr_("sharp", "YES" if k != 5 else "NO", st + 100), tr_("sharp", "NO", st + 200),
+                        tr_("dumb", "NO" if k != 5 else "YES", st + 120), tr_("late", "YES", st + 800),
+                        tr_("seller", "YES", st + 50, kind="SELL")], key=lambda t: -t["timestamp"])
+    check("poly: a BUY becomes a bet message", (pb.as_msg(tr_("x", "YES", base + 100), base + 900) or {}).get("poly_side") == "YES")
+    check("poly: a SELL is not a bet", pb.as_msg(tr_("x", "YES", base + 100, kind="SELL"), base + 900) is None)
+    check("poly: a trade in another window is not", pb.as_msg(tr_("x", "YES", base + 2000), base + 900) is None)
+    pb.tr.minute_asks = lambda t, c: [(0.48, 0.50)] * 15
+    pb.tr.results_since = lambda ts: {base + (k + 1) * 900: trp2.res[ticker_of(base + (k + 1) * 900)] for k in range(6)}
+    TPM[0] = 1798250400.0 + 60
+    pb.save = lambda: None
+    pb.backfill_run()
+    stp = pb.stats(TPM[0])
+    check("poly: history - first buy per window, 3+ minutes left", stp.get("sharp", {}).get("n") == 6 and
+          stp["sharp"]["k"] == 6 and "late" not in stp and "seller" not in stp)
+    check("poly: scored on Kalshi's result, priced at Kalshi's ask", stp["dumb"]["k"] == 0 and abs(stp["sharp"]["edge"] - 0.5) < 0.01)
+    check("poly: listed by edge", [x["user_id"] for x in pb.listed(TPM[0], fresh=True)] == ["sharp"])
+    check("poly: own files", os.path.exists(os.path.join(dpm, "poly_seen.csv")) and pb.view(TPM[0])["kind"] == "poly")
+    cl_now = 1798250400 + 900
+    W[cl_now] = [tr_("sharp", "NO", 1798250400 + 40)]
+    pb.mid[ticker_of(cl_now)] = (0.40, 0.42, TPM[0])
+    m_ = pb.as_msg(W[cl_now][0], cl_now)
+    pb.on_message(m_, src="poll")
+    check("poly: live trade counted with Kalshi's ask now", (pb.pending.get(cl_now, {}).get("sharp") or {}).get("odds") == 0.6)
+    print("%d passed, %d failed" % tuple(ok))
+    return ok[1] == 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(0 if selftest() else 1)
