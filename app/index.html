@@ -720,6 +720,10 @@
   .clhd { display:flex; align-items:center; gap:4px; min-width:0; }
   .clhd .cname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
   .clhd .sp { flex:1; }
+  .l5 { display:flex; align-items:center; gap:4px; margin-top:5px; font-size:12px; flex-wrap:wrap; }
+  .l5 .dim { margin-right:2px; } .l5b { padding:2px 6px; border-radius:7px; font-weight:800; font-size:11px; letter-spacing:.3px; }
+  .l5b.w { background:rgba(46,230,160,.16); color:#2ee6a0; } .l5b.l { background:rgba(255,77,94,.15); color:#ff4d5e; }
+  .l5b i { font-style:normal; font-weight:500; opacity:.75; margin-left:3px; }
   .cltags { display:flex; gap:6px; flex-wrap:wrap; margin-top:3px; } .cltags .ptag { margin-left:0; }
   .mcard { border-color: rgba(46,230,160,.45); }
   .mline { display:flex; align-items:center; gap:6px; margin-top:8px; font-size:14px; cursor:pointer; }
@@ -2760,8 +2764,12 @@ function renderCallers(v, force) {
       ${m.on || paperTag(c.user_id) ? `<div class="cltags">${m.on ? `<span class="mtag">✓ Matching $${m.stake}</span>` : ""}${paperTag(c.user_id)}</div>` : ""}
       <div class="clgrid"><span></span><span class="dim">right</span><span class="dim">acc</span><span class="dim">cost</span><span class="dim">edge</span>
         ${statRow(v.days + "d", {k: c.k, n: c.n, acc: c.acc, odds: c.odds, edge: c.edge})}${statRow("24h", c.d1)}</div>
-      ${nowTxt(c)}
+      ${last5(c)}${nowTxt(c)}
     </div>`; };
+  // 12-28 21:47 the owner: "add to bettors and callers their last 5 bets and whether or not they won" - newest first
+  function last5(c) { const L = c.last5 || []; if (!L.length) return "";
+    return `<div class="l5"><span class="dim">Last ${L.length}</span>${L.map(([sd, w, o]) =>
+      `<span class="l5b ${w ? "w" : "l"}" title="${sd === "YES" ? "UP" : "DOWN"}${o != null ? " at " + o + "¢" : ""} - ${w ? "won" : "lost"}">${sd === "YES" ? "▲" : "▼"} ${w ? "W" : "L"}${o != null ? `<i>${o}¢</i>` : ""}</span>`).join("")}</div>`; }
   // 12-27 01:00 the owner: "For each caller let's add a paper trading option. Basically we can say how much we'll bet
   // with a budget and can check in on the paper results over time."
   const paperCard = (uid, user) => {
