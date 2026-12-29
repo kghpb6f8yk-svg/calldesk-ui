@@ -724,6 +724,8 @@
   .clrow { cursor:pointer; } .clrow:active { transform:scale(.99); }
   .clrow .chev { font-size:22px; color:var(--dim); margin-left:8px; line-height:1; }
   .clhd { display:flex; align-items:center; gap:4px; min-width:0; }
+  .ccard .head.phd { display:flex; align-items:center; gap:8px; min-width:0; } .ccard .head.phd > .clhd { flex:1 1 auto; min-width:0; }
+  .ccard .head.phd > :last-child { flex-shrink:0; white-space:nowrap; }
   .clhd .cname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
   .clhd .sp { flex:1; }
   .schbars { display:grid; grid-template-columns:repeat(24, 1fr); gap:2px; align-items:end; height:32px; }
@@ -2767,7 +2769,9 @@ function renderCallers(v, force) {
   // caller and their stats. You can then click on that caller and they have their own separate page with options
   // to match, how much to stake, etc." - the list, and one page per caller (CLSEL)
   const edgeTxt = (e, o) => e == null ? "" : ` · cost ~${Math.round(o)}¢ → <b class="${e >= 0 ? "pos" : "neg"}">${e >= 0 ? "+" : ""}${e} edge</b>`;
-  const head = c => `<div class="head"><div><span class="adot ${c.active ? "on" : "off"}" title="${c.active ? "Active in the last hour" : "Last seen " + ago(v.at - c.seen)}"></span>` +
+  // 12-29 Dom: "When you click on a bettor you can see the + still kind of but not the rest" - a 42-letter wallet
+  // pushed the big edge number off the card; the name gives way now (…) and the number stays
+  const head = c => `<div class="head phd"><div class="clhd"><span class="adot ${c.active ? "on" : "off"}" title="${c.active ? "Active in the last hour" : "Last seen " + ago(v.at - c.seen)}"></span>` +
     `<b class="cname">${clEsc(c.user)}</b>${c.verified ? VCHK : ""}</div>${big(c)}</div>`;
   const nowTxt = c => c.now ? `<div class="cnow">${W.Calling} <b class="${c.now.side === "YES" ? "pos" : "neg"}">${c.now.side === "YES" ? "UP" : "DOWN"}</b> this window · ${ago(v.at - c.now.at)}</div>` : "";
   // 12-27 00:30 the owner: "straighten the data up so it looks cleaner" - the numbers in fixed columns, the same in
