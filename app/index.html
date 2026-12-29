@@ -2605,20 +2605,30 @@ function drawHist() {
 // matching (CALLERS_ENABLED / BETTORS_ENABLED / POLY_ENABLED); off also cancels their resting orders
 const MSW = ["CALLERS_ENABLED", "BETTORS_ENABLED", "POLY_ENABLED"];
 function matchOn() { const st = (S && S.settings) || {}; return MSW.some(k => st[k] && st[k].v); }
+// 21:35 "It won't let me switch it on and off" - no confirm() box (the phone app may never show one, so ON did
+// nothing): ON takes a second tap within 4 s; the button flips the moment the PC says done
+let MSARM = 0, MSBUSY = false;
 async function matchToggle() {
-  if (!S || !S.settings) return;
+  if (MSBUSY) return;
+  if (!S || !S.settings) { banner("no_answer", "NOT CONNECTED YET", ["Try again in a second"]); return; }
   const on = matchOn();
-  if (!on && !confirm("Turn matching back on? Your Callers, Bettors and Poly matches bet real money again.")) return;
-  const ch = {}; for (const k of MSW) if (S.settings[k]) ch[k] = !on;
+  CLTOUCH = Date.now();
+  if (!on && Date.now() - MSARM > 4000) { MSARM = Date.now(); clRedrawSwitch();
+    setTimeout(clRedrawSwitch, 4100); return; }
+  MSARM = 0; MSBUSY = true; clRedrawSwitch();
+  const ch = {}; for (const k of MSW) ch[k] = !on;
   banner("sending", on ? "TURNING MATCHING OFF…" : "TURNING MATCHING ON…");
   try { const r = await api("/api/settings", {changes: ch});
     banner(r.status, r.status === "confirmed" ? (on ? "MATCHING OFF" : "MATCHING ON") : "NOT CHANGED",
       r.status === "confirmed" ? [on ? "No new matched bets - resting match orders are cancelled within seconds" : "Your matches bet again on their next call or bet"] : r.msgs);
-    if (r.status === "confirmed") { const st = await api("/api/state?coin=" + COIN); render(st); fillCallers && fillCallers(); } }
+    if (r.status === "confirmed") { for (const k of MSW) if (S.settings[k]) S.settings[k].v = !on; else S.settings[k] = {v: !on}; } }
   catch (e) { if (e.message !== "401") banner("no_answer", "NO CONNECTION to your PC"); }
+  MSBUSY = false; CLTOUCH = 0; clRedrawSwitch(); try { fillCallers(true); } catch (e) {}
 }
-function matchSwitch() { const on = matchOn();
-  return `<button class="small ${on ? "green" : "red"}" style="padding:4px 10px" onclick="event.stopPropagation(); matchToggle()">MATCHING: ${on ? "ON" : "OFF"}</button>`; }
+function clRedrawSwitch() { document.querySelectorAll(".mswitch").forEach(b => { b.outerHTML = matchSwitch(); }); }
+function matchSwitch() { const on = matchOn(), armed = !on && Date.now() - MSARM < 4000;
+  const txt = MSBUSY ? "SAVING…" : armed ? "TAP AGAIN TO TURN ON" : "MATCHING: " + (on ? "ON" : "OFF");
+  return `<button class="small mswitch ${on ? "green" : "red"}" style="padding:7px 14px" onclick="event.stopPropagation(); matchToggle()">${txt}</button>`; }
 function matchCard() {
   matchOthers();
   const rows = [];
