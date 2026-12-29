@@ -1704,7 +1704,7 @@ const SETUI = [
   ["Insurance"], ["TP_ENABLED"], ["TP_PRICE", "¢"], ["TP_TRAIL", "¢"],
   ["Reversal bet (after Insurance)"], ["TP_REVERSE_PCT", "%"], ["TP_REVERSE_MAX", "$"], ["TP_LADDER_PCT", "%"],
   ["Scalping"], ["SCALP_ENABLED"], ["SCALP_MAX_DOLLARS", "$"], ["SCALP_DD_REPEAT"], ["SCALP_HOLD_AWAY"],
-  ["Callers & Bettors"], ["CALLERS_ENABLED"], ["BETTORS_ENABLED"], ["POLY_ENABLED"], ["CALLERS_MAX_PRICE", "¢"],
+  ["Callers & Bettors"], ["CALLERS_ENABLED"], ["BETTORS_ENABLED"], ["POLY_ENABLED"], ["CHATPOST_ENABLED"], ["CALLERS_MAX_PRICE", "¢"],
 ];
 let SETDIRTY = false, SETBUILT = "";
 // 12-03 13:38 the owner: 'the little "i" ... so users can have an explanation of each function'
@@ -1722,6 +1722,7 @@ const INFO = {
   SCALP_DD_REPEAT: "Double Down (Tap mode, while a scalp is open) buys the same side again for the scalp's current $, so the bet doubles - never past Max $ per window. OFF: once per scalp. ON: it can double again ($5 → $10 → $20 …) until the window budget is reached.",
   SCALP_MAX_DOLLARS: "The most one scalp can spend. The Size $ on the SCALP tab can't go over this.",
   CALLERS_ENABLED: "Lets Match Caller bet. ON: when a caller you match makes a call (with 3+ minutes left), the bot buys that side right away for your stake. OFF: nothing is bought - the Callers tab still tracks everyone.",
+  CHATPOST_ENABLED: "Posts your direction in Kalshi's BTC 15-min live chat (UP 📈 / DOWN 📉), once per window, when one of your matches fills - with 60 s+ left, never for a resting order. It's posted by the CallDesk Chat Poster script in Chrome on your PC: keep a Kalshi BTC 15-min tab open there, signed in. OFF: nothing is posted.",
   POLY_ENABLED: "Lets Match Polymarket bettor bet. ON: when a Polymarket trader you match buys Up or Down in this window (3+ minutes left), the bot buys the same side on Kalshi for your stake. OFF: nothing is bought - the POLY tab still tracks everyone.",
   BETTORS_ENABLED: "Lets Match Bettor bet. ON: when a bettor you match shows a position in this window on the chat (with 3+ minutes left), the bot buys the same side right away for your stake. OFF: nothing is bought - the Bettors tab still tracks everyone.",
   CALLERS_MAX_PRICE: "The most Match Caller and Match Bettor pay for a contract. 70 means if the called side costs more than 70¢, that call is skipped.",
