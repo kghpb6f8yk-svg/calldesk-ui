@@ -2853,7 +2853,8 @@ function renderCallers(v, force) {
       const m = c.match || {}, dr = CLDRAFT[c.user_id] || {};
       const stV = dr.stake != null ? dr.stake : (m.stake == null ? "" : m.stake);
       const cents = x => x == null ? "" : "." + String(Math.round(x * 100)).padStart(2, "0");
-      const ddV = dr.dd != null ? dr.dd : cents(m.dd), rsV = dr.rest != null ? dr.rest : cents(m.rest);
+      const ddV = dr.dd != null ? dr.dd : cents(m.dd), rsV = dr.rest != null ? dr.rest : cents(m.rest),
+        ldV = dr.ladder != null ? dr.ladder : (m.ladder ? String(m.ladder) : "");
       const b = c.bets;
       h += `<div class="card ccard${m.on ? " matched" : ""}">${head(c)}
         <div class="dim" style="font-size:12px">${c.active ? "Active in the last hour" : "Last seen " + ago(v.at - c.seen)}${c.inactive ? " · inactive" : ""}</div>
@@ -2869,8 +2870,10 @@ function renderCallers(v, force) {
         <div class="mrow"><span class="dim" style="width:150px">Stake $ per ${W.call}</span><input id="mSt" inputmode="decimal" value="${clEsc(stV)}" placeholder="10" oninput="clDraft('stake', this.value)"></div>
         <div class="mrow"><span class="dim" style="width:150px">Double Down at</span><input id="mDd" inputmode="decimal" value="${clEsc(ddV)}" placeholder=".30" oninput="clDraft('dd', this.value)"></div>
         <div class="mrow"><span class="dim" style="width:150px">Over ${Math.round((v.max_price || 0.7) * 100)}¢: rest at</span><input id="mRs" inputmode="decimal" value="${clEsc(rsV)}" placeholder=".65" oninput="clDraft('rest', this.value)"></div>
+        <div class="mrow"><span class="dim" style="width:150px">Ladder $</span><input id="mLd" inputmode="decimal" value="${clEsc(ldV)}" placeholder="10" oninput="clDraft('ladder', this.value)"></div>
+        <div class="dim" style="font-size:12px; margin:-2px 0 4px">Ladder: once your entry fills, that many dollars rest as buys of their side, spread evenly from 1¢ under your entry down to 1¢ (up to 20 rungs, whole contracts). Unfilled rungs are cancelled 5 s before the close. Blank = no ladder.</div>
         <div class="mrow"><button class="small blue" onclick="saveMatch()" ${v.owner ? "" : "disabled"}>Save</button></div>
-        <div style="font-size:13px">${m.on ? `<b class="pos">✓ Matching ON</b> · $${m.stake} a ${W.call}${m.dd ? ` · Double Down at ${Math.round(m.dd * 100)}¢` : ""}${m.rest ? ` · over max: rest at ${Math.round(m.rest * 100)}¢` : ""}`
+        <div style="font-size:13px">${m.on ? `<b class="pos">✓ Matching ON</b> · $${m.stake} a ${W.call}${m.dd ? ` · Double Down at ${Math.round(m.dd * 100)}¢` : ""}${m.rest ? ` · over max: rest at ${Math.round(m.rest * 100)}¢` : ""}${m.ladder ? ` · $${m.ladder} ladder to 1¢` : ""}`
           : m.stake ? `<span class="dim">Saved $${m.stake}${m.dd ? ` · Double Down ${Math.round(m.dd * 100)}¢` : ""} · not matching - tick the box to start</span>`
           : `<span class="dim">Type a stake, then tick the box - that saves it</span>`}</div>
         <div class="dim" style="font-size:12px">${PW ? "Buys their side on Kalshi the first time they buy Up or Down on Polymarket in this window" : BW ? "Buys their side the first time their position in this window shows on the chat" : "Bets their first call each window"} with 3+ minutes left, never over ${Math.round((v.max_price || 0.7) * 100)}¢ (Settings > Callers &amp; Bettors).</div></div>
@@ -2933,9 +2936,9 @@ async function resetPaper(btn) {          // two taps, no pop-up
 async function saveMatch(fromBox) {
   const c = CL && CL.all && CL.all.find(x => x.user_id === CLSEL); if (!c) return;
   const on = $("mOn").checked, stake = $("mSt").value.replace(/[$\s]/g, ""), dd = $("mDd").value.replace(/[¢\s]/g, ""),
-    rest = $("mRs").value.replace(/[¢\s]/g, "");
+    rest = $("mRs").value.replace(/[¢\s]/g, ""), ladder = ($("mLd") ? $("mLd").value : "").replace(/[$\s]/g, "");
   CLBUSY = true; CLTOUCH = Date.now(); let j;
-  try { j = await api("/api/" + CLKIND, {user_id: c.user_id, user: c.user, on, stake: stake === "" ? null : stake, dd, rest}); }
+  try { j = await api("/api/" + CLKIND, {user_id: c.user_id, user: c.user, on, stake: stake === "" ? null : stake, dd, rest, ladder}); }
   catch (e) { CLBUSY = false; banner("refused", "NOT SAVED", ["Couldn't reach your PC - try again"]);
     if (fromBox) $("mOn").checked = !on; return; }
   CLBUSY = false; CLTOUCH = 0;
