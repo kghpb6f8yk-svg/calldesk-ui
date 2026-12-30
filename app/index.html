@@ -34,6 +34,11 @@
   button { font:inherit; font-weight:700; border:0; border-radius:10px; padding:10px 8px; color:#fff;
            background:#5f6368; touch-action:manipulation; user-select:none; -webkit-user-select:none; }
   button:active { filter:brightness(1.15); }
+  /* 12-30 15:28 the owner: "we have a lagging issue when clicking button where it doesn't register right away" -
+     every tap now shows at once (the press flash goes on the moment the finger lands, before the PC answers) */
+  [onclick] { touch-action:manipulation; }
+  button.tap, .tap { transform:scale(.96); filter:brightness(1.25); transition:transform .05s; }
+  button.busy { opacity:.6; pointer-events:none; }
   button.green { background:var(--green); } button.red { background:var(--red); }
   button.blue { background:var(--blue); } button.orange { background:var(--orange); }
   button.off { background:#e8e8e8; color:#1e1f22; }
@@ -2660,15 +2665,19 @@ async function matchToggle() {
   catch (e) { if (e.message !== "401") banner("no_answer", "NO CONNECTION to your PC"); }
   MSBUSY = false; CLTOUCH = 0; clRedrawSwitch(); try { fillCallers(true); } catch (e) {}
 }
-function clRedrawSwitch() { document.querySelectorAll(".mswitch").forEach(b => { b.outerHTML = matchSwitch(); }); }
+function clRedrawSwitch() { const L = $("clList"); if (L) L.__h = null; document.querySelectorAll(".mswitch").forEach(b => { b.outerHTML = matchSwitch(); }); }
 // 12-29 20:36 the owner: "a hold caller button that will basically suspend matching on traders until I turn the hold
 // off, but they'll still show up in the box ... with a status that says hold" - one guy prioritized at a time
 async function clHold(k, uid, on) {
   CLTOUCH = Date.now();
-  try { const j = await api("/api/" + k, {user_id: uid, hold: on});
-    banner(j.status, j.status === "confirmed" ? (on ? "ON HOLD" : "HOLD OFF") : "NOT SAVED", [j.msg || ""]);
-    for (const m of (MATCHALL[k] || [])) if (m.user_id === uid && j.status === "confirmed") m.hold = on; }
+  // 12-30: shown right away (HOLD/RESUME flips on the tap); put back if the PC says no
+  const mm = (MATCHALL[k] || []).find(m => m.user_id === uid), was = mm ? !!mm.hold : !on;
+  if (mm) { mm.hold = on; const box = $("clList"); if (CL && !CLSEL) { box.__h = null; try { renderCallers(CL, true); } catch (e) {} } }
+  let ok = false;
+  try { const j = await api("/api/" + k, {user_id: uid, hold: on}); ok = j.status === "confirmed";
+    banner(j.status, ok ? (on ? "ON HOLD" : "HOLD OFF") : "NOT SAVED", [j.msg || ""]); }
   catch (e) { if (e.message !== "401") banner("no_answer", "NO CONNECTION to your PC"); }
+  if (!ok && mm) mm.hold = was;
   CLTOUCH = 0; try { fillCallers(true); } catch (e) {}
 }
 // 12-30 15:27 the owner: "Next to match all I want a hold all and resume all button as well" - one tap puts
@@ -2745,12 +2754,17 @@ function polySpan(m) { POLYSPAN = m; try { localStorage.setItem("calldesk_polysp
 const TRACK5 = `<div class="card ccard"><b>Tracking only</b><div class="dim" style="font-size:13px">Kalshi has no 5-minute BTC market, so a 5-minute Polymarket trader can be followed here but not matched or paper traded. Their record is Polymarket's own: their result, at the price they paid.</div></div>`;
 function clMore() { CLSHOW += 40; CLTOUCH = 0; fillCallers(true); }
 function clKind(k) { if (k === CLKIND) return; CLSHOW = 40; CLSELS[CLKIND] = CLSEL; CLKIND = k; CLDRAFT = CLDRAFTS[k]; CLSEL = CLSELS[k];
-  CL = null; CLTOUCH = 0; $("clList").innerHTML = ""; $("clNow").innerHTML = ""; $("clBets").style.display = "none";
+  CL = null; CLTOUCH = 0; $("clList").innerHTML = ""; $("clList").__h = null; $("clNow").innerHTML = ""; $("clBets").style.display = "none";
   $("clTitle").innerHTML = clW().Ones + ((k === "poly" || k === "poly5") ? ` <span class="seg pspan" onclick="event.stopPropagation()"><button class="${k === "poly" ? "on" : ""}" onclick="polySpan(15)">15 MIN</button><button class="${k === "poly5" ? "on" : ""}" onclick="polySpan(5)">5 MIN</button></span>` : "");
   $("clNote").textContent = "Loading…"; $("clStat").textContent = "-"; }
 // 12-25 22:32: a tap on Match Caller was lost - the 3 s refresh rebuilt the card in the middle of the tap. The list
 // is now left alone for 8 s after any touch in it (and while a save is on its way).
 let CLTOUCH = 0;
+addEventListener("pointerdown", e => { const b = e.target && e.target.closest && e.target.closest("button, [onclick]");
+  if (!b) return; b.classList.add("tap"); setTimeout(() => b.classList.remove("tap"), 180); }, {passive: true, capture: true});
+// a redraw that would draw the same thing isn't done (rebuilding 40 cards every 3 s kept the phone busy, and a
+// busy phone is what makes a tap feel like it didn't take)
+function setHTML(el, h) { if (el.__h === h) return; el.__h = h; el.innerHTML = h; }
 ["pointerdown", "focusin", "input", "touchstart"].forEach(ev => addEventListener(ev, e => {
   if (e.target && e.target.closest && e.target.closest("#clList")) CLTOUCH = Date.now(); }, {passive: true, capture: true}));
 function clDraft(k, val) { if (!CLSEL) return; (CLDRAFT[CLSEL] = CLDRAFT[CLSEL] || {})[k] = val; }
@@ -2767,7 +2781,7 @@ async function fillCallers(force) {
   if (kind !== CLKIND) return;                     // switched tabs while it was on its way
   // 12-26: a desk still on an older version gets this screen (shared) but its server has no Callers yet
   if (!v || (!v.starting && !v.reading)) {
-    $("clStat").textContent = ""; $("clNow").innerHTML = ""; $("clList").innerHTML = ""; $("clBets").style.display = "none";
+    $("clStat").textContent = ""; $("clNow").innerHTML = ""; $("clList").innerHTML = ""; $("clList").__h = null; $("clBets").style.display = "none";
     $("clNote").innerHTML = `<b>This Call Desk needs its update for ${W.Ones}.</b> Go to Settings &gt; Updates and tap Check now - ` +
       `after it restarts, ${W.Ones} reads the chat (last week's history takes about 80 minutes).`;
     return;
@@ -2935,7 +2949,7 @@ function renderCallers(v, force) {
         ${open.map(x => `<div>Open: ${x.side === "YES" ? "UP" : "DOWN"} ${x.state === "resting" && x.rest ? `resting ${x.rest.n}/${x.rest.n_want} at ${Math.round(x.rest.price * 100)}¢` : `${x.n} at ${Math.round(x.entry * 100)}¢`}${x.dd && x.dd.n ? ` + DD ${x.dd.n} at ${Math.round(x.dd.price * 100)}¢` : ""}</div>`).join("")}
         ${mine.map(x => `<div>${hm(+x.close)} ${x.side === "YES" ? "UP" : "DOWN"} ${x.n} at ${Math.round(+x.entry * 100)}¢${+x.dd_n ? ` + DD ${x.dd_n}` : ""} · <span class="${+x.pnl >= 0 ? "pos" : "neg"}">${money(+x.pnl)}</span></div>`).join("")}</div>`;
     }
-    box.innerHTML = h; $("clBets").style.display = "none";
+    setHTML(box, h); $("clBets").style.display = "none";
     return;
   }
   let html = cs.length ? cs.map(row).join("")
@@ -2943,7 +2957,7 @@ function renderCallers(v, force) {
   if (total > CLSHOW) html += `<button class="small" style="align-self:center" onclick="clMore()">Showing the best ${CLSHOW} of ${total} - show 40 more</button>`;
   if (ina.length) html += `<div class="clhead">INACTIVE · quiet over ${v.inactive_days} days</div>` + ina.map(row).join("");
   MATCHALL[CLKIND] = v.matching || [];
-  box.innerHTML = matchCard() + html;
+  setHTML(box, matchCard() + html);
   const off = v.matched_off_list || [], ob = v.bets || [], rb = (v.recent_bets || []).slice(-8).reverse();
   let h = "";
   if (ob.length) h += `<b>Open</b><br>` + ob.map(x => `${clEsc(x.user)} · ${x.side === "YES" ? "UP" : "DOWN"} ` +
