@@ -748,6 +748,14 @@
   .ktag.holdtag { color:#ffb347; border-color:#ffb347; }
   .mline .mrec { font-size:12px; color:var(--dim); } .mline .mrec b { color:var(--fg); font-weight:700; }
   .msub { font-size:12px; margin-left:16px; }
+  /* 12-30 09:35 the owner: "people that I'm matching with 90% or better accuracy glow a little just so I know who
+     my main guys are" - a soft gold glow around their row, gently breathing */
+  .mwrap { border-radius:10px; }
+  .mwrap.glow { margin:6px -6px 0; padding:2px 6px 6px; background:rgba(255,200,70,.07);
+    box-shadow:0 0 0 1px rgba(255,200,70,.45), 0 0 12px rgba(255,200,70,.28); animation:mglow 3.2s ease-in-out infinite; }
+  .mwrap.glow .cname { color:#ffd46b; text-shadow:0 0 8px rgba(255,200,70,.55); }
+  @keyframes mglow { 50% { box-shadow:0 0 0 1px rgba(255,200,70,.6), 0 0 18px rgba(255,200,70,.42); } }
+  @media (prefers-reduced-motion: reduce) { .mwrap.glow { animation:none; } }
   .ktag { font-size:11px; border:1px solid rgba(255,255,255,.25); border-radius:999px; padding:0 6px; color:var(--dim); }
   .ptag { font-size:12px; font-weight:700; border:1px solid rgba(255,255,255,.25); border-radius:999px; padding:1px 8px; white-space:nowrap; margin-left:4px; }
   .paper .pbal { font-size:15px; margin-top:6px; } .paper .pbal b { font-size:20px; }
@@ -2673,14 +2681,15 @@ function matchCard() {
   const isOn = matchOn();
   const line = ([k, m]) => {
     const o = m.open || (m.now ? {side: m.now.side} : null);
-    return `<div class="mline" data-k="${k}" data-u="${clEsc(m.user_id)}" onclick="matchGo(this.dataset.k, this.dataset.u)">
+    const main = m.acc != null && m.acc >= 90;
+    return `<div class="mwrap${main ? " glow" : ""}"${main ? ` title="${m.acc}% over their last ${m.n} ${k === "callers" ? "calls" : "bets"}"` : ""}><div class="mline" data-k="${k}" data-u="${clEsc(m.user_id)}" onclick="matchGo(this.dataset.k, this.dataset.u)">
       <span class="adot ${(m.active ?? m.listed) ? "on" : "off"}" title="${m.active ? "Active in the last hour" : "Not active in the last hour"}"></span><b class="cname">${clEsc(m.user)}</b>
       ${k !== CLKIND ? `<span class="ktag">${KLAB[k]}</span>` : ""}${m.hold ? `<span class="ktag holdtag">HOLD</span>` : ""}<span class="sp"></span>
       <button class="small ${m.hold ? "orange" : "off"} holdbtn" data-k="${k}" data-u="${clEsc(m.user_id)}" onclick="event.stopPropagation(); clHold(this.dataset.k, this.dataset.u, ${m.hold ? "false" : "true"})">${m.hold ? "RESUME" : "HOLD"}</button>
       <span class="dim" title="your stake per ${k === "callers" ? "call" : "bet"}">$${m.stake}/bet</span>
       ${m.bets ? `<span class="mrec" title="your matched bets: won-lost, and their profit"><b>${m.won}W</b> ${m.bets - m.won}L</span><b class="${m.pnl >= 0 ? "pos" : "neg"}">${money(m.pnl)}</b>` : `<span class="dim">no bets yet</span>`}<span class="chev">›</span></div>
       <div class="msub">${!isOn ? `<span class="neg">Paused - matching is OFF</span>` : m.hold ? `<span class="neg">On HOLD - no new bets until you tap RESUME</span>` : !m.listed ? `<span class="neg">Paused - off the list</span>` : o ? `<span class="pos">In this window: ${o.side === "YES" ? "UP" : "DOWN"}${o.n ? " " + o.n + (o.entry ? " at " + Math.round(o.entry * 100) + "¢" : "") : ""}${o.state === "resting" ? " (resting)" : o.state === "sold" ? " - sold" : ""}</span>` : `<span class="dim">Waiting for their next ${k === "callers" ? "call" : "bet"}</span>`}
-        ${m.today_n ? ` · <span class="dim">today</span> <span class="${m.today >= 0 ? "pos" : "neg"}">${money(m.today)}</span>` : ""}</div>`; };
+        ${m.today_n ? ` · <span class="dim">today</span> <span class="${m.today >= 0 ? "pos" : "neg"}">${money(m.today)}</span>` : ""}</div></div>`; };
   const tot = rows.reduce((t, [k, m]) => t + (m.pnl || 0), 0), tod = rows.reduce((t, [k, m]) => t + (m.today || 0), 0);
   return `<div class="card ccard mcard"><div class="clhd"><b>✓ You're matching ${rows.length}</b><span class="sp"></span>
     <span class="dim" style="font-size:12px">today</span>&nbsp;<b class="${tod >= 0 ? "pos" : "neg"}">${money(tod)}</b>&nbsp;
