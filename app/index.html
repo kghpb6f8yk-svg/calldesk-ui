@@ -748,6 +748,7 @@
   .ktag.holdtag { color:#ffb347; border-color:#ffb347; }
   .mline .mrec { font-size:12px; color:var(--dim); } .mline .mrec b { color:var(--fg); font-weight:700; }
   .msub { font-size:12px; margin-left:16px; }
+  .mcard button:disabled { opacity:.4; }
   /* 12-30 09:35 the owner: "people that I'm matching with 90% or better accuracy glow a little just so I know who
      my main guys are" - a soft gold glow around their row, gently breathing */
   .mwrap { border-radius:10px; }
@@ -2670,6 +2671,33 @@ async function clHold(k, uid, on) {
   catch (e) { if (e.message !== "401") banner("no_answer", "NO CONNECTION to your PC"); }
   CLTOUCH = 0; try { fillCallers(true); } catch (e) {}
 }
+// 12-30 15:27 the owner: "Next to match all I want a hold all and resume all button as well" - one tap puts
+// everyone you're matching (Callers, Bettors and Poly) on hold, or takes them all off
+let HOLDBUSY = false;
+async function clHoldAll(on) {
+  if (HOLDBUSY) return;
+  const todo = [];
+  for (const k of ["callers", "bettors", "poly"]) for (const m of (MATCHALL[k] || [])) if (!!m.hold !== on) todo.push([k, m]);
+  if (!todo.length) return banner("confirmed", on ? "ALL ON HOLD" : "ALL MATCHING", [on ? "Everyone was already on hold" : "Nobody was on hold"]);
+  HOLDBUSY = true; CLTOUCH = Date.now(); try { fillCallers(true); } catch (e) {}
+  let ok = 0, bad = [];
+  for (const [k, m] of todo) {
+    try { const j = await api("/api/" + k, {user_id: m.user_id, hold: on});
+      if (j.status === "confirmed") { ok++; m.hold = on; } else bad.push(m.user + ": " + (j.msg || "not saved")); }
+    catch (e) { if (e.message === "401") break; bad.push(m.user + ": no connection"); }
+  }
+  HOLDBUSY = false; CLTOUCH = 0;
+  banner(bad.length ? "refused" : "confirmed", on ? `${ok} PUT ON HOLD` : `${ok} RESUMED`, bad.length ? bad : [on ? "No new bets for anyone until you tap RESUME ALL" : "Everyone you're matching is matching again"]);
+  try { fillCallers(true); } catch (e) {}
+}
+function holdAllBtns() {
+  const all = ["callers", "bettors", "poly"].flatMap(k => MATCHALL[k] || []);
+  if (!all.length) return "";
+  const held = all.filter(m => m.hold).length;
+  if (HOLDBUSY) return `<button class="small off" style="padding:7px 12px" disabled>SAVING…</button>`;
+  return `<button class="small orange" style="padding:7px 12px" ${held === all.length ? "disabled" : ""} onclick="event.stopPropagation(); clHoldAll(true)">HOLD ALL</button>
+    <button class="small green" style="padding:7px 12px" ${held ? "" : "disabled"} onclick="event.stopPropagation(); clHoldAll(false)">RESUME ALL</button>`;
+}
 function matchSwitch() { const on = matchOn(), armed = !on && Date.now() - MSARM < 4000;
   const txt = MSBUSY ? "SAVING…" : armed ? "TAP AGAIN TO TURN ON" : "MATCHING: " + (on ? "ON" : "OFF");
   return `<button class="small mswitch ${on ? "green" : "red"}" style="padding:7px 14px" onclick="event.stopPropagation(); matchToggle()">${txt}</button>`; }
@@ -2694,7 +2722,7 @@ function matchCard() {
   return `<div class="card ccard mcard"><div class="clhd"><b>✓ You're matching ${rows.length}</b><span class="sp"></span>
     <span class="dim" style="font-size:12px">today</span>&nbsp;<b class="${tod >= 0 ? "pos" : "neg"}">${money(tod)}</b>&nbsp;
     <span class="dim" style="font-size:12px">· recent</span>&nbsp;<b class="${tot >= 0 ? "pos" : "neg"}">${money(tot)}</b></div>
-    <div class="row" style="margin:6px 0 2px">${matchSwitch()}</div>${rows.map(line).join("")}</div>`;
+    <div class="row" style="margin:6px 0 2px; gap:8px; flex-wrap:wrap">${matchSwitch()}${holdAllBtns()}</div>${rows.map(line).join("")}</div>`;
 }
 // 12-25 22:22 the owner's video: typed Stake/Double Down values were wiped by the 3 s refresh as soon as the
 // keyboard closed, so the checkbox then went out with no stake and was refused. Unsaved values now live here
