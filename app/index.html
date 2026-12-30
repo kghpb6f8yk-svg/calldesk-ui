@@ -2688,14 +2688,19 @@ async function clHoldAll(on) {
   const todo = [];
   for (const k of ["callers", "bettors", "poly"]) for (const m of (MATCHALL[k] || [])) if (!!m.hold !== on) todo.push([k, m]);
   if (!todo.length) return banner("confirmed", on ? "ALL ON HOLD" : "ALL MATCHING", [on ? "Everyone was already on hold" : "Nobody was on hold"]);
-  HOLDBUSY = true; CLTOUCH = Date.now(); try { fillCallers(true); } catch (e) {}
-  let ok = 0, bad = [];
-  for (const [k, m] of todo) {
+  // 15:39 the owner: "Hold all and resume all take a while to have the buttons change next to the caller" - every
+  // row flips the moment you tap, the saves go out together (not one after another), and a row that doesn't save
+  // flips back
+  HOLDBUSY = true; CLTOUCH = Date.now();
+  for (const [k, m] of todo) m.hold = on;
+  const redraw = () => { const L = $("clList"); if (L) L.__h = null; try { if (CL && !CLSEL) renderCallers(CL, true); } catch (e) {} };
+  redraw();
+  const res = await Promise.all(todo.map(async ([k, m]) => {
     try { const j = await api("/api/" + k, {user_id: m.user_id, hold: on});
-      if (j.status === "confirmed") { ok++; m.hold = on; } else bad.push(m.user + ": " + (j.msg || "not saved")); }
-    catch (e) { if (e.message === "401") break; bad.push(m.user + ": no connection"); }
-  }
-  HOLDBUSY = false; CLTOUCH = 0;
+      if (j.status === "confirmed") return null; m.hold = !on; return m.user + ": " + (j.msg || "not saved"); }
+    catch (e) { m.hold = !on; return m.user + ": " + (e.message === "401" ? "signed out" : "no connection"); } }));
+  const bad = res.filter(x => x), ok = todo.length - bad.length;
+  HOLDBUSY = false; CLTOUCH = 0; redraw();
   banner(bad.length ? "refused" : "confirmed", on ? `${ok} PUT ON HOLD` : `${ok} RESUMED`, bad.length ? bad : [on ? "No new bets for anyone until you tap RESUME ALL" : "Everyone you're matching is matching again"]);
   try { fillCallers(true); } catch (e) {}
 }
@@ -2703,9 +2708,8 @@ function holdAllBtns() {
   const all = ["callers", "bettors", "poly"].flatMap(k => MATCHALL[k] || []);
   if (!all.length) return "";
   const held = all.filter(m => m.hold).length;
-  if (HOLDBUSY) return `<button class="small off" style="padding:7px 12px" disabled>SAVING…</button>`;
-  return `<button class="small orange" style="padding:7px 12px" ${held === all.length ? "disabled" : ""} onclick="event.stopPropagation(); clHoldAll(true)">HOLD ALL</button>
-    <button class="small green" style="padding:7px 12px" ${held ? "" : "disabled"} onclick="event.stopPropagation(); clHoldAll(false)">RESUME ALL</button>`;
+  return `<button class="small orange" style="padding:7px 12px" ${held === all.length || HOLDBUSY ? "disabled" : ""} onclick="event.stopPropagation(); clHoldAll(true)">HOLD ALL</button>
+    <button class="small green" style="padding:7px 12px" ${held && !HOLDBUSY ? "" : "disabled"} onclick="event.stopPropagation(); clHoldAll(false)">RESUME ALL</button>`;
 }
 function matchSwitch() { const on = matchOn(), armed = !on && Date.now() - MSARM < 4000;
   const txt = MSBUSY ? "SAVING…" : armed ? "TAP AGAIN TO TURN ON" : "MATCHING: " + (on ? "ON" : "OFF");
