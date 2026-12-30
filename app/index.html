@@ -744,6 +744,8 @@
   /* 12-29 00:42 the owner: "no idea what's going on with the data listed for incredible orchid" - a long name
      squeezed "1-0" onto two lines; the name gives way now, the numbers never wrap and say what they are */
   .mline > *:not(.cname) { white-space:nowrap; flex-shrink:0; } .mline .cname { flex:0 1 auto; }
+  .mline .holdbtn { padding:3px 8px !important; font-size:10px !important; letter-spacing:.5px; }
+  .ktag.holdtag { color:#ffb347; border-color:#ffb347; }
   .mline .mrec { font-size:12px; color:var(--dim); } .mline .mrec b { color:var(--fg); font-weight:700; }
   .msub { font-size:12px; margin-left:16px; }
   .ktag { font-size:11px; border:1px solid rgba(255,255,255,.25); border-radius:999px; padding:0 6px; color:var(--dim); }
@@ -2650,6 +2652,16 @@ async function matchToggle() {
   MSBUSY = false; CLTOUCH = 0; clRedrawSwitch(); try { fillCallers(true); } catch (e) {}
 }
 function clRedrawSwitch() { document.querySelectorAll(".mswitch").forEach(b => { b.outerHTML = matchSwitch(); }); }
+// 12-29 20:36 the owner: "a hold caller button that will basically suspend matching on traders until I turn the hold
+// off, but they'll still show up in the box ... with a status that says hold" - one guy prioritized at a time
+async function clHold(k, uid, on) {
+  CLTOUCH = Date.now();
+  try { const j = await api("/api/" + k, {user_id: uid, hold: on});
+    banner(j.status, j.status === "confirmed" ? (on ? "ON HOLD" : "HOLD OFF") : "NOT SAVED", [j.msg || ""]);
+    for (const m of (MATCHALL[k] || [])) if (m.user_id === uid && j.status === "confirmed") m.hold = on; }
+  catch (e) { if (e.message !== "401") banner("no_answer", "NO CONNECTION to your PC"); }
+  CLTOUCH = 0; try { fillCallers(true); } catch (e) {}
+}
 function matchSwitch() { const on = matchOn(), armed = !on && Date.now() - MSARM < 4000;
   const txt = MSBUSY ? "SAVING…" : armed ? "TAP AGAIN TO TURN ON" : "MATCHING: " + (on ? "ON" : "OFF");
   return `<button class="small mswitch ${on ? "green" : "red"}" style="padding:7px 14px" onclick="event.stopPropagation(); matchToggle()">${txt}</button>`; }
@@ -2663,10 +2675,11 @@ function matchCard() {
     const o = m.open || (m.now ? {side: m.now.side} : null);
     return `<div class="mline" data-k="${k}" data-u="${clEsc(m.user_id)}" onclick="matchGo(this.dataset.k, this.dataset.u)">
       <span class="adot ${(m.active ?? m.listed) ? "on" : "off"}" title="${m.active ? "Active in the last hour" : "Not active in the last hour"}"></span><b class="cname">${clEsc(m.user)}</b>
-      ${k !== CLKIND ? `<span class="ktag">${KLAB[k]}</span>` : ""}<span class="sp"></span>
+      ${k !== CLKIND ? `<span class="ktag">${KLAB[k]}</span>` : ""}${m.hold ? `<span class="ktag holdtag">HOLD</span>` : ""}<span class="sp"></span>
+      <button class="small ${m.hold ? "orange" : "off"} holdbtn" data-k="${k}" data-u="${clEsc(m.user_id)}" onclick="event.stopPropagation(); clHold(this.dataset.k, this.dataset.u, ${m.hold ? "false" : "true"})">${m.hold ? "RESUME" : "HOLD"}</button>
       <span class="dim" title="your stake per ${k === "callers" ? "call" : "bet"}">$${m.stake}/bet</span>
       ${m.bets ? `<span class="mrec" title="your matched bets: won-lost, and their profit"><b>${m.won}W</b> ${m.bets - m.won}L</span><b class="${m.pnl >= 0 ? "pos" : "neg"}">${money(m.pnl)}</b>` : `<span class="dim">no bets yet</span>`}<span class="chev">›</span></div>
-      <div class="msub">${!isOn ? `<span class="neg">Paused - matching is OFF</span>` : !m.listed ? `<span class="neg">Paused - off the list</span>` : o ? `<span class="pos">In this window: ${o.side === "YES" ? "UP" : "DOWN"}${o.n ? " " + o.n + (o.entry ? " at " + Math.round(o.entry * 100) + "¢" : "") : ""}${o.state === "resting" ? " (resting)" : o.state === "sold" ? " - sold" : ""}</span>` : `<span class="dim">Waiting for their next ${k === "callers" ? "call" : "bet"}</span>`}
+      <div class="msub">${!isOn ? `<span class="neg">Paused - matching is OFF</span>` : m.hold ? `<span class="neg">On HOLD - no new bets until you tap RESUME</span>` : !m.listed ? `<span class="neg">Paused - off the list</span>` : o ? `<span class="pos">In this window: ${o.side === "YES" ? "UP" : "DOWN"}${o.n ? " " + o.n + (o.entry ? " at " + Math.round(o.entry * 100) + "¢" : "") : ""}${o.state === "resting" ? " (resting)" : o.state === "sold" ? " - sold" : ""}</span>` : `<span class="dim">Waiting for their next ${k === "callers" ? "call" : "bet"}</span>`}
         ${m.today_n ? ` · <span class="dim">today</span> <span class="${m.today >= 0 ? "pos" : "neg"}">${money(m.today)}</span>` : ""}</div>`; };
   const tot = rows.reduce((t, [k, m]) => t + (m.pnl || 0), 0), tod = rows.reduce((t, [k, m]) => t + (m.today || 0), 0);
   return `<div class="card ccard mcard"><div class="clhd"><b>✓ You're matching ${rows.length}</b><span class="sp"></span>
@@ -2873,7 +2886,9 @@ function renderCallers(v, force) {
         <div class="mrow"><span class="dim" style="width:150px">Ladder $</span><input id="mLd" inputmode="decimal" value="${clEsc(ldV)}" placeholder="10" oninput="clDraft('ladder', this.value)"></div>
         <div class="dim" style="font-size:12px; margin:-2px 0 4px">Ladder: once your entry fills, that many dollars rest as buys of their side, spread evenly from 1¢ under your entry down to 1¢ (up to 20 rungs, whole contracts). Unfilled rungs are cancelled 5 s before the close. Blank = no ladder.</div>
         <div class="mrow"><button class="small blue" onclick="saveMatch()" ${v.owner ? "" : "disabled"}>Save</button></div>
-        <div style="font-size:13px">${m.on ? `<b class="pos">✓ Matching ON</b> · $${m.stake} a ${W.call}${m.dd ? ` · Double Down at ${Math.round(m.dd * 100)}¢` : ""}${m.rest ? ` · over max: rest at ${Math.round(m.rest * 100)}¢` : ""}${m.ladder ? ` · $${m.ladder} ladder to 1¢` : ""}`
+        ${m.on ? `<div class="mrow"><button class="small ${m.hold ? "orange" : "off"}" onclick="clHold(CLKIND, CLSEL, ${m.hold ? "false" : "true"})">${m.hold ? "RESUME MATCHING" : "HOLD"}</button>
+          <span class="dim" style="font-size:12px">${m.hold ? "On hold - stays matched, no new bets" : "Hold = keep them matched but place no new bets"}</span></div>` : ""}
+        <div style="font-size:13px">${m.on ? m.hold ? `<b style="color:#ffb347">⏸ On HOLD</b>` : `<b class="pos">✓ Matching ON</b> · $${m.stake} a ${W.call}${m.dd ? ` · Double Down at ${Math.round(m.dd * 100)}¢` : ""}${m.rest ? ` · over max: rest at ${Math.round(m.rest * 100)}¢` : ""}${m.ladder ? ` · $${m.ladder} ladder to 1¢` : ""}`
           : m.stake ? `<span class="dim">Saved $${m.stake}${m.dd ? ` · Double Down ${Math.round(m.dd * 100)}¢` : ""} · not matching - tick the box to start</span>`
           : `<span class="dim">Type a stake, then tick the box - that saves it</span>`}</div>
         <div class="dim" style="font-size:12px">${PW ? "Buys their side on Kalshi the first time they buy Up or Down on Polymarket in this window" : BW ? "Buys their side the first time their position in this window shows on the chat" : "Bets their first call each window"} with 3+ minutes left, never over ${Math.round((v.max_price || 0.7) * 100)}¢ (Settings > Callers &amp; Bettors).</div></div>
