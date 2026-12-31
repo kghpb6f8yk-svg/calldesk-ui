@@ -2173,7 +2173,8 @@ function render(s) {
   } else { $("sUp").textContent = "▲ UP"; $("sDown").textContent = "▼ DOWN"; $("dd").style.display = "none";
     const la = sc.last; $("scalpInfo").innerHTML = la ? `Last scalp: ${la.sold} of ${la.n} sold` + (la.pnl != null ? ` · <b class="${la.pnl >= 0 ? "pos" : "neg"}">${money(la.pnl)}</b>` : "") +
       (la.left ? ` · ${la.left} riding` : "") + (la.how === "dead-man" ? " · sold by the safety cut-off" : la.how === "auto-close" ? " · cashed out before the window closed"
-      : la.how === "closed" ? " · window closed before it sold – settles at Kalshi" : "") : "no scalp yet"; }
+      : la.how === "closed" ? " · window closed before it sold – settles at Kalshi"
+      : la.how === "outside" ? " in Kalshi's app (or a stop loss) – the result is in History" : "") : "no scalp yet"; }
   const othS = sc.others || [];
   if (othS.length) $("scalpInfo").innerHTML += `<div class="dim" style="margin-top:3px">Also open: ` + othS.map(x =>
     `<b>${x.coin} ${x.n} ${x.side === "YES" ? "UP" : "DOWN"}</b>${x.selling ? " (selling)" : ""} <b class="${(x.now_pnl || 0) >= 0 ? "pos" : "neg"}">${x.now_pnl != null ? money(x.now_pnl) : "-"}</b>`)
