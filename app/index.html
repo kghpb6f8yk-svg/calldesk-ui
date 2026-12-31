@@ -1742,7 +1742,7 @@ const SETUI = [
   ["Insurance"], ["TP_ENABLED"], ["TP_PRICE", "¢"], ["TP_TRAIL", "¢"],
   ["Reversal bet (after Insurance)"], ["TP_REVERSE_PCT", "%"], ["TP_REVERSE_MAX", "$"], ["TP_LADDER_PCT", "%"],
   ["Scalping"], ["SCALP_ENABLED"], ["SCALP_MAX_DOLLARS", "$"], ["SCALP_DD_REPEAT"], ["SCALP_HOLD_AWAY"],
-  ["Callers & Bettors"], ["CALLERS_ENABLED"], ["BETTORS_ENABLED"], ["POLY_ENABLED"], ["CHATPOST_ENABLED"], ["CALLERS_MAX_PRICE", "¢"],
+  ["Callers & Bettors"], ["CALLERS_ENABLED"], ["BETTORS_ENABLED"], ["POLY_ENABLED"], ["CHATPOST_ENABLED"], ["CALLERS_MAX_PRICE", "¢"], ["CALLERS_AUTO_HOLD_LOSSES", "losses"],
 ];
 let SETDIRTY = false, SETBUILT = "";
 // 12-03 13:38 the owner: 'the little "i" ... so users can have an explanation of each function'
@@ -1763,6 +1763,7 @@ const INFO = {
   CHATPOST_ENABLED: "Posts your direction in Kalshi's BTC 15-min live chat (UP 📈 / DOWN 📉), once per window, when one of your matches fills - with 60 s+ left, never for a resting order. It's posted by the CallDesk Chat Poster script in Chrome on your PC: keep a Kalshi BTC 15-min tab open there, signed in. OFF: nothing is posted.",
   POLY_ENABLED: "Lets Match Polymarket bettor bet. ON: when a Polymarket trader you match buys Up or Down in this window (3+ minutes left), the bot buys the same side on Kalshi for your stake. OFF: nothing is bought - the POLY tab still tracks everyone.",
   BETTORS_ENABLED: "Lets Match Bettor bet. ON: when a bettor you match shows a position in this window on the chat (with 3+ minutes left), the bot buys the same side right away for your stake. OFF: nothing is bought - the Bettors tab still tracks everyone.",
+  CALLERS_AUTO_HOLD_LOSSES: "Anyone you're matching (Callers, Bettors or Poly) goes on HOLD after this many of their matched bets lose in a row - you get a notification. 2 means two losses in a row. Tap RESUME on them to match again; the count starts over then. 0 = off.",
   CALLERS_MAX_PRICE: "The most Match Caller and Match Bettor pay for a contract. 70 means if the called side costs more than 70¢, that call is skipped.",
 };
 function info(k) { const m = S && S.settings && S.settings[k];
