@@ -1470,8 +1470,15 @@ async function fillMg() {
     ${r ? `<div><b>Run on:</b> ${r.side}, bet ${r.bets}${r.bet_cost ? ` ($${r.bet_cost.toFixed(2)} at ${Math.round(r.bet_price * 100)}¢)` : ""}${r.lost ? `, down ${usd(r.lost)} so far` : ""}</div>`
       : `<div class="dim">Waiting for 3 windows in a row the same way${lr ? ` · last run: ${lr.outcome} after ${lr.bets} bet${lr.bets === 1 ? "" : "s"}, ${money(lr.pnl)}` : ""}</div>`}
     ${m.busted ? `<div class="neg"><b>BUST</b> - bet ${m.busted.bets + 1} needed ${usd(m.busted.needed)} with ${usd(m.busted.bank)} left. Stopped.</div>` : ""}
-    <button class="grow" onclick="mgReset()">Reset to $15,000</button>`;
+    ${m.paused ? `<div class="neg"><b>PAUSED</b>${r ? " - this run finishes, then no new runs" : " - no new runs"} until you tap RESUME</div>` : ""}
+    <div class="row" style="gap:8px">
+      <button class="grow ${m.paused ? "green" : "orange"}" onclick="mgPause(${!m.paused})">${m.paused ? "RESUME" : "PAUSE"}</button>
+      <button class="grow" onclick="mgReset()">Reset to $15,000</button></div>`;
   box.style.display = "flex";
+}
+async function mgPause(on) {                       // 12-30 pause / unpause the paper Martingale
+  let j; try { j = await api("/api/mg15k", {pause: on}); } catch (e) { if (e.message !== "401") banner("no_answer", "NO CONNECTION to your PC"); return; }
+  banner(j.status, on ? "PAPER MARTINGALE PAUSED" : "PAPER MARTINGALE RESUMED", [j.msg || ""]); fillMg();
 }
 async function mgReset() {
   if (Date.now() - MGARM > 4000) { MGARM = Date.now(); banner("refused", "TAP RESET AGAIN", ["Clears the paper Martingale's bank and stats"]); return; }
