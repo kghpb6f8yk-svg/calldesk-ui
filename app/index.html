@@ -2722,6 +2722,14 @@ function holdAllBtns() {
 function matchSwitch() { const on = matchOn(), armed = !on && Date.now() - MSARM < 4000;
   const txt = MSBUSY ? "SAVING…" : armed ? "TAP AGAIN TO TURN ON" : "MATCHING: " + (on ? "ON" : "OFF");
   return `<button class="small mswitch ${on ? "green" : "red"}" style="padding:7px 14px" onclick="event.stopPropagation(); matchToggle()">${txt}</button>`; }
+// 12-31 06:07 Dom: "still not matching anyone I follow for like 48 hours" - what happened the last time this
+// person bet: what was bought, or why it was skipped
+function lastTry(m) {
+  const t = m.last_try; if (!t || !t.at) return "";
+  const ago = Math.max(0, Math.round((Date.now() / 1000 - t.at) / 60));
+  const when = ago < 1 ? "just now" : ago < 60 ? ago + "m ago" : ago < 1440 ? Math.round(ago / 60) + "h ago" : Math.round(ago / 1440) + "d ago";
+  return `<div class="${t.ok ? "dim" : "neg"}" style="font-size:12px">Last ${esc(t.side || "")} ${when}: ${esc(t.what || "")}</div>`;
+}
 function matchCard() {
   matchOthers();
   const rows = [];
@@ -2737,7 +2745,7 @@ function matchCard() {
       <button class="small ${m.hold ? "orange" : "off"} holdbtn" data-k="${k}" data-u="${clEsc(m.user_id)}" onclick="event.stopPropagation(); clHold(this.dataset.k, this.dataset.u, ${m.hold ? "false" : "true"})">${m.hold ? "RESUME" : "HOLD"}</button>
       <span class="dim" title="your stake per ${k === "callers" ? "call" : "bet"}">$${m.stake}/bet</span>
       ${m.bets ? `<span class="mrec" title="your matched bets: won-lost, and their profit"><b>${m.won}W</b> ${m.bets - m.won}L</span><b class="${m.pnl >= 0 ? "pos" : "neg"}">${money(m.pnl)}</b>` : `<span class="dim">no bets yet</span>`}<span class="chev">›</span></div>
-      <div class="msub">${!isOn ? `<span class="neg">Paused - matching is OFF</span>` : m.hold ? `<span class="neg">On HOLD - no new bets until you tap RESUME</span>` : !m.listed ? `<span class="neg">Paused - off the list</span>` : o ? `<span class="pos">In this window: ${o.side === "YES" ? "UP" : "DOWN"}${o.n ? " " + o.n + (o.entry ? " at " + Math.round(o.entry * 100) + "¢" : "") : ""}${o.state === "resting" ? " (resting)" : o.state === "sold" ? " - sold" : ""}</span>` : `<span class="dim">Waiting for their next ${k === "callers" ? "call" : "bet"}</span>`}
+      <div class="msub">${!isOn ? `<span class="neg">Paused - matching is OFF</span>` : m.hold ? `<span class="neg">On HOLD - no new bets until you tap RESUME</span>` : !m.listed ? `<span class="neg">Paused - off the list</span>` : o ? `<span class="pos">In this window: ${o.side === "YES" ? "UP" : "DOWN"}${o.n ? " " + o.n + (o.entry ? " at " + Math.round(o.entry * 100) + "¢" : "") : ""}${o.state === "resting" ? " (resting)" : o.state === "sold" ? " - sold" : ""}</span>` : `<span class="dim">Waiting for their next ${k === "callers" ? "call" : "bet"}</span>`}${lastTry(m)}
         ${m.today_n ? ` · <span class="dim">today</span> <span class="${m.today >= 0 ? "pos" : "neg"}">${money(m.today)}</span>` : ""}</div></div>`; };
   const tot = rows.reduce((t, [k, m]) => t + (m.pnl || 0), 0), tod = rows.reduce((t, [k, m]) => t + (m.today || 0), 0);
   return `<div class="card ccard mcard"><div class="clhd"><b>✓ You're matching ${rows.length}</b><span class="sp"></span>
