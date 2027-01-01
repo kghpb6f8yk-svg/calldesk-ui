@@ -2346,6 +2346,13 @@ function render(s) {
       (la.left ? ` · ${la.left} riding` : "") + (la.how === "dead-man" ? " · sold by the safety cut-off" : la.how === "auto-close" ? " · cashed out before the window closed"
       : la.how === "closed" ? " · window closed before it sold – settles at Kalshi"
       : la.how === "outside" ? " in Kalshi's app (or a stop loss) – the result is in History" : "") : "no scalp yet"; }
+  // 01-01 Michael: "Can you add an indicator for insurance like if it arms?" - under the scalp/bot line
+  { const I = s.ins; if (I && (o || bb)) {
+      const held = (o || bb).side, my = !I.side || I.side === held;
+      $("scalpInfo").innerHTML += I.armed && my
+        ? `<div style="margin-top:4px; font-weight:800; color:#ffb84d">🛡 Insurance ARMED · high ${Math.round(I.peak * 100)}¢` +
+          (I.sell_below != null ? ` · sells if the bid drops to ${Math.round(I.sell_below * 100)}¢` : "") + (I.selling ? " · SELLING" : "") + `</div>`
+        : `<div class="dim" style="margin-top:4px">🛡 Insurance arms at ${Math.round((I.arms_at || 0) * 100)}¢</div>`; } }
   const othS = sc.others || [];
   if (othS.length) $("scalpInfo").innerHTML += `<div class="dim" style="margin-top:3px">Also open: ` + othS.map(x =>
     `<b>${x.coin} ${x.n} ${x.side === "YES" ? "UP" : "DOWN"}</b>${x.selling ? " (selling)" : ""} <b class="${(x.now_pnl || 0) >= 0 ? "pos" : "neg"}">${x.now_pnl != null ? money(x.now_pnl) : "-"}</b>`)
