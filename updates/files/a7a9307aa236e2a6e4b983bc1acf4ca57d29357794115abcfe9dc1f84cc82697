@@ -1,0 +1,491 @@
+"""Users tab (12-31 20:54 the owner): "a Users tab where it shows Dom's, Michael's, and my account. In the users
+tab they can check "Copy Lineup" and "Copy Wager". Lineup means they match who I match with and it updates in real
+time as I change, and wager is real money matching with a warning pop up before they do it".
+
+Answers (20:58): Copy Lineup alone = "just match the people, but they need to put their own wagers in. All fields
+should be empty otherwise". Copy Wager = they choose: the owner's exact amounts, his amounts scaled to their balance,
+or one stake of their own. The tab shows "just the user and their 24 hour P&L. 24 hour P&L should ONLY be what
+matches execute and nothing manual". Everyone sees all three.
+
+How it moves:
+  * every desk works out its own 24 h matching P&L (callers_bets.csv + bettors_bets.csv + poly_bets.csv - the
+    Match boxes' bets, nothing placed by hand)
+  * a friend's desk posts its record {id, name, pnl24} to the feedback ntfy topic when it changes (at most every
+    5 minutes) and every 2 hours; the owner's desk reads that topic every minute already
+  * the owner's desk writes app/users.json - everyone's record, his lineup (the people on in his three Match files
+    with his amounts) and his balance - and the shared screen publishes it to GitHub like index.html; every desk
+    already checks that repo every few seconds, so a change to his lineup reaches theirs in seconds
+  * a desk with Copy Lineup on keeps its three Match files in step with his lineup (copy_apply, every 3 s).
+    Turning it on saves its own Match files (users_copy_backup.json); turning it off puts them back.
+"""
+import csv
+import json
+import os
+import threading
+import time
+import urllib.request
+
+KINDS = ("callers", "bettors", "poly")
+MATCH_FILES = {"callers": "callers_match.json", "bettors": "bettors_match.json", "poly": "poly_match.json"}
+BET_FILES = {"callers": "callers_bets.csv", "bettors": "bettors_bets.csv", "poly": "poly_bets.csv"}
+STATUS_FILES = {"callers": "callers_status.json", "bettors": "bettors_status.json", "poly": "poly_status.json"}
+PRICES = ("dd", "rest")                 # prices: copied as they are
+MONEY = ("stake", "ladder", "penny")    # dollars: exact, scaled, or from their own stake
+FIELDS = MONEY + PRICES
+USERS = "users.json"                    # in the app folder - published by the owner, followed by everyone
+COPY = "users_copy.json"                # this desk's choice
+BACKUP = "users_copy_backup.json"       # this desk's own Match files from before Copy Lineup
+RECS = "users_recs.json"                # the owner: the others' records from the topic
+POST_EVERY, BEAT_EVERY = 300, 7200
+MODES = ("exact", "scaled", "own")
+LOCK = threading.Lock()
+
+
+def read_json(p, default=None):
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def write_json(p, v, indent=1):
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(v, f, indent=indent, sort_keys=True)
+    os.replace(tmp, p)
+
+
+def pnl24(here, now=None):
+    """(P&L, settled bets) of matched bets whose window closed in the last 24 hours."""
+    now = time.time() if now is None else now
+    tot, n = 0.0, 0
+    for f in BET_FILES.values():
+        try:
+            with open(os.path.join(here, f), newline="", encoding="utf-8", errors="replace") as fh:
+                for r in csv.DictReader(fh):
+                    try:
+                        c = float(r.get("close") or 0)
+                        if not (now - 86400 < c <= now) or str(r.get("pnl") or "") == "":
+                            continue
+                        tot += float(r["pnl"])
+                        n += 1
+                    except (TypeError, ValueError):
+                        continue
+        except OSError:
+            continue
+    return round(tot, 2), n
+
+
+def my_record(here, auth, now=None, ver=""):
+    now = time.time() if now is None else now
+    u = getattr(auth, "u", None) or {}
+    p, n = pnl24(here, now)
+    return {"id": str(u.get("id") or getattr(auth, "owner_id", "") or "?"), "name": str(u.get("name") or "?")[:40],
+            "pnl24": p, "n24": n, "at": int(now), "ver": str(ver or "")[:12]}
+
+
+def names(here):
+    """Names of the people in this desk's Match files, from the status files."""
+    out = {}
+    for k, f in STATUS_FILES.items():
+        st = read_json(os.path.join(here, f), {}) or {}
+        for key in ("callers", "inactive", "matching"):
+            for r in st.get(key) or []:
+                if isinstance(r, dict) and r.get("user_id") and r.get("user"):
+                    out[(k, str(r["user_id"]))] = str(r["user"])[:40]
+    return out
+
+
+def lineup(here):
+    """The owner's lineup: {kind: {uid: {name, hold, stake, dd, rest, ladder, penny}}} - only the people on."""
+    nm = names(here)
+    out = {}
+    for k in KINDS:
+        m = read_json(os.path.join(here, MATCH_FILES[k]), {}) or {}
+        out[k] = {}
+        for uid, e in (m.items() if isinstance(m, dict) else []):
+            if isinstance(e, dict) and e.get("on") and e.get("stake"):
+                r = {f: e.get(f) for f in FIELDS if e.get(f) is not None}
+                r["hold"] = bool(e.get("hold"))
+                r["name"] = nm.get((k, uid)) or (uid[:6] + "…" + uid[-4:] if len(uid) > 12 else uid)
+                out[k][uid] = r
+    return out
+
+
+# ---------------------------------------------------------------- the owner
+def owner_write(here, app_dir, auth, bal, now=None, ver=""):
+    """Write app/users.json when something in it changed. Its bytes change only with a real change (the shared screen
+    publishes every change to GitHub): records keep the time they were made, the balance moves in 5% steps."""
+    now = time.time() if now is None else now
+    p = os.path.join(app_dir, USERS)
+    old = read_json(p, {}) or {}
+    me = my_record(here, auth, now, ver)
+    recs = dict(read_json(os.path.join(here, RECS), {}) or {})
+    for k in list(recs):
+        if now - float(recs[k].get("at") or 0) > 3 * 86400:     # gone quiet for 3 days
+            del recs[k]
+    prev_me = (old.get("users") or {}).get(me["id"]) or {}
+    if prev_me.get("pnl24") == me["pnl24"] and prev_me.get("n24") == me["n24"] and now - float(prev_me.get("at") or 0) < BEAT_EVERY:
+        me = prev_me                                            # unchanged - keep its old time
+    recs[me["id"]] = dict(me, owner=True)
+    b_old = old.get("balance")
+    b = round(float(bal), 2) if bal else b_old
+    if b_old and b and abs(b - b_old) < 0.05 * b_old:
+        b = b_old
+    new = {"v": 1, "owner_id": me["id"], "owner": me["name"], "balance": b, "lineup": lineup(here), "users": recs}
+    if new == {k: old.get(k) for k in new}:
+        return False
+    new["at"] = int(now)
+    os.makedirs(app_dir, exist_ok=True)
+    write_json(p, new, indent=None)
+    return True
+
+
+def owner_take(here, rec):
+    """A friend's record from the topic (fb_pull). True when it was new."""
+    if not isinstance(rec, dict) or not rec.get("id"):
+        return False
+    with LOCK:
+        p = os.path.join(here, RECS)
+        recs = read_json(p, {}) or {}
+        cur = recs.get(str(rec["id"])) or {}
+        if float(cur.get("at") or 0) >= float(rec.get("at") or 0):
+            return False
+        keep = {k: rec.get(k) for k in ("id", "name", "pnl24", "n24", "at", "ver")}
+        keep["name"] = str(keep.get("name") or "?")[:40]
+        recs[str(rec["id"])] = keep
+        write_json(p, recs)
+    return True
+
+
+# ---------------------------------------------------------------- a friend's desk
+def post_due(last, rec, now):
+    """Post this record? On a change (at most every 5 minutes) and every 2 hours."""
+    if not last:
+        return True
+    changed = (last.get("pnl24"), last.get("n24"), last.get("name")) != (rec["pnl24"], rec["n24"], rec["name"])
+    age = now - float(last.get("posted") or 0)
+    return (changed and age >= POST_EVERY) or age >= BEAT_EVERY
+
+
+def post_record(rec, url, opener=None, ssl_ctx=None):
+    rq = urllib.request.Request(url, data=json.dumps({"urec": rec}).encode("utf-8"),
+                                headers={"Title": "OU users", "Content-Type": "text/plain; charset=utf-8",
+                                         "Priority": "min"}, method="POST")
+    try:
+        op = opener or (lambda q, timeout: urllib.request.urlopen(q, timeout=timeout, context=ssl_ctx))
+        with op(rq, timeout=15) as r:
+            return 200 <= r.status < 300
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- Copy Lineup / Copy Wager
+def copy_get(here):
+    c = read_json(os.path.join(here, COPY), {}) or {}
+    mode = c.get("mode") if c.get("mode") in MODES else "exact"
+    try:
+        own = round(float(c.get("own") or 0), 2) or None
+    except (TypeError, ValueError):
+        own = None
+    return {"lineup": bool(c.get("lineup")), "wager": bool(c.get("wager")) and bool(c.get("lineup")),
+            "mode": mode, "own": own, "since": c.get("since"), "wager_since": c.get("wager_since"),
+            "agreed": c.get("agreed")}
+
+
+def copy_set(here, body, now=None, max_stake=500):
+    """POST /api/users {lineup, wager, mode, own, agree}. Returns (status, message)."""
+    now = time.time() if now is None else now
+    body = body or {}
+    with LOCK:
+        c = copy_get(here)
+        was = dict(c)
+        if "lineup" in body:
+            c["lineup"] = bool(body.get("lineup"))
+            if not c["lineup"]:
+                c["wager"] = False
+        if "mode" in body:
+            if body.get("mode") not in MODES:
+                return "refused", "Pick exact, scaled or your own stake"
+            c["mode"] = body["mode"]
+        if "own" in body:
+            if body.get("own") in ("", None):
+                c["own"] = None
+            else:
+                try:
+                    x = round(float(body["own"]), 2)
+                except (TypeError, ValueError):
+                    return "refused", "Your stake must be a dollar amount"
+                if not 1 <= x <= float(max_stake or 500):
+                    return "refused", "Your stake must be between $1 and $%g" % float(max_stake or 500)
+                c["own"] = x
+        if "wager" in body:
+            w = bool(body.get("wager"))
+            if w and not body.get("agree") and not was["wager"]:
+                return "refused", "Agree to the warning first"
+            c["wager"] = w
+            if w:
+                c["lineup"] = True
+                c["agreed"] = int(now)
+        if c["wager"] and c["mode"] == "own" and not c["own"]:
+            return "refused", "Type your stake first"
+        if c["lineup"] and not was["lineup"]:
+            backup(here)
+            c["since"] = int(now)
+        if c["wager"] and not was["wager"]:
+            c["wager_since"] = int(now)
+        write_json(os.path.join(here, COPY), c)
+        if was["wager"] and not c["wager"] and c["lineup"]:
+            blank_copied(here)                                   # back to their own wagers: empty boxes
+        if was["lineup"] and not c["lineup"]:
+            restore(here)
+            return "confirmed", "Copy Lineup OFF - your own matching is back"
+    if c["wager"]:
+        how = {"exact": "his exact amounts", "scaled": "his amounts scaled to your balance",
+               "own": "$%g a call" % (c["own"] or 0)}[c["mode"]]
+        return "confirmed", "Copy Wager ON - real money, %s" % how
+    if c["lineup"]:
+        return "confirmed", "Copy Lineup ON - put your own wager in for each person" if not was["lineup"] else \
+            ("Copy Wager OFF - your own wagers now" if was["wager"] else "Saved")
+    return "confirmed", "Saved"
+
+
+def backup(here):
+    """This desk's own Match files, kept while it copies; every copied entry starts with empty wager fields."""
+    b = {k: read_json(os.path.join(here, MATCH_FILES[k]), {}) or {} for k in KINDS}
+    write_json(os.path.join(here, BACKUP), {"at": int(time.time()), "files": b})
+    for k in KINDS:
+        p = os.path.join(here, MATCH_FILES[k])
+        m = b[k] if isinstance(b[k], dict) else {}
+        blank = {uid: {"on": False} for uid in m}               # "All fields should be empty"
+        write_json(p, blank)
+
+
+def blank_copied(here):
+    for k in KINDS:
+        p = os.path.join(here, MATCH_FILES[k])
+        m = read_json(p, {}) or {}
+        write_json(p, {uid: ({"on": False, "copied": True, "hold": e.get("hold", False)} if e.get("copied") else e)
+                       for uid, e in m.items() if isinstance(e, dict)})
+
+
+def restore(here):
+    b = read_json(os.path.join(here, BACKUP), None)
+    if not isinstance(b, dict) or not isinstance(b.get("files"), dict):
+        for k in KINDS:                                          # no backup: at least stop copying his people
+            p = os.path.join(here, MATCH_FILES[k])
+            m = read_json(p, {}) or {}
+            write_json(p, {uid: dict(e, on=False) for uid, e in m.items() if isinstance(e, dict)})
+        return
+    for k in KINDS:
+        write_json(os.path.join(here, MATCH_FILES[k]), b["files"].get(k) or {})
+    try:
+        os.replace(os.path.join(here, BACKUP), os.path.join(here, BACKUP.replace(".json", "_used.json")))
+    except OSError:
+        pass
+
+
+def money(x, lo=1.0):
+    return round(x, 2) if x and x >= lo else None
+
+
+def wanted(theirs, mine, c, ratio_bal, max_stake):
+    """One person's entry on this desk. theirs = the owner's {stake, dd, rest, ladder, penny, hold}; mine = this desk's
+    entry now. Copy Lineup alone keeps this desk's own wager fields; Copy Wager sets them."""
+    e = dict(mine or {})
+    e["hold"] = bool(theirs.get("hold"))
+    if c["wager"]:
+        s = float(theirs.get("stake") or 0)
+        if c["mode"] == "exact":
+            r = 1.0
+        elif c["mode"] == "scaled":
+            r = ratio_bal
+        else:
+            r = (float(c["own"] or 0) / s) if s else 0.0
+        for f in PRICES:
+            e[f] = theirs.get(f)
+        stake = float(c["own"]) if c["mode"] == "own" else s * (r or 0)
+        e["stake"] = money(min(stake, float(max_stake or 500)))
+        for f in ("ladder", "penny"):
+            e[f] = money(float(theirs.get(f) or 0) * (r or 0))
+    e["on"] = bool(e.get("stake"))
+    return e
+
+
+def copy_apply(here, users, c=None, my_bal=None, max_stake=500, set_lock=None):
+    """Bring this desk's Match files in step with the owner's lineup. Returns how many entries changed."""
+    c = c or copy_get(here)
+    if not c["lineup"] or not isinstance(users, dict) or not isinstance(users.get("lineup"), dict):
+        return 0
+    rb = 0.0
+    try:
+        if my_bal and users.get("balance"):
+            rb = float(my_bal) / float(users["balance"])
+    except (TypeError, ValueError, ZeroDivisionError):
+        rb = 0.0
+    changed = 0
+    lk = set_lock or threading.Lock()
+    with lk:
+        for k in KINDS:
+            p = os.path.join(here, MATCH_FILES[k])
+            cur = read_json(p, {}) or {}
+            if not isinstance(cur, dict):
+                cur = {}
+            his = users["lineup"].get(k) or {}
+            new = {}
+            for uid, e in cur.items():
+                if uid not in his:
+                    new[uid] = dict(e, on=False) if isinstance(e, dict) else {"on": False}
+            for uid, t in his.items():
+                new[uid] = wanted(t, cur.get(uid) if isinstance(cur.get(uid), dict) else {}, c, rb, max_stake)
+                new[uid]["copied"] = True
+            for uid in new:
+                if new[uid] != cur.get(uid):
+                    changed += 1
+            if new != cur:
+                write_json(p, new)
+    return changed
+
+
+def guard(here, body, kind):
+    """A Match box change while copying: None when allowed, else why not."""
+    c = copy_get(here)
+    if not c["lineup"]:
+        return None
+    if body.get("on") is not None or body.get("hold") is not None:
+        return "You're copying the lineup - turn Copy Lineup off in Users to match or hold on your own"
+    if c["wager"] and any(body.get(f) not in (None,) for f in FIELDS):
+        return "Copy Wager sets the amounts - turn Copy Wager off in Users to set your own"
+    return None
+
+
+def view(here, app_dir, auth, now=None, bal=None, ver=""):
+    """GET /api/users: everyone's card, this desk's choice, and the copied lineup with where each person stands."""
+    now = time.time() if now is None else now
+    u = read_json(os.path.join(app_dir, USERS), {}) or {}
+    me = my_record(here, auth, now, ver)
+    users = dict(u.get("users") or {})
+    users[me["id"]] = dict(users.get(me["id"]) or {}, **me)    # this desk's own number is always fresh
+    owner_id = u.get("owner_id")
+    if owner_id == me["id"]:
+        users[me["id"]]["owner"] = True
+    cards = sorted(users.values(), key=lambda r: (not r.get("owner"), r.get("id") != me["id"], str(r.get("name")).lower()))
+    c = copy_get(here)
+    rows = []
+    mine = {k: read_json(os.path.join(here, MATCH_FILES[k]), {}) or {} for k in KINDS}
+    for k in KINDS:
+        for uid, t in ((u.get("lineup") or {}).get(k) or {}).items():
+            e = mine[k].get(uid) if isinstance(mine[k], dict) else None
+            e = e if isinstance(e, dict) else {}
+            rows.append({"kind": k, "user_id": uid, "name": t.get("name"), "hold": bool(t.get("hold")),
+                         "his": {f: t.get(f) for f in FIELDS}, "mine": {f: e.get(f) for f in FIELDS},
+                         "on": bool(e.get("on")) and bool(e.get("copied"))})
+    return {"me": me["id"], "owner_id": owner_id, "owner": u.get("owner"), "is_owner": owner_id == me["id"],
+            "cards": cards, "copy": c, "lineup": rows, "at": u.get("at"),
+            "ratio": (round(float(bal) / float(u["balance"]), 4) if bal and u.get("balance") else None)}
+
+
+def selftest():
+    import tempfile
+    ok = [0, 0]
+
+    def check(name, cond):
+        ok[0 if cond else 1] += 1
+        print(("PASS " if cond else "FAIL ") + name)
+
+    class A:
+        def __init__(self, i, n):
+            self.u = {"id": i, "name": n}
+
+    d = tempfile.mkdtemp()
+    dr = tempfile.mkdtemp()
+    app = os.path.join(d, "app")
+    now = 1798800000
+    # the owner's desk
+    with open(os.path.join(d, "poly_bets.csv"), "w") as f:
+        f.write("at,close,ticker,user_id,user,side,n,entry,cost,dd_price,dd_n,dd_cost,result,payout,pnl,note\n")
+        f.write("x,%d,t,u1,a,YES,1,.5,1,,,,yes,2,10.5,won\n" % (now - 100))
+        f.write("x,%d,t,u1,a,YES,1,.5,1,,,,no,0,-3,lost\n" % (now - 90000))      # over 24 h ago
+        f.write("x,%d,t,u1,a,YES,1,.5,1,,,,,,,\n" % (now + 500))                 # open
+    with open(os.path.join(d, "callers_bets.csv"), "w") as f:
+        f.write("at,close,ticker,user_id,user,side,n,entry,cost,dd_price,dd_n,dd_cost,result,payout,pnl,note\n")
+        f.write("x,%d,t,c1,b,NO,1,.5,1,,,,yes,0,-2.25,lost\n" % (now - 2000))
+    check("24h P&L: matched bets settled in the last 24 h only", pnl24(d, now) == (8.25, 2))
+    write_json(os.path.join(d, "poly_match.json"), {"u1": {"on": True, "stake": 20.0, "dd": 0.3, "ladder": 10.0, "penny": 5.0},
+                                                    "u2": {"on": False, "stake": 5.0}})
+    write_json(os.path.join(d, "callers_match.json"), {"c1": {"on": True, "stake": 10.0, "rest": 0.65, "hold": True}})
+    write_json(os.path.join(d, "poly_status.json"), {"matching": [{"user_id": "u1", "user": "thebiggray"}]})
+    owner = A("r1", "Ryan")
+    check("owner writes users.json", owner_write(d, app, owner, 1000.0, now))
+    u = read_json(os.path.join(app, USERS))
+    check("lineup has only the people on", set(u["lineup"]["poly"]) == {"u1"} and set(u["lineup"]["callers"]) == {"c1"}
+          and u["lineup"]["poly"]["u1"]["name"] == "thebiggray" and u["lineup"]["callers"]["c1"]["hold"] is True)
+    check("nothing changed: not written again", not owner_write(d, app, owner, 1010.0, now + 30))
+    check("a friend's record is taken once", owner_take(d, {"id": "d1", "name": "Dom", "pnl24": -4.5, "n24": 3, "at": now})
+          and not owner_take(d, {"id": "d1", "name": "Dom", "pnl24": -4.5, "n24": 3, "at": now}))
+    check("friend's record -> users.json", owner_write(d, app, owner, 1000.0, now + 60)
+          and read_json(os.path.join(app, USERS))["users"]["d1"]["pnl24"] == -4.5)
+    # a friend's desk, following the owner's users.json
+    u = read_json(os.path.join(app, USERS))
+    write_json(os.path.join(dr, "poly_match.json"), {"z9": {"on": True, "stake": 7.0}})
+    st, msg = copy_set(dr, {"lineup": True}, now)
+    check("Copy Lineup on", st == "confirmed" and copy_get(dr)["lineup"] and os.path.exists(os.path.join(dr, BACKUP)))
+    copy_apply(dr, u, my_bal=100.0)
+    m = read_json(os.path.join(dr, "poly_match.json"))
+    check("lineup only: his people in, empty wagers, not on until a wager is typed",
+          m["u1"]["on"] is False and not m["u1"].get("stake") and m["u1"]["copied"] and m["z9"]["on"] is False)
+    m["u1"]["stake"] = 4.0
+    write_json(os.path.join(dr, "poly_match.json"), m)
+    copy_apply(dr, u, my_bal=100.0)
+    m = read_json(os.path.join(dr, "poly_match.json"))
+    check("lineup only: their own wager turns it on, his amounts not used", m["u1"]["on"] and m["u1"]["stake"] == 4.0
+          and not m["u1"].get("ladder"))
+    check("Copy Wager needs the warning agreed", copy_set(dr, {"wager": True}, now)[0] == "refused")
+    check("Copy Wager exact", copy_set(dr, {"wager": True, "agree": True, "mode": "exact"}, now)[0] == "confirmed")
+    copy_apply(dr, u, my_bal=100.0)
+    m = read_json(os.path.join(dr, "poly_match.json"))
+    c = read_json(os.path.join(dr, "callers_match.json"))
+    check("exact: his amounts and prices, his hold", m["u1"]["stake"] == 20.0 and m["u1"]["ladder"] == 10.0 and
+          m["u1"]["penny"] == 5.0 and m["u1"]["dd"] == 0.3 and c["c1"]["hold"] is True and c["c1"]["stake"] == 10.0)
+    copy_set(dr, {"mode": "scaled"}, now)
+    copy_apply(dr, u, my_bal=100.0)                      # 100 / 1000 = 10%
+    m = read_json(os.path.join(dr, "poly_match.json"))
+    c = read_json(os.path.join(dr, "callers_match.json"))
+    check("scaled: 10% of his amounts, under $1 left out", m["u1"]["stake"] == 2.0 and m["u1"]["ladder"] == 1.0 and
+          m["u1"].get("penny") is None and c["c1"]["stake"] == 1.0)
+    check("own stake needs a number", copy_set(dr, {"mode": "own", "own": ""}, now)[0] == "refused")
+    copy_set(dr, {"mode": "own", "own": 5}, now)
+    copy_apply(dr, u, my_bal=100.0)
+    m = read_json(os.path.join(dr, "poly_match.json"))
+    check("own: their stake, ladder/2c in the same proportion", m["u1"]["stake"] == 5.0 and m["u1"]["ladder"] == 2.5
+          and m["u1"]["penny"] == 1.25)
+    copy_set(dr, {"wager": False}, now)
+    m = read_json(os.path.join(dr, "poly_match.json"))
+    check("Copy Wager off: copied wagers emptied again", m["u1"]["on"] is False and not m["u1"].get("stake"))
+    copy_set(dr, {"wager": True, "agree": True}, now)
+    check("guard: no own ON/hold while copying", guard(dr, {"on": True}, "poly") is not None)
+    check("guard: no own amounts under Copy Wager", guard(dr, {"stake": 3}, "poly") is not None)
+    # the owner takes someone off -> off here too
+    write_json(os.path.join(d, "poly_match.json"), {"u1": {"on": False, "stake": 20.0}})
+    owner_write(d, app, owner, 1000.0, now + 90)
+    copy_apply(dr, read_json(os.path.join(app, USERS)), my_bal=100.0)
+    check("he turns someone off - off here in the next pass", read_json(os.path.join(dr, "poly_match.json"))["u1"]["on"] is False)
+    copy_set(dr, {"lineup": False}, now)
+    check("Copy Lineup off: their own Match files back", read_json(os.path.join(dr, "poly_match.json")) == {"z9": {"on": True, "stake": 7.0}}
+          and not copy_get(dr)["wager"])
+    v = view(dr, app, A("d1", "Dom"), now + 100, bal=100.0)
+    check("view: owner's card first, own card fresh", v["cards"][0]["id"] == "r1" and
+          any(x["id"] == "d1" and x["pnl24"] == 0.0 for x in v["cards"]) and not v["is_owner"])
+    rec = {"id": "d1", "name": "Dom", "pnl24": 1.0, "n24": 1}
+    check("friend posts: first time, then not again within 5 minutes", post_due(None, rec, now) and
+          not post_due(dict(rec, posted=now), dict(rec, pnl24=2.0), now + 60) and
+          post_due(dict(rec, posted=now), dict(rec, pnl24=2.0), now + 301) and
+          not post_due(dict(rec, posted=now), rec, now + 3000) and post_due(dict(rec, posted=now), rec, now + 7201))
+    print("%d passed, %d failed" % tuple(ok))
+    return ok[1] == 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(0 if selftest() else 1)
