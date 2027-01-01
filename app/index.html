@@ -1080,7 +1080,11 @@ having a close button" -->
     <div class="page" id="pgCallers">
       <div class="card"><div class="head"><h2 id="clTitle">Callers</h2><span class="dim" id="clStat">-</span></div>
         <div class="dim" id="clNote" style="font-size:13px">Loading…</div>
-        <div id="clNow" style="font-size:15px; margin-top:4px"></div></div>
+        <div id="clNow" style="font-size:15px; margin-top:4px"></div>
+        <!-- 01-01 14:05 the owner: "Add a search feature so I can find them" -->
+        <div class="row" style="gap:6px; margin-top:8px" id="clSearch"><input id="clQ" type="search" placeholder="🔍 Search by name or wallet"
+          autocomplete="off" autocapitalize="off" spellcheck="false" style="flex:1" oninput="clSearch(this.value)">
+          <button class="small" id="clQx" style="display:none" onclick="$('clQ').value=''; clSearch('')">✕</button></div></div>
       <div id="clList" style="display:flex; flex-direction:column; gap:6px"></div>
       <div class="card clbets" id="clBets" style="display:none"></div>
     </div>
@@ -3126,12 +3130,17 @@ let CLSEL = null;                                  // 12-27: the caller whose pa
 const clEsc = t => String(t == null ? "" : t).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
 const VCHK = `<svg class="vchk" viewBox="0 0 24 24" aria-label="Verified"><path fill="#1d9bf0" d="M22.25 12c0-1.43-.88-2.67-2.19-3.34.46-1.39.2-2.9-.81-3.91s-2.52-1.27-3.91-.81c-.66-1.31-1.91-2.19-3.34-2.19s-2.67.88-3.33 2.19c-1.4-.46-2.91-.2-3.92.81s-1.26 2.52-.8 3.91C2.63 9.33 1.75 10.57 1.75 12s.88 2.67 2.2 3.34c-.46 1.39-.21 2.9.8 3.91s2.52 1.26 3.91.81c.67 1.31 1.91 2.19 3.34 2.19s2.68-.88 3.34-2.19c1.39.45 2.9.2 3.91-.81s1.27-2.52.81-3.91c1.31-.67 2.19-1.91 2.19-3.34z"/><path fill="#fff" d="M10.54 16.2l-3.8-3.8 1.42-1.42 2.38 2.38 5.3-5.3 1.42 1.42z"/></svg>`;
 const ago = s => s < 60 ? Math.round(s) + "s ago" : s < 5400 ? Math.round(s / 60) + "m ago" : s < 172800 ? Math.round(s / 3600) + "h ago" : Math.round(s / 86400) + "d ago";
+let CLQ = "", CLQT = null;
+function clSearch(q) {
+  CLQ = String(q || "").trim(); $("clQx").style.display = CLQ ? "" : "none";
+  clearTimeout(CLQT); CLQT = setTimeout(() => { $("clList").__h = null; fillCallers(true); }, 250);
+}
 async function fillCallers(force) {
   if ((TAB !== "Callers" && TAB !== "Bettors" && TAB !== "Poly") || CLBUSY) return;
   const kind = CLKIND, W = clW();
   // 12-27 18:48 the owner: "lagging hard when trying to switch between bettors and scalping" - 375 bettors listed
   // came every 3 s and were all drawn; now the best CLSHOW (plus the page's, matched, paper, in a position now)
-  let v; try { v = await api("/api/" + kind + "?top=" + CLSHOW + (CLSEL ? "&uid=" + encodeURIComponent(CLSEL) : "")); } catch (e) { v = null; }
+  let v; try { v = await api("/api/" + kind + "?top=" + CLSHOW + (CLSEL ? "&uid=" + encodeURIComponent(CLSEL) : "") + (CLQ ? "&q=" + encodeURIComponent(CLQ) : "")); } catch (e) { v = null; }
   if (kind !== CLKIND) return;                     // switched tabs while it was on its way
   // 12-26: a desk still on an older version gets this screen (shared) but its server has no Callers yet
   if (!v || (!v.starting && !v.reading)) {
@@ -3180,8 +3189,10 @@ function renderCallers(v, force) {
     (BW ? ((y.edge == null ? -99 : y.edge) - (x.edge == null ? -99 : x.edge)) : (y.acc - x.acc)) || (y.n - x.n);
   const keepIt = c => (c.match || {}).on || (v.paper || {})[c.user_id] || c.user_id === CLSEL || (c.now && c.now.close > v.at);
   const total = v.total_listed || (v.callers || []).length, byRank = (v.callers || []).slice();    // the server's order: best first
-  const shown = new Set(byRank.filter((c, i) => i < CLSHOW || keepIt(c)).map(c => c.user_id));     // an older desk sends all
-  const cs = byRank.filter(c => shown.has(c.user_id)).sort(order), ina = (v.inactive || []).slice().sort(order).slice(0, 40);
+  const shown = new Set(byRank.filter((c, i) => v.search || i < CLSHOW || keepIt(c)).map(c => c.user_id));     // an older desk sends all
+  let cs = byRank.filter(c => shown.has(c.user_id)).sort(order), ina = (v.inactive || []).slice().sort(order).slice(0, 40);
+  if (CLQ && !v.search) { const qq = CLQ.toLowerCase(), hit = c => String(c.user || "").toLowerCase().includes(qq) || String(c.user_id || "").toLowerCase().startsWith(qq);
+    cs = cs.filter(hit); ina = ina.filter(hit); }                  // an older desk: search what came
   v.all = cs.concat(ina); CL = v;                 // only here: the cards below are built from exactly this list
   // 12-27 00:26 the owner: "Instead of having the fields to enter data to match callers, let's have it list the
   // caller and their stats. You can then click on that caller and they have their own separate page with options
@@ -3310,11 +3321,12 @@ function renderCallers(v, force) {
     return;
   }
   let html = cs.length ? cs.map(row).join("")
+    : CLQ ? (ina.length ? "" : `<div class="card dim">Nobody called "${clEsc(CLQ)}" among the ${(v.tracked || 0).toLocaleString()} tracked - only people with enough ${W.calls} to score show up.</div>`)
     : (v.starting ? "" : `<div class="card dim">${BW ? `No active bettor is at +${v.list_edge} edge over ${v.min_bets}+ bets yet.` : `No active caller is at ${v.list_acc}%+ over ${v.min_calls}+ calls yet.`}</div>`);
-  if (total > CLSHOW) html += `<button class="small" style="align-self:center" onclick="clMore()">Showing the best ${CLSHOW} of ${total} - show 40 more</button>`;
+  if (total > CLSHOW && !CLQ) html += `<button class="small" style="align-self:center" onclick="clMore()">Showing the best ${CLSHOW} of ${total} - show 40 more</button>`;
   if (ina.length) html += `<div class="clhead">INACTIVE · quiet over ${v.inactive_days} days</div>` + ina.map(row).join("");
   MATCHALL[CLKIND] = v.matching || [];
-  setHTML(box, matchCard() + html);
+  setHTML(box, (CLQ ? "" : matchCard()) + html);
   const off = v.matched_off_list || [], ob = v.bets || [], rb = (v.recent_bets || []).slice(-8).reverse();
   let h = "";
   if (ob.length) h += `<b>Open</b><br>` + ob.map(x => `${clEsc(x.user)} · ${x.side === "YES" ? "UP" : "DOWN"} ` +
