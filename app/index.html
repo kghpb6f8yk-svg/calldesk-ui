@@ -166,6 +166,24 @@
   #acctBox { display:none; flex-direction:column; gap:6px; } #acctBox .row { gap:6px; }
   #updBox { display:none; flex-direction:column; gap:6px; } #updBox .row { gap:6px; } #updBox ul { margin:2px 0 0 18px; padding:0; }
   #updBox .grow { width:100%; } .updErr { color:#ffb84d; font-size:13px; }
+  /* 12-31 the Users tab */
+  .uscard .usname { font-size:17px; font-weight:800; } .uscard .ustag { font-size:11px; font-weight:700; letter-spacing:.06em;
+    text-transform:uppercase; color:#8ea2ff; margin-left:6px; } .uscard .uspnl { font-size:24px; font-weight:800; }
+  .uscard .uscopy { display:flex; flex-direction:column; gap:8px; margin-top:8px; padding-top:8px; border-top:1px solid var(--line); }
+  .uscard label.uschk { display:flex; align-items:center; gap:10px; font-size:15px; font-weight:700; }
+  .uscard label.uschk input { width:22px; height:22px; accent-color:#1d9bf0; } .uscard label.uschk small { display:block; font-weight:400; color:var(--dim); font-size:12px; }
+  .usmode { display:flex; gap:6px; flex-wrap:wrap; } .usmode button.on { background:#1d9bf0; color:#fff; }
+  .usrow { display:flex; align-items:center; gap:8px; padding:6px 0; border-top:1px solid var(--line); font-size:14px; }
+  .usrow:first-of-type { border-top:0; } .usrow .nm { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .usrow .k { font-size:10px; font-weight:700; color:var(--dim); text-transform:uppercase; margin-left:4px; }
+  .usrow input { width:70px; } .usrow .st { font-size:12px; font-weight:700; white-space:nowrap; }
+  #usWarn { position:fixed; inset:0; z-index:61; display:none; align-items:center; justify-content:center;
+    background:rgba(3,6,14,.78); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); padding:18px; }
+  #usWarn.show { display:flex; }
+  #usWarnCard { width:100%; max-width:420px; background:linear-gradient(180deg,#2a1620,#161019); border:1px solid rgba(255,107,122,.4);
+    border-radius:18px; padding:16px; box-shadow:0 20px 60px rgba(0,0,0,.6); }
+  #usWarnTag { font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:#ff6b7a; font-weight:800; }
+  #usWarnTitle { font-size:20px; font-weight:800; margin:4px 0 8px; } #usWarnText { color:#e6d1d6; line-height:1.45; font-size:15px; }
   #wn { position:fixed; inset:0; z-index:60; display:none; align-items:center; justify-content:center;
     background:rgba(3,6,14,.72); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); padding:18px; }
   #wn.show { display:flex; }
@@ -801,6 +819,13 @@
 <!-- 12-09 13:54 the owner: "when updates are pushed to users let's have it show a what's new when they open the
 app with a picture of the feature and a description ... an arrow button in the bottom right ... the last page
 having a close button" -->
+<div id="usWarn" role="dialog" aria-modal="true"><div id="usWarnCard">
+  <div id="usWarnTag">Real money</div>
+  <div id="usWarnTitle">Copy Wager</div>
+  <div id="usWarnText"></div>
+  <div class="row" style="gap:8px; margin-top:14px"><button class="grow" onclick="usWarnClose()">Cancel</button>
+    <button class="grow red" id="usWarnGo" onclick="usWarnGo()">I understand - turn it on</button></div>
+</div></div>
 <div id="wn" role="dialog" aria-modal="true"><div id="wnCard">
   <div id="wnTag">What's new</div>
   <img id="wnImg" src="" alt="">
@@ -942,6 +967,14 @@ having a close button" -->
       <div id="clList" style="display:flex; flex-direction:column; gap:6px"></div>
       <div class="card clbets" id="clBets" style="display:none"></div>
     </div>
+    <!-- USERS (12-31 20:54 the owner): Dom's, Michael's and the owner's accounts - their 24 h matching P&L, and on
+         the owner's card Copy Lineup (match who he matches, your own wagers) and Copy Wager (his amounts, real money) -->
+    <div class="page" id="pgUsers">
+      <div class="card"><div class="head"><h2>Users</h2><span class="dim" id="usStat">-</span></div>
+        <div class="dim" style="font-size:13px">24-hour P&amp;L from matched bets only - nothing placed by hand</div></div>
+      <div id="usList" style="display:flex; flex-direction:column; gap:6px"></div>
+      <div class="card" id="usLine" style="display:none"></div>
+    </div>
     <!-- HISTORY (12-28 Michael + the owner): every market's total and its steps - Insurance, reversal, settlement -->
     <div class="page" id="pgHist">
       <div class="card"><div class="head"><h2>History</h2><span class="dim" id="hsStat">-</span></div>
@@ -955,10 +988,14 @@ having a close button" -->
   </div>
 
   <div id="tabs"><span id="hl"></span><div class="trow">
-    <button id="tbCall" onclick="tab('Call')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg>CALL<span class="dot" id="dotCall"></span></button>
+    <!-- 12-31 20:58 the owner: "retire the call tab as well for now. Archive that because we may use it later" -
+         its button is hidden and its page stays in this file; put "Call" back in TABS/STRIPTABS and drop the
+         display:none here to bring it back -->
+    <button id="tbCall" style="display:none" onclick="tab('Call')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg>CALL<span class="dot" id="dotCall"></span></button>
     <button id="tbScalp" onclick="tab('Scalp')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>SCALP<span class="dot" id="dotScalp"></span></button>
     <button id="tbWins" onclick="tab('Wins')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="12" width="4" height="9" rx="1"/><rect x="10" y="7" width="4" height="14" rx="1"/><rect x="17" y="3" width="4" height="18" rx="1"/></svg>WINDOWS</button>
-    <button id="tbCallers" onclick="tab('Callers')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11v2a1 1 0 0 0 1 1h3l5 4V6L7 10H4a1 1 0 0 0-1 1z"/><path d="M16 9a3 3 0 0 1 0 6"/><path d="M19 6a7 7 0 0 1 0 12"/></svg>CALLERS<span class="dot" id="dotCallers"></span></button></div>
+    <button id="tbCallers" onclick="tab('Callers')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11v2a1 1 0 0 0 1 1h3l5 4V6L7 10H4a1 1 0 0 0-1 1z"/><path d="M16 9a3 3 0 0 1 0 6"/><path d="M19 6a7 7 0 0 1 0 12"/></svg>CALLERS<span class="dot" id="dotCallers"></span></button>
+    <button id="tbUsers" onclick="tab('Users')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8"/><path d="M18 14.4c2.2.7 3.5 2.8 3.5 5.6"/></svg>USERS</button></div>
     <div class="trow2"><button id="tbBettors" class="setrow" onclick="tab('Bettors')" aria-label="Bettors"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M14.8 9.2c-.5-.8-1.5-1.2-2.8-1.2-1.7 0-2.8.8-2.8 2s1.1 1.7 2.8 2 2.8.8 2.8 2-1.1 2-2.8 2c-1.3 0-2.3-.4-2.8-1.2M12 6.5v11"/></svg><span>BETTORS</span></button>
     <button id="tbPoly" class="setrow" onclick="tab('Poly')" aria-label="Polymarket"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8.5 5v10L12 22l-8.5-5V7z"/><path d="M12 22V12M20.5 7L12 12 3.5 7"/></svg><span>POLY</span></button>
     <button id="tbHist" class="setrow" onclick="tab('Hist')" aria-label="History"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg><span>HISTORY</span></button>
@@ -1129,11 +1166,11 @@ function banner(status, head, msgs) {
   // 12-27: a "…ing" message never stays up for good - if nothing answers in 20 s it goes
   bTimer = setTimeout(hideBanner, status === "sending" ? 20000 : status === "confirmed" ? 4000 : 12000);
 }
-const TABS = ["Call", "Scalp", "Wins", "Callers", "Bettors", "Poly", "Hist", "Set"];
-let TAB = "Call", LASTTAB = "Call";
-const STRIPTABS = ["Call", "Scalp", "Wins", "Callers", "Hist"];
+const TABS = ["Scalp", "Wins", "Callers", "Users", "Bettors", "Poly", "Hist", "Set"];   // 12-31 "Call" retired (archived)
+let TAB = "Scalp", LASTTAB = "Scalp";
+const STRIPTABS = ["Scalp", "Wins", "Callers", "Users", "Hist"];
 function tab(t) {
-  if (!TABS.includes(t)) t = "Call";
+  if (!TABS.includes(t)) t = "Scalp";
   TAB = t; if (t !== "Set" && t !== "Theme") LASTTAB = t;
   localStorage.setItem("calldesk_tab", t);
   const under0 = (t === "Set" || t === "Theme") ? LASTTAB : t, under = (under0 === "Bettors" || under0 === "Poly") ? "Callers" : under0, ai = STRIPTABS.indexOf(under);
@@ -1146,6 +1183,7 @@ function tab(t) {
   if (t === "Set") { fillPaper(); fillMg(); fillAccount(); fillUpdates(); }
   // 12-27 13:08 the owner saw only the background: at start-up tab() runs before the Callers code below is defined,
   // and clKind threw - so it waits for the rest of the page when it has to
+  if (t === "Users") { try { fillUsers(true); } catch (e) { setTimeout(() => fillUsers(true), 0); } }
   if (t === "Hist") { try { fillHist(true); } catch (e) { setTimeout(() => fillHist(true), 0); } }
   if (t === "Callers" || t === "Bettors" || t === "Poly") { const go = () => { clKind({Bettors: "bettors", Poly: POLYSPAN === 5 ? "poly5" : "poly"}[t] || "callers"); fillCallers(true); };
     try { go(); } catch (e) { setTimeout(go, 0); } }
@@ -2571,7 +2609,7 @@ function setTheme(t) {
   try { if (typeof CH !== "undefined") { CH.sc = {}; if (CH.open && typeof drawCharts === "function") drawCharts(); } } catch (e) {}
 }
 setTheme(document.documentElement.getAttribute("data-theme") || "");
-buildRows(); setSide("UP"); setMode(mode); tab(localStorage.getItem("calldesk_tab") || "Call"); fit(); moveHL(true); addEventListener("load", () => moveHL(true)); setTimeout(() => moveHL(true), 400);
+buildRows(); setSide("UP"); setMode(mode); tab(localStorage.getItem("calldesk_tab") || "Scalp"); fit(); moveHL(true); addEventListener("load", () => moveHL(true)); setTimeout(() => moveHL(true), 400);
 wireScalp($("sUp"), "UP"); wireScalp($("sDown"), "DOWN");
 document.querySelectorAll("#rng button").forEach(b => b.onclick = () => setRange(+b.dataset.r)); setRange(RANGE);
 start();
@@ -2598,6 +2636,95 @@ function matchGo(k, uid) { CLSELS[k] = uid; if (k === "poly" && POLYSPAN === 5) 
 let HSDAYS = 1, HSOPEN = null, HSDATA = null, HSAT = 0;
 try { HSDAYS = parseInt(localStorage.getItem("calldesk_hsdays")) || 1; } catch (e) {}
 function histDays(d) { HSDAYS = d; try { localStorage.setItem("calldesk_hsdays", d); } catch (e) {} fillHist(true); }
+// ---- 12-31 the Users tab (users_sync.py on the PC)
+let USDATA = null, USAT = 0, USBUSY = false;
+async function fillUsers(force) {
+  if (USBUSY || (!force && Date.now() - USAT < 4000)) return;
+  USAT = Date.now(); USBUSY = true;
+  try { const v = await api("/api/users");
+    if (v && v.error) { $("usStat").textContent = "needs the latest desk update"; setHTML($("usList"),
+      '<div class="card dim">This desk needs the newest update for the Users tab - Settings → Updates.</div>'); return; }
+    USDATA = v; drawUsers(); }
+  catch (e) { if (e.message !== "401") $("usStat").textContent = "no connection to your PC"; }
+  finally { USBUSY = false; }
+}
+setInterval(() => { if (TAB === "Users" && !document.hidden) fillUsers(); }, 5000);
+const usMoney = v => v == null ? "-" : (v >= 0 ? "+" : "−") + "$" + Math.abs(v).toFixed(2);
+const USKIND = {callers: "Caller", bettors: "Bettor", poly: "Poly"};
+function drawUsers() {
+  const v = USDATA; if (!v) return;
+  const fo = document.activeElement;                             // don't wipe a box while it's being typed in
+  if (fo && fo.tagName === "INPUT" && fo.closest && fo.closest("#pgUsers")) return;
+  const ago = v.at ? Math.max(0, Math.round((Date.now() / 1000 - v.at) / 60)) : null;
+  $("usStat").textContent = v.is_owner ? "your lineup is shared" : (ago == null ? "waiting for " + (v.owner || "the owner") : "updated " + (ago < 1 ? "just now" : ago + "m ago"));
+  const c = v.copy || {};
+  const html = (v.cards || []).map(u => {
+    const me = u.id === v.me, own = !!u.owner;
+    let copy = "";
+    if (own && !v.is_owner) {
+      copy = `<div class="uscopy">
+        <label class="uschk"><input type="checkbox" ${c.lineup ? "checked" : ""} onchange="usLineup(this.checked)">
+          <span>Copy Lineup<small>Match who ${clEsc(u.name)} matches, as he changes it - you put in your own wagers</small></span></label>
+        <label class="uschk"><input type="checkbox" ${c.wager ? "checked" : ""} onchange="usWager(this)">
+          <span>Copy Wager<small>Real money - the amounts come from his lineup</small></span></label>
+        ${c.wager ? `<div class="usmode">
+          <button class="small ${c.mode === "exact" ? "on" : ""}" onclick="usMode('exact')">His exact amounts</button>
+          <button class="small ${c.mode === "scaled" ? "on" : ""}" onclick="usMode('scaled')">Scaled to my balance</button>
+          <button class="small ${c.mode === "own" ? "on" : ""}" onclick="usMode('own')">My own stake</button></div>
+          ${c.mode === "own" ? `<div class="row" style="gap:6px">$<input id="usOwn" inputmode="decimal" placeholder="stake a call" value="${c.own || ""}">
+            <button class="small" onclick="usOwnSave()">SAVE</button></div>` : ""}
+          ${c.mode === "scaled" && v.ratio ? `<div class="dim" style="font-size:12px">Your balance is ${(v.ratio * 100).toFixed(1)}% of his - every amount is scaled to that</div>` : ""}` : ""}
+      </div>`;
+    }
+    return `<div class="card uscard"><div class="row" style="align-items:baseline">
+        <span class="usname">${clEsc(u.name || "?")}</span>${me ? '<span class="ustag">you</span>' : ""}${own ? '<span class="ustag">lineup</span>' : ""}
+        <span class="sp"></span><span class="uspnl ${u.pnl24 > 0 ? "pos" : u.pnl24 < 0 ? "neg" : "dim"}">${usMoney(u.pnl24)}</span></div>
+      <div class="dim" style="font-size:12px">${u.n24 || 0} matched bet${u.n24 === 1 ? "" : "s"} settled in 24 h${!me && u.at ? " · as of " + hm(u.at) : ""}</div>${copy}</div>`;
+  }).join("") || `<div class="card dim">Nobody has shown up yet - each desk sends its number within a few minutes of starting.</div>`;
+  setHTML($("usList"), html);
+  const L = $("usLine");
+  if (!c.lineup || v.is_owner) { L.style.display = "none"; return; }
+  L.style.display = "";
+  const rows = (v.lineup || []).map(r => {
+    const m = r.mine || {}, st = r.hold ? '<span class="st" style="color:#ffb84d">HOLD</span>' :
+      r.on ? '<span class="st pos">MATCHING</span>' : '<span class="st" style="color:#ffb84d">needs a wager</span>';
+    const amt = c.wager ? `<span class="dim" style="font-size:13px">${m.stake ? "$" + m.stake : "under $1 - skipped"}</span>` :
+      `$<input inputmode="decimal" placeholder="stake" value="${m.stake || ""}" onchange="usStake('${r.kind}','${r.user_id}',this)">`;
+    return `<div class="usrow"><span class="nm">${clEsc(r.name || r.user_id)}<span class="k">${USKIND[r.kind] || r.kind}</span></span>${amt}${st}</div>`;
+  }).join("");
+  setHTML(L, `<div class="head"><h2 style="font-size:16px">${clEsc(v.owner || "His")}'s lineup</h2><span class="dim">${(v.lineup || []).length} people</span></div>
+    ${c.wager ? "" : `<div class="dim" style="font-size:12px; margin-bottom:4px">Type your stake for each person - Double Down, rest, ladder and 2¢ are in their Match box on the Callers / Poly tab</div>`}
+    ${rows || '<div class="dim">He isn\'t matching anyone right now</div>'}`);
+}
+async function usPost(body) {
+  banner("sending", "Saving…");
+  try { const r = await api("/api/users", body); banner(r.status, r.msg); fillUsers(true); return r; }
+  catch (e) { banner("refused", "No connection to your PC"); }
+}
+function usLineup(on) { usPost({lineup: on}); }
+function usWager(el) {
+  if (!el.checked) { usPost({wager: false}); return; }
+  el.checked = false;                                          // only the warning turns it on
+  const who = clEsc((USDATA && USDATA.owner) || "his");
+  $("usWarnText").innerHTML = `Copy Wager bets <b>real money from your own Kalshi account</b> every time someone in ${who}'s lineup bets,
+    with the amounts from his lineup (exact, scaled to your balance, or your own stake - you pick next).<br><br>
+    <b>You could lose money.</b> Matched bets lose often, and a ladder or Double Down fills the most on the bets that lose, so one bad
+    window can cost several times the stake. Nothing here promises a win. Turn it off any time on this card.`;
+  $("usWarn").classList.add("show");
+}
+function usWarnClose() { $("usWarn").classList.remove("show"); }
+function usWarnGo() { usWarnClose(); usPost({wager: true, agree: true, mode: ((USDATA && USDATA.copy) || {}).mode || "exact"}); }
+function usMode(m) {
+  if (m === "own" && !((USDATA && USDATA.copy) || {}).own) {           // needs a number first: show the box
+    USDATA.copy.mode = "own"; drawUsers(); setTimeout(() => { const i = $("usOwn"); if (i) i.focus(); }, 30); return; }
+  usPost({mode: m});
+}
+function usOwnSave() { usPost({mode: "own", own: $("usOwn").value.trim()}); }
+async function usStake(kind, uid, el) {
+  banner("sending", "Saving…");
+  try { const r = await api("/api/" + kind, {user_id: uid, stake: el.value.trim() || undefined});
+    banner(r.status, r.msg); fillUsers(true); } catch (e) { banner("refused", "No connection to your PC"); }
+}
 async function fillHist(force) {
   if (!force && Date.now() - HSAT < 30000) return;
   HSAT = Date.now();
