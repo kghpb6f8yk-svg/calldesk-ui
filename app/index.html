@@ -2651,39 +2651,48 @@ async function fillUsers(force) {
 setInterval(() => { if (TAB === "Users" && !document.hidden) fillUsers(); }, 5000);
 const usMoney = v => v == null ? "-" : (v >= 0 ? "+" : "−") + "$" + Math.abs(v).toFixed(2);
 const USKIND = {callers: "Caller", bettors: "Bettor", poly: "Poly"};
+const USOPEN = {};
+function usTap(id) { USOPEN[id] = !USOPEN[id]; drawUsers(); }
 function drawUsers() {
   const v = USDATA; if (!v) return;
   const fo = document.activeElement;                             // don't wipe a box while it's being typed in
   if (fo && fo.tagName === "INPUT" && fo.closest && fo.closest("#pgUsers")) return;
   const ago = v.at ? Math.max(0, Math.round((Date.now() / 1000 - v.at) / 60)) : null;
-  $("usStat").textContent = v.is_owner ? "your lineup is shared" : (ago == null ? "waiting for " + (v.owner || "the owner") : "updated " + (ago < 1 ? "just now" : ago + "m ago"));
   const c = v.copy || {};
+  $("usStat").textContent = c.lineup ? "copying " + (v.from_name || "?") : (ago == null ? "waiting for the owner's desk" : "updated " + (ago < 1 ? "just now" : ago + "m ago"));
+  const names = {}; (v.cards || []).forEach(u => names[u.id] = u.name);
   const html = (v.cards || []).map(u => {
-    const me = u.id === v.me, own = !!u.owner;
-    let copy = "";
-    if (own && !v.is_owner) {
-      copy = `<div class="uscopy">
-        <label class="uschk"><input type="checkbox" ${c.lineup ? "checked" : ""} onchange="usLineup(this.checked)">
-          <span>Copy Lineup<small>Match who ${clEsc(u.name)} matches, as he changes it - you put in your own wagers</small></span></label>
-        <label class="uschk"><input type="checkbox" ${c.wager ? "checked" : ""} onchange="usWager(this)">
-          <span>Copy Wager<small>Real money - the amounts come from his lineup</small></span></label>
-        ${c.wager ? `<div class="usmode">
-          <button class="small ${c.mode === "exact" ? "on" : ""}" onclick="usMode('exact')">His exact amounts</button>
+    const me = u.id === v.me, mine = c.lineup && c.from === u.id, open = !me && (USOPEN[u.id] || mine);
+    const ppl = u.people || [];
+    let more = "";
+    if (open) {
+      const list = ppl.length ? ppl.map(p => `<div class="usrow"><span class="nm">${clEsc(p.name || "?")}<span class="k">${USKIND[p.kind] || p.kind}</span></span>${p.hold ? '<span class="st" style="color:#ffb84d">HOLD</span>' : ""}</div>`).join("")
+        : `<div class="dim" style="font-size:13px">Not matching anyone right now</div>`;
+      more = `<div class="uscopy" onclick="event.stopPropagation()">
+        <div class="dim" style="font-size:12px">Matching ${ppl.length} ${ppl.length === 1 ? "person" : "people"}:</div>${list}
+        <label class="uschk"><input type="checkbox" ${mine ? "checked" : ""} onchange="usLineup(this.checked,'${u.id}')">
+          <span>Copy Lineup<small>Match who ${clEsc(u.name)} matches, as it changes - you put in your own wagers${c.lineup && !mine ? ". Switches you off " + clEsc(v.from_name || "the one you copy now") : ""}</small></span></label>
+        <label class="uschk"><input type="checkbox" ${mine && c.wager ? "checked" : ""} onchange="usWager(this,'${u.id}')">
+          <span>Copy Wager<small>Real money - the amounts come from ${clEsc(u.name)}'s lineup</small></span></label>
+        ${mine && c.wager ? `<div class="usmode">
+          <button class="small ${c.mode === "exact" ? "on" : ""}" onclick="usMode('exact')">Exact amounts</button>
           <button class="small ${c.mode === "scaled" ? "on" : ""}" onclick="usMode('scaled')">Scaled to my balance</button>
           <button class="small ${c.mode === "own" ? "on" : ""}" onclick="usMode('own')">My own stake</button></div>
           ${c.mode === "own" ? `<div class="row" style="gap:6px">$<input id="usOwn" inputmode="decimal" placeholder="stake a call" value="${c.own || ""}">
             <button class="small" onclick="usOwnSave()">SAVE</button></div>` : ""}
-          ${c.mode === "scaled" && v.ratio ? `<div class="dim" style="font-size:12px">Your balance is ${(v.ratio * 100).toFixed(1)}% of his - every amount is scaled to that</div>` : ""}` : ""}
+          ${c.mode === "scaled" && v.ratio ? `<div class="dim" style="font-size:12px">Your balance is ${(v.ratio * 100).toFixed(1)}% of theirs - every amount is scaled to that</div>` : ""}` : ""}
       </div>`;
     }
-    return `<div class="card uscard"><div class="row" style="align-items:baseline">
-        <span class="usname">${clEsc(u.name || "?")}</span>${me ? '<span class="ustag">you</span>' : ""}${own ? '<span class="ustag">lineup</span>' : ""}
+    const tags = (me ? '<span class="ustag">you</span>' : "") + (u.copying ? `<span class="ustag">copying ${clEsc(names[u.copying] || "?")}</span>` : "");
+    const by = (u.copied_by || []).length ? " · copied by " + u.copied_by.map(clEsc).join(", ") : "";
+    return `<div class="card uscard" ${me ? "" : `onclick="usTap('${u.id}')" style="cursor:pointer"`}><div class="row" style="align-items:baseline">
+        <span class="usname">${clEsc(u.name || "?")}</span>${tags}
         <span class="sp"></span><span class="uspnl ${u.pnl24 > 0 ? "pos" : u.pnl24 < 0 ? "neg" : "dim"}">${usMoney(u.pnl24)}</span></div>
-      <div class="dim" style="font-size:12px">${u.n24 || 0} matched bet${u.n24 === 1 ? "" : "s"} settled in 24 h${!me && u.at ? " · as of " + hm(u.at) : ""}</div>${copy}</div>`;
+      <div class="dim" style="font-size:12px">${u.n24 || 0} matched bet${u.n24 === 1 ? "" : "s"} settled in 24 h${!me && u.at ? " · as of " + hm(u.at) : ""}${by}${me ? "" : ` · <span style="color:#8ea2ff">${open ? "hide" : "tap to see lineup / copy"}</span>`}</div>${more}</div>`;
   }).join("") || `<div class="card dim">Nobody has shown up yet - each desk sends its number within a few minutes of starting.</div>`;
   setHTML($("usList"), html);
   const L = $("usLine");
-  if (!c.lineup || v.is_owner) { L.style.display = "none"; return; }
+  if (!c.lineup) { L.style.display = "none"; return; }
   L.style.display = "";
   const rows = (v.lineup || []).map(r => {
     const m = r.mine || {}, st = r.hold ? '<span class="st" style="color:#ffb84d">HOLD</span>' :
@@ -2692,28 +2701,31 @@ function drawUsers() {
       `$<input inputmode="decimal" placeholder="stake" value="${m.stake || ""}" onchange="usStake('${r.kind}','${r.user_id}',this)">`;
     return `<div class="usrow"><span class="nm">${clEsc(r.name || r.user_id)}<span class="k">${USKIND[r.kind] || r.kind}</span></span>${amt}${st}</div>`;
   }).join("");
-  setHTML(L, `<div class="head"><h2 style="font-size:16px">${clEsc(v.owner || "His")}'s lineup</h2><span class="dim">${(v.lineup || []).length} people</span></div>
+  setHTML(L, `<div class="head"><h2 style="font-size:16px">Your copy of ${clEsc(v.from_name || "their")}'s lineup</h2><span class="dim">${(v.lineup || []).length} people</span></div>
     ${c.wager ? "" : `<div class="dim" style="font-size:12px; margin-bottom:4px">Type your stake for each person - Double Down, rest, ladder and 2¢ are in their Match box on the Callers / Poly tab</div>`}
-    ${rows || '<div class="dim">He isn\'t matching anyone right now</div>'}`);
+    ${rows || '<div class="dim">They aren\'t matching anyone right now</div>'}`);
 }
 async function usPost(body) {
   banner("sending", "Saving…");
   try { const r = await api("/api/users", body); banner(r.status, r.msg); fillUsers(true); return r; }
   catch (e) { banner("refused", "No connection to your PC"); }
 }
-function usLineup(on) { usPost({lineup: on}); }
-function usWager(el) {
+let USWF = null;
+function usLineup(on, id) { usPost(on ? {from: id, lineup: true} : {lineup: false}); }
+function usWager(el, id) {
+  const c = (USDATA && USDATA.copy) || {};
   if (!el.checked) { usPost({wager: false}); return; }
   el.checked = false;                                          // only the warning turns it on
-  const who = clEsc((USDATA && USDATA.owner) || "his");
+  USWF = id;
+  const u = ((USDATA && USDATA.cards) || []).find(x => x.id === id) || {}, who = clEsc(u.name || "their");
   $("usWarnText").innerHTML = `Copy Wager bets <b>real money from your own Kalshi account</b> every time someone in ${who}'s lineup bets,
-    with the amounts from his lineup (exact, scaled to your balance, or your own stake - you pick next).<br><br>
+    with the amounts from ${who}'s lineup (exact, scaled to your balance, or your own stake - you pick next).<br><br>
     <b>You could lose money.</b> Matched bets lose often, and a ladder or Double Down fills the most on the bets that lose, so one bad
     window can cost several times the stake. Nothing here promises a win. Turn it off any time on this card.`;
   $("usWarn").classList.add("show");
 }
 function usWarnClose() { $("usWarn").classList.remove("show"); }
-function usWarnGo() { usWarnClose(); usPost({wager: true, agree: true, mode: ((USDATA && USDATA.copy) || {}).mode || "exact"}); }
+function usWarnGo() { usWarnClose(); usPost({from: USWF, wager: true, agree: true, mode: ((USDATA && USDATA.copy) || {}).mode || "exact"}); }
 function usMode(m) {
   if (m === "own" && !((USDATA && USDATA.copy) || {}).own) {           // needs a number first: show the box
     USDATA.copy.mode = "own"; drawUsers(); setTimeout(() => { const i = $("usOwn"); if (i) i.focus(); }, 30); return; }
