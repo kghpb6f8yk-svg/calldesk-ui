@@ -225,7 +225,8 @@
                radial-gradient(45% 35% at 50% 100%, rgba(22,196,127,.10), transparent 70%); }
   .card { background:linear-gradient(180deg, rgba(255,255,255,.065), rgba(255,255,255,.03));
           border:1px solid var(--line); border-radius:16px; box-shadow:0 8px 24px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.05);
-          -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px); }
+          /* 01-01 lag: no backdrop blur - the background doesn't move, and the blur made every number change
+             repaint the card (and everything behind it) on the phone */ }
   h2 { font-weight:800; letter-spacing:.2px; }
   .pos { color:#2ee6a0; } .neg { color:#ff6b7a; }
   button { border-radius:12px; transition:transform .08s, box-shadow .2s, filter .2s; }
@@ -484,8 +485,7 @@
       repeating-linear-gradient(180deg, rgba(255,80,210,.75) 0 1.5px, transparent 1.5px 42px),
       linear-gradient(180deg, rgba(40,10,80,.2), rgba(12,6,32,.9));
     -webkit-mask:linear-gradient(180deg, transparent, #000 18%); mask:linear-gradient(180deg, transparent, #000 18%); }
-  html[data-theme="synth"] .card { background:linear-gradient(180deg, rgba(36,14,72,.5), rgba(16,8,40,.62));
-    -webkit-backdrop-filter:blur(5px) saturate(140%); backdrop-filter:blur(5px) saturate(140%);
+  html[data-theme="synth"] .card { background:linear-gradient(180deg, rgba(36,14,72,.62), rgba(16,8,40,.74));
     border:1px solid rgba(255,92,200,.35); box-shadow:0 0 0 1px rgba(80,220,255,.06), 0 0 22px rgba(255,46,136,.18), inset 0 1px 0 rgba(255,255,255,.07); }
   html[data-theme="synth"] h2 { color:#ffd6f4; text-shadow:0 0 10px rgba(255,79,216,.6); letter-spacing:.8px; }
   html[data-theme="synth"] .big { background:linear-gradient(180deg,#ffe066,#ff6f91 60%,#ff2e88); -webkit-background-clip:text; background-clip:text; }
@@ -531,7 +531,7 @@
     width:min(88vw,460px); aspect-ratio:1; transform:translate(-50%,-50%); border-radius:50%;
     border:1.5px solid rgba(255,255,255,.55); box-shadow:0 0 30px rgba(255,255,255,.08), inset 0 0 30px rgba(255,255,255,.05); }
   html[data-theme="space"] .card { background:rgba(0,0,0,.42); border:1px solid rgba(255,255,255,.18); border-radius:14px;
-    box-shadow:none; -webkit-backdrop-filter:blur(1.5px); backdrop-filter:blur(1.5px); }
+    box-shadow:none; }
   html[data-theme="space"] h2 { text-transform:uppercase; letter-spacing:2.2px; font-weight:600; font-size:12.5px; color:#fff; }
   html[data-theme="space"] .big { background:none; color:#fff; -webkit-text-fill-color:#fff; font-weight:300; letter-spacing:1px; }
   html[data-theme="space"] .pos { color:#b8f0cf; } html[data-theme="space"] .neg { color:#ffa3a3; }
@@ -970,7 +970,7 @@ having a close button" -->
     <!-- USERS (12-31 20:54 the owner): Dom's, Michael's and the owner's accounts - their 24 h matching P&L, and on
          the owner's card Copy Lineup (match who he matches, your own wagers) and Copy Wager (his amounts, real money) -->
     <div class="page" id="pgUsers">
-      <div class="card"><div class="head"><h2>Users</h2><span class="dim" id="usStat">-</span></div>
+      <div class="card" id="usHead"><div class="head"><h2>Users</h2><span class="dim" id="usStat">-</span></div>
         <div class="dim" style="font-size:13px">24-hour P&amp;L from matched bets only - nothing placed by hand</div></div>
       <div id="usList" style="display:flex; flex-direction:column; gap:6px"></div>
       <div class="card" id="usLine" style="display:none"></div>
@@ -2160,7 +2160,7 @@ function render(s) {
     COIN = "BTC"; localStorage.setItem("calldesk_coin", "BTC"); $("coin").value = "BTC"; $("coinLbl").textContent = "BTC";
   }
   if (s.coin && s.coin !== COIN) return;                 // a late update for the coin you just left
-  S = s;
+  S = s; FULLAT = Date.now();
   maybeReload(s);
   $("conn").textContent = "live · " + new Date().toLocaleTimeString();
   showBal(s.balance); paperTop(s.paper); showSwing(s.swing);
@@ -2218,9 +2218,9 @@ function render(s) {
     `<b>${x.coin} ${x.n} ${x.side === "YES" ? "UP" : "DOWN"}</b>${x.selling ? " (selling)" : ""} <b class="${(x.now_pnl || 0) >= 0 ? "pos" : "neg"}">${x.now_pnl != null ? money(x.now_pnl) : "-"}</b>`)
     .join(" · ") + ` – switch to that coin to sell it</div>`;
   if (o || othS.length) beats(true); else if (!starting && !held) beats(false);
-  $("wins").innerHTML = (s.windows || []).map(w => `<div class="win"><span class="t">${hm(w.close - 900)}–${hm(w.close)}</span>
+  setHTML($("wins"), (s.windows || []).map(w => `<div class="win"><span class="t">${hm(w.close - 900)}–${hm(w.close)}</span>
     <span class="a ${w.result === "yes" ? "pos" : "neg"}">${w.result === "yes" ? "▲" : "▼"}</span>
-    <span class="v ${w.result === "yes" ? "pos" : "neg"}">${w.diff == null ? "" : moneyP(w.diff)}</span></div>`).join("");
+    <span class="v ${w.result === "yes" ? "pos" : "neg"}">${w.diff == null ? "" : moneyP(w.diff)}</span></div>`).join(""));
   const shortP = v => { const a = Math.abs(v); return (v < 0 ? "-" : "+") + (a >= 10 ? Math.round(a) : a.toFixed(a >= 1 ? 1 : dec())); };
   // 12-21 22:22 the owner: read left to right - oldest on the left, newest on the right (scrolled into view)
   const swW = (s.windows || []).slice().reverse(), swBox = $("swins"), swKey = swW.length ? swW[swW.length - 1].close + "|" + swW.length : "";
@@ -2256,9 +2256,9 @@ function render(s) {
   if (s.live) liveAdd(s.live); else if (s.day && s.day.trail) liveAdd(s.day.trail);   // an older PC server
   STRIP = R ? {R: R, now: s.now, strike: s.strike} : null; strips();
   $("dotCall").style.display = c && !c.cancelled && !c.settled ? "block" : "none";
-  fillSettings(false);
+  if (TAB === "Set") fillSettings(false);                 // 01-01 lag: only while Settings is open
   $("dotScalp").style.display = o || bb ? "block" : "none";
-  if (overflow() > 0) fit();                             // new text pushed something off screen: fit again now
+  // 01-01 lag: measuring every page's height forced a full layout on every update - the 1-second check below does it
 }
 // Kalshi-style: a smooth line that fades in from the left, a soft gradient glow under it, and a soft
 // glowing ball at its end on the current price. Top = 24hr high (green line), bottom = 24hr low (red).
@@ -2572,7 +2572,7 @@ async function logout(all) {
   setSession(""); ME = null; AUTH = Object.assign({}, AUTH, {signed_in: false});
   showAuth("login", all ? "Signed out of every device" : "Signed out");
 }
-let es = null, PXAT = 0;
+let es = null, PXAT = 0, FULLAT = 0;
 async function start() {
   if (!TOKEN) return showLogin();
   const a = await authStatus();
@@ -2590,7 +2590,11 @@ async function start() {
   // Kalshi's live WebSocket) and the open scalp every 0.25 s; they go straight onto the screen
   es.addEventListener("px", e => { try { const q = JSON.parse(e.data);
     if (!S || (q.coin || "BTC") !== COIN || (S.coin || "BTC") !== COIN) return;
-    render(Object.assign({}, S, {yes_bid: q.yes_bid, yes_ask: q.yes_ask, book_src: q.src, scalp: q.scalp || S.scalp, now: q.now}));
+    const s2 = Object.assign({}, S, {yes_bid: q.yes_bid, yes_ask: q.yes_ask, book_src: q.src, scalp: q.scalp || S.scalp, now: q.now});
+    // 01-01 10:08 the owner: "we need to fix the lag in the app. It is really bad" - these come 4 times a second and each
+    // one used to redraw the whole app; now only the prices and the profit move, and the rest redraws once a second
+    if (Date.now() - FULLAT > 1000) render(s2);
+    else { S = s2; setBook(s2.yes_bid, s2.yes_ask); const P = livePnl(s2); LASTP = P; G.pnl.set(P ? P.pnl : null, 0); }
     PXAT = Date.now(); } catch (x) {} });
   es.onerror = () => { $("conn").textContent = "reconnecting…"; REFILL_AT = 0; if (AUTH && AUTH.login) authRecheck(); };
   es.onopen = () => refillHistory();
@@ -2651,59 +2655,105 @@ async function fillUsers(force) {
 setInterval(() => { if (TAB === "Users" && !document.hidden) fillUsers(); }, 5000);
 const usMoney = v => v == null ? "-" : (v >= 0 ? "+" : "−") + "$" + Math.abs(v).toFixed(2);
 const USKIND = {callers: "Caller", bettors: "Bettor", poly: "Poly"};
-const USOPEN = {};
-function usTap(id) { USOPEN[id] = !USOPEN[id]; drawUsers(); }
+// 01-01 10:08 the owner: "When clicking on the profile lets have it immediately switch to a new page where it shows their
+// lineup. From there the user can view the stats of each person in the lineup by clicking them as well as the wagers
+// placed by the user. On the page where it lists the lineup they have an option to match lineup and wagers."
+let USSEL = null, USPER = null;
+function usOpen(id) { USSEL = id; USPER = null; drawUsers(); $("pgUsers").scrollTop = 0; }
+function usBack() { if (USPER) USPER = null; else USSEL = null; drawUsers(); $("pgUsers").scrollTop = 0; }
+function usPerson(k, uid) { USPER = {kind: k, uid: uid}; drawUsers(); $("pgUsers").scrollTop = 0; }
+const usC = v => v == null ? "" : Math.round(v * 100) + "¢";
+function usWagerTxt(w) {
+  if (!w || !w.stake) return "no wager";
+  return ["$" + w.stake, w.dd ? "DD " + usC(w.dd) : "", w.rest ? "rest " + usC(w.rest) : "", w.ladder ? "ladder $" + w.ladder : "",
+          w.penny ? "2¢ $" + w.penny : ""].filter(Boolean).join(" · ");
+}
+function usBetRow(b, names) {
+  const res = b.pnl == null ? '<span class="st dim">open</span>' : `<span class="st ${b.pnl >= 0 ? "pos" : "neg"}">${usMoney(b.pnl)}</span>`;
+  return `<div class="usrow"><span class="nm">${hm(b.close - 900)}–${hm(b.close)}${names ? " · " + clEsc(names) : ""}</span>
+    <span class="dim" style="font-size:13px">${b.side === "YES" ? "UP" : "DOWN"} ${b.n} @ ${usC(b.entry)}</span>${res}</div>`;
+}
 function drawUsers() {
   const v = USDATA; if (!v) return;
   const fo = document.activeElement;                             // don't wipe a box while it's being typed in
   if (fo && fo.tagName === "INPUT" && fo.closest && fo.closest("#pgUsers")) return;
-  const ago = v.at ? Math.max(0, Math.round((Date.now() / 1000 - v.at) / 60)) : null;
   const c = v.copy || {};
-  $("usStat").textContent = c.lineup ? "copying " + (v.from_name || "?") : (ago == null ? "waiting for the owner's desk" : "updated " + (ago < 1 ? "just now" : ago + "m ago"));
   const names = {}; (v.cards || []).forEach(u => names[u.id] = u.name);
-  const html = (v.cards || []).map(u => {
-    const me = u.id === v.me, mine = c.lineup && c.from === u.id, open = !me && (USOPEN[u.id] || mine);
-    const ppl = u.people || [];
-    let more = "";
-    if (open) {
-      const list = ppl.length ? ppl.map(p => `<div class="usrow"><span class="nm">${clEsc(p.name || "?")}<span class="k">${USKIND[p.kind] || p.kind}</span></span>${p.hold ? '<span class="st" style="color:#ffb84d">HOLD</span>' : ""}</div>`).join("")
-        : `<div class="dim" style="font-size:13px">Not matching anyone right now</div>`;
-      more = `<div class="uscopy" onclick="event.stopPropagation()">
-        <div class="dim" style="font-size:12px">Matching ${ppl.length} ${ppl.length === 1 ? "person" : "people"}:</div>${list}
-        <label class="uschk"><input type="checkbox" ${mine ? "checked" : ""} onchange="usLineup(this.checked,'${u.id}')">
-          <span>Copy Lineup<small>Match who ${clEsc(u.name)} matches, as it changes - you put in your own wagers${c.lineup && !mine ? ". Switches you off " + clEsc(v.from_name || "the one you copy now") : ""}</small></span></label>
-        <label class="uschk"><input type="checkbox" ${mine && c.wager ? "checked" : ""} onchange="usWager(this,'${u.id}')">
-          <span>Copy Wager<small>Real money - the amounts come from ${clEsc(u.name)}'s lineup</small></span></label>
-        ${mine && c.wager ? `<div class="usmode">
-          <button class="small ${c.mode === "exact" ? "on" : ""}" onclick="usMode('exact')">Exact amounts</button>
-          <button class="small ${c.mode === "scaled" ? "on" : ""}" onclick="usMode('scaled')">Scaled to my balance</button>
-          <button class="small ${c.mode === "own" ? "on" : ""}" onclick="usMode('own')">My own stake</button></div>
-          ${c.mode === "own" ? `<div class="row" style="gap:6px">$<input id="usOwn" inputmode="decimal" placeholder="stake a call" value="${c.own || ""}">
-            <button class="small" onclick="usOwnSave()">SAVE</button></div>` : ""}
-          ${c.mode === "scaled" && v.ratio ? `<div class="dim" style="font-size:12px">Your balance is ${(v.ratio * 100).toFixed(1)}% of theirs - every amount is scaled to that</div>` : ""}` : ""}
-      </div>`;
-    }
-    const tags = (me ? '<span class="ustag">you</span>' : "") + (u.copying ? `<span class="ustag">copying ${clEsc(names[u.copying] || "?")}</span>` : "");
-    const by = (u.copied_by || []).length ? " · copied by " + u.copied_by.map(clEsc).join(", ") : "";
-    return `<div class="card uscard" ${me ? "" : `onclick="usTap('${u.id}')" style="cursor:pointer"`}><div class="row" style="align-items:baseline">
-        <span class="usname">${clEsc(u.name || "?")}</span>${tags}
-        <span class="sp"></span><span class="uspnl ${u.pnl24 > 0 ? "pos" : u.pnl24 < 0 ? "neg" : "dim"}">${usMoney(u.pnl24)}</span></div>
-      <div class="dim" style="font-size:12px">${u.n24 || 0} matched bet${u.n24 === 1 ? "" : "s"} settled in 24 h${!me && u.at ? " · as of " + hm(u.at) : ""}${by}${me ? "" : ` · <span style="color:#8ea2ff">${open ? "hide" : "tap to see lineup / copy"}</span>`}</div>${more}</div>`;
-  }).join("") || `<div class="card dim">Nobody has shown up yet - each desk sends its number within a few minutes of starting.</div>`;
-  setHTML($("usList"), html);
-  const L = $("usLine");
-  if (!c.lineup) { L.style.display = "none"; return; }
-  L.style.display = "";
-  const rows = (v.lineup || []).map(r => {
-    const m = r.mine || {}, st = r.hold ? '<span class="st" style="color:#ffb84d">HOLD</span>' :
-      r.on ? '<span class="st pos">MATCHING</span>' : '<span class="st" style="color:#ffb84d">needs a wager</span>';
-    const amt = c.wager ? `<span class="dim" style="font-size:13px">${m.stake ? "$" + m.stake : "under $1 - skipped"}</span>` :
-      `$<input inputmode="decimal" placeholder="stake" value="${m.stake || ""}" onchange="usStake('${r.kind}','${r.user_id}',this)">`;
-    return `<div class="usrow"><span class="nm">${clEsc(r.name || r.user_id)}<span class="k">${USKIND[r.kind] || r.kind}</span></span>${amt}${st}</div>`;
-  }).join("");
-  setHTML(L, `<div class="head"><h2 style="font-size:16px">Your copy of ${clEsc(v.from_name || "their")}'s lineup</h2><span class="dim">${(v.lineup || []).length} people</span></div>
-    ${c.wager ? "" : `<div class="dim" style="font-size:12px; margin-bottom:4px">Type your stake for each person - Double Down, rest, ladder and 2¢ are in their Match box on the Callers / Poly tab</div>`}
-    ${rows || '<div class="dim">They aren\'t matching anyone right now</div>'}`);
+  const u = USSEL && (v.cards || []).find(x => x.id === USSEL);
+  if (!u) USSEL = null;
+  $("usHead").style.display = u ? "none" : "";
+  $("usLine").style.display = "none";
+  if (!u) {                                                      // the list of users
+    const ago = v.at ? Math.max(0, Math.round((Date.now() / 1000 - v.at) / 60)) : null;
+    $("usStat").textContent = c.lineup ? "copying " + (v.from_name || "?") : (ago == null ? "waiting for the owner's desk" : "updated " + (ago < 1 ? "just now" : ago + "m ago"));
+    setHTML($("usList"), (v.cards || []).map(x => {
+      const me = x.id === v.me, tags = (me ? '<span class="ustag">you</span>' : "") + (x.copying ? `<span class="ustag">copying ${clEsc(names[x.copying] || "?")}</span>` : "")
+        + (c.lineup && c.from === x.id ? '<span class="ustag" style="color:#3dffc5">you copy</span>' : "");
+      const by = (x.copied_by || []).length ? " · copied by " + x.copied_by.map(clEsc).join(", ") : "";
+      return `<div class="card uscard tap" onclick="usOpen('${x.id}')" style="cursor:pointer"><div class="row" style="align-items:baseline">
+          <span class="usname">${clEsc(x.name || "?")}</span>${tags}<span class="sp"></span>
+          <span class="uspnl ${x.pnl24 > 0 ? "pos" : x.pnl24 < 0 ? "neg" : "dim"}">${usMoney(x.pnl24)}</span><span class="dim" style="font-size:20px; margin-left:6px">›</span></div>
+        <div class="dim" style="font-size:12px">${x.n24 || 0} matched bet${x.n24 === 1 ? "" : "s"} settled in 24 h · matching ${(x.people || []).length}${!me && x.at ? " · as of " + hm(x.at) : ""}${by}</div></div>`;
+    }).join("") || `<div class="card dim">Nobody has shown up yet - each desk sends its number within a few minutes of starting.</div>`);
+    return;
+  }
+  const me = u.id === v.me, mine = c.lineup && c.from === u.id, ppl = u.people || [];
+  const back = `<div class="row" style="gap:8px; align-items:center"><button class="small tap" onclick="usBack()">‹ ${USPER ? clEsc(u.name) : "Users"}</button><span class="sp"></span></div>`;
+  if (USPER) {                                                   // one person in their lineup
+    const p = ppl.find(x => x.kind === USPER.kind && x.user_id === USPER.uid) || {};
+    const st = p.stats || {}, l5 = (st.last5 || []).map(q => `<span class="${q[1] ? "pos" : "neg"}">${q[0] === "YES" ? "▲" : "▼"}${q[2] != null ? q[2] + "¢" : ""}</span>`).join(" ");
+    const bets = (u.bets || []).filter(b => b.kind === USPER.kind && USPER.uid.toLowerCase().startsWith(String(b.uid).toLowerCase()));
+    const stat = (k, val) => `<div><div class="dim" style="font-size:11px; text-transform:uppercase">${k}</div><div style="font-size:17px; font-weight:800">${val}</div></div>`;
+    setHTML($("usList"), back + `<div class="card"><div class="row" style="align-items:baseline"><span class="usname" style="font-size:19px; font-weight:800">${clEsc(p.name || USPER.uid)}</span>
+        <span class="ustag">${USKIND[USPER.kind] || USPER.kind}</span>${p.hold ? '<span class="ustag" style="color:#ffb84d">on hold</span>' : ""}</div>
+      ${st.acc != null ? `<div style="display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:8px">
+        ${stat("Accuracy", st.acc + "%")}${stat("Calls (7 d)", (st.k != null ? st.k + " of " : "") + (st.n ?? "-"))}${stat("Edge", st.edge != null ? "+" + st.edge : "-")}
+        ${stat("Today", st.d1 ? (st.d1.k + " of " + st.d1.n) : "-")}${stat("Avg price", st.odds != null ? Math.round(st.odds) + "¢" : "-")}${stat("Matched P&L", st.pnl != null ? usMoney(st.pnl) : "-")}</div>
+        ${l5 ? `<div class="dim" style="font-size:13px; margin-top:8px">Last 5: ${l5}</div>` : ""}${st.sched ? `<div class="dim" style="font-size:12px; margin-top:4px">${clEsc(st.sched)}</div>` : ""}`
+        : `<div class="dim" style="font-size:13px; margin-top:6px">This desk has no stats on them yet</div>`}</div>
+      <div class="card"><div class="head"><h2 style="font-size:15px">${clEsc(u.name)}'s wager</h2></div><div style="font-size:15px">${usWagerTxt(p.wager)}</div></div>
+      <div class="card"><div class="head"><h2 style="font-size:15px">${clEsc(u.name)}'s bets on them (24 h)</h2></div>
+        ${bets.map(b => usBetRow(b)).join("") || '<div class="dim" style="font-size:13px">None in the last 24 hours</div>'}</div>`);
+    return;
+  }
+  const pnm = {}; ppl.forEach(p => pnm[p.kind + "|" + String(p.user_id).slice(0, 12).toLowerCase()] = p.name);
+  let box = "";
+  if (!me) box = `<div class="card" onclick="event.stopPropagation()"><div class="row" style="gap:8px">
+      <button class="grow tap ${mine ? "green" : ""}" onclick="usLineup(${!mine},'${u.id}')">${mine ? "✓ MATCHING LINEUP" : "MATCH LINEUP"}</button>
+      <button class="grow tap ${mine && c.wager ? "red" : ""}" onclick="usWagerBtn(${!(mine && c.wager)},'${u.id}')">${mine && c.wager ? "✓ MATCHING WAGERS" : "MATCH WAGERS"}</button></div>
+      <div class="dim" style="font-size:12px; margin-top:6px">${mine ? (c.wager ? "Real money - amounts from " + clEsc(u.name) + "'s lineup" : "Their people, your wagers - type your stake next to each person") :
+        (c.lineup ? "You copy " + clEsc(v.from_name || "someone") + " now - this switches you to " + clEsc(u.name) : "Lineup = match who they match, your own wagers. Wagers = their amounts too (real money).")}</div>
+      ${mine && c.wager ? `<div class="usmode" style="margin-top:8px">
+        <button class="small ${c.mode === "exact" ? "on" : ""}" onclick="usMode('exact')">Exact amounts</button>
+        <button class="small ${c.mode === "scaled" ? "on" : ""}" onclick="usMode('scaled')">Scaled to my balance</button>
+        <button class="small ${c.mode === "own" ? "on" : ""}" onclick="usMode('own')">My own stake</button></div>
+        ${c.mode === "own" ? `<div class="row" style="gap:6px; margin-top:6px">$<input id="usOwn" inputmode="decimal" placeholder="stake a call" value="${c.own || ""}">
+          <button class="small" onclick="usOwnSave()">SAVE</button></div>` : ""}
+        ${c.mode === "scaled" && v.ratio ? `<div class="dim" style="font-size:12px; margin-top:4px">Your balance is ${(v.ratio * 100).toFixed(1)}% of theirs - every amount is scaled to that</div>` : ""}` : ""}</div>`;
+  const rowsMine = {}; if (mine) (v.lineup || []).forEach(r => rowsMine[r.kind + "|" + r.user_id] = r);
+  const list = ppl.map(p => {
+    const st = p.stats || {}, r = rowsMine[p.kind + "|" + p.user_id];
+    let yours = "";
+    if (r) yours = c.wager ? `<div class="dim" style="font-size:12px">you: ${r.mine && r.mine.stake ? "$" + r.mine.stake : "under $1 - skipped"} · ${r.hold ? "HOLD" : r.on ? '<span class="pos">matching</span>' : "-"}</div>`
+      : `<div class="row" style="gap:6px; font-size:13px" onclick="event.stopPropagation()">you: $<input inputmode="decimal" placeholder="stake" value="${(r.mine && r.mine.stake) || ""}" onchange="usStake('${r.kind}','${r.user_id}',this)">
+          ${r.hold ? '<span class="st" style="color:#ffb84d">HOLD</span>' : r.on ? '<span class="st pos">MATCHING</span>' : '<span class="st" style="color:#ffb84d">needs a wager</span>'}</div>`;
+    return `<div class="usrow tap" style="flex-direction:column; align-items:stretch; cursor:pointer" onclick="usPerson('${p.kind}','${p.user_id}')">
+      <div class="row" style="gap:6px"><span class="nm">${clEsc(p.name || p.user_id)}<span class="k">${USKIND[p.kind] || p.kind}</span>${p.hold ? '<span class="k" style="color:#ffb84d">hold</span>' : ""}</span>
+        <span class="dim" style="font-size:13px">${st.acc != null ? st.acc + "% · " + st.n : ""}</span><span class="dim">›</span></div>
+      <div class="dim" style="font-size:12px">${usWagerTxt(p.wager)}</div>${yours}</div>`;
+  }).join("") || '<div class="dim" style="font-size:13px">Not matching anyone right now</div>';
+  const bets = (u.bets || []).map(b => usBetRow(b, pnm[b.kind + "|" + String(b.uid).toLowerCase()])).join("");
+  setHTML($("usList"), back + `<div class="card"><div class="row" style="align-items:baseline"><span class="usname" style="font-size:20px; font-weight:800">${clEsc(u.name)}</span>
+      ${me ? '<span class="ustag">you</span>' : ""}${u.copying ? `<span class="ustag">copying ${clEsc(names[u.copying] || "?")}</span>` : ""}<span class="sp"></span>
+      <span class="uspnl ${u.pnl24 > 0 ? "pos" : u.pnl24 < 0 ? "neg" : "dim"}">${usMoney(u.pnl24)}</span></div>
+      <div class="dim" style="font-size:12px">${u.n24 || 0} matched bets settled in 24 h${(u.copied_by || []).length ? " · copied by " + u.copied_by.map(clEsc).join(", ") : ""}</div></div>
+    ${box}
+    <div class="card"><div class="head"><h2 style="font-size:16px">Lineup</h2><span class="dim">${ppl.length} · tap one for stats</span></div>${list}</div>
+    <div class="card"><div class="head"><h2 style="font-size:16px">Recent bets</h2><span class="dim">24 h</span></div>${bets || '<div class="dim" style="font-size:13px">None in the last 24 hours</div>'}</div>`);
+}
+function usWagerBtn(on, id) {                                    // the button form of the Copy Wager checkbox
+  if (!on) return usPost({wager: false});
+  usWager({checked: true}, id);
 }
 async function usPost(body) {
   banner("sending", "Saving…");
