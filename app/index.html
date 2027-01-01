@@ -1341,7 +1341,7 @@ async function scalpStart(s) {
   const d = parseFloat($("sz").value);
   banner("sending", `SCALP – buying ${s}…`);
   beats(true);
-  starting = api("/api/scalp", {action: "start", side: s, dollars: d, coin: COIN}).then(r => {
+  starting = api("/api/scalp", {action: "start", side: s, dollars: d, coin: COIN, sent: Date.now() / 1000 + CLK}).then(r => {
     banner(r.status, r.status === "confirmed" ? "BOUGHT" : "REFUSED", [r.msg]);
     if (r.status !== "confirmed") beats(false); return r.status; })
     .catch(() => { banner("no_answer", "NO CONNECTION to your PC"); beats(false); return "x"; });
@@ -2703,12 +2703,15 @@ function drawUsers() {
   if (!u) {                                                      // the list of users
     const ago = v.at ? Math.max(0, Math.round((Date.now() / 1000 - v.at) / 60)) : null;
     $("usStat").textContent = c.lineup ? "copying " + (v.from_name || "?") : (ago == null ? "waiting for the owner's desk" : "updated " + (ago < 1 ? "just now" : ago + "m ago"));
-    setHTML($("usList"), (v.cards || []).map(x => {
+    // 01-01 12:23 the owner: "rank users from most profitable to least with a crown next to the user in the number 1 spot"
+    const ranked = (v.cards || []).slice().sort((a, b) => (b.pnl24 || 0) - (a.pnl24 || 0));
+    setHTML($("usList"), ranked.map((x, i) => {
       const me = x.id === v.me, tags = (me ? '<span class="ustag">you</span>' : "") + (x.copying ? `<span class="ustag">copying ${clEsc(names[x.copying] || "?")}</span>` : "")
         + (c.lineup && c.from === x.id ? '<span class="ustag" style="color:#3dffc5">you copy</span>' : "");
       const by = (x.copied_by || []).length ? " · copied by " + x.copied_by.map(clEsc).join(", ") : "";
       return `<div class="card uscard tap" onclick="usOpen('${x.id}')" style="cursor:pointer"><div class="row" style="align-items:baseline">
-          <span class="usname">${clEsc(x.name || "?")}</span>${tags}<span class="sp"></span>
+          <span class="dim" style="font-size:15px; font-weight:800; min-width:26px">#${i + 1}</span>
+          <span class="usname">${clEsc(x.name || "?")}</span>${i === 0 && ranked.length > 1 ? '<span style="font-size:20px; margin-left:6px" title="Most profitable in 24 h">👑</span>' : ""}${tags}<span class="sp"></span>
           <span class="uspnl ${x.pnl24 > 0 ? "pos" : x.pnl24 < 0 ? "neg" : "dim"}">${usMoney(x.pnl24)}</span><span class="dim" style="font-size:20px; margin-left:6px">›</span></div>
         <div class="dim" style="font-size:12px">${x.n24 || 0} matched bet${x.n24 === 1 ? "" : "s"} settled in 24 h · matching ${(x.people || []).length}${!me && x.at ? " · as of " + hm(x.at) : ""}${by}</div></div>`;
     }).join("") || `<div class="card dim">Nobody has shown up yet - each desk sends its number within a few minutes of starting.</div>`);
