@@ -1436,7 +1436,7 @@ function maybeReload(s) {           // a new shared screen: reload, but never mi
 let HELDX = 0;
 // the countdown runs on the phone, second by second, set against the PC's clock on every update
 // (updates from the PC can be 1-3 s apart while it asks Kalshi for the book)
-let CLK = 0;
+let CLK = 0, CLKS = [];
 // profit in the window that's running, like Kalshi's bubble: an open scalp, else the CALL's filled
 // contracts valued at the bid you'd sell into now (less Kalshi's taker fee), plus anything already
 // sold at its take profit, minus what they cost. Trades made on Kalshi's own site aren't in it.
@@ -2165,7 +2165,11 @@ function render(s) {
   $("conn").textContent = "live · " + new Date().toLocaleTimeString();
   showBal(s.balance); paperTop(s.paper); showSwing(s.swing);
   $("win").textContent = `${hm(s.close - 900)}–${hm(s.close)}`;
-  CLK = s.now - Date.now() / 1000; tick();
+  // 01-01 12:10 the countdown jumped back and forth a second (5:10, 5:09, 5:10): each update arrives a little late
+  // by a different amount. The best guess of the PC's clock is the update that arrived fastest lately.
+  { const off = s.now - Date.now() / 1000; CLKS.push(off); if (CLKS.length > 40) CLKS.shift();
+    const best = Math.max(...CLKS); if (Math.abs(off - CLK) > 3) { CLKS = [off]; CLK = off; } else CLK = best; }
+  tick();
   noteGap(); G.btc.set(s.btc || null);
   setBook(s.yes_bid, s.yes_ask);
   const L = s.limits || {}; $("limits").textContent = `max $${L.window ?? "?"}` + (L.order ? ` · $${L.order}/order` : "");
