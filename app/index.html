@@ -1017,7 +1017,7 @@ having a close button" -->
         <button id="sUp" class="green">▲ UP</button>
         <button id="sDown" class="red">▼ DOWN</button>
       </div>
-      <div class="hint" id="scalpHint">Hold to buy, let go to sell. If the app loses touch with your PC for a few seconds, the bot sells.</div>
+      <div class="hint" id="scalpHint" style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis">Hold to buy, let go to sell · if the app drops, the bot sells</div>
     </div>
 
     <!-- SETTINGS -->
@@ -1176,8 +1176,9 @@ async function doubleDown() {
 }
 function setMode(m) { mode = m; localStorage.setItem("calldesk_mode", m); if (S) setTimeout(() => render(S), 0);
   $("mHold").className = m === "hold" ? "on" : ""; $("mTap").className = m === "tap" ? "on" : "";
-  $("scalpHint").textContent = m === "hold" ? "Hold to buy, let go to sell. If the app loses touch with your PC for a few seconds, the bot sells."
-    : "Tap to buy, tap again to sell. Keep the app open: if it closes or loses touch for a few seconds, the bot sells."; }
+  // 01-01 17:36 the owner's screenshot: the hint's second line hid under the tab bar - one short line now
+  $("scalpHint").textContent = m === "hold" ? "Hold to buy, let go to sell · if the app drops, the bot sells"
+    : "Tap to buy, tap again to sell · if the app drops, the bot sells"; }
 
 // the live CALL's orders go into the empty rows once (per CALL), so Upd only needs the new cash out
 let FILLED_FOR = null, LAST_FILL = null;
@@ -2228,8 +2229,13 @@ function drawPriceChart(cv, o) {
     const mv = MA[MA.length - 1][1], dp = DEC[COIN] != null ? DEC[COIN] : 2;
     const lbl = "20 MA " + (mv > hi ? "▲ " : mv < lo ? "▼ " : "") + mv.toLocaleString("en-US", {minimumFractionDigits: dp, maximumFractionDigits: dp});
     g.font = `700 ${9 * k}px -apple-system, sans-serif`; g.fillStyle = "rgba(143,208,255,.9)"; g.textAlign = "right";
-    const ly = mv > hi ? padT + 8 * k : mv < lo ? H - padB : Math.min(H - padB, Math.max(padT + 8 * k, y(mv) - 4 * k));
-    g.fillText(lbl, endX - 8 * k, ly); g.textAlign = "left";
+    // 01-01 17:36 the owner: the label sat on its own line (struck through) - now clear of it, above (or below when
+    // there's no room), on a small dark tag so it reads over anything
+    const yl = y(mv), above = yl - 10 * k, below = yl + 17 * k;
+    const ly = mv > hi ? padT + 8 * k : mv < lo ? H - padB : (above - 9 * k >= padT ? above : Math.min(H - padB, below));
+    const tw = g.measureText(lbl).width;
+    g.fillStyle = "rgba(6,10,16,.72)"; g.fillRect(endX - 8 * k - tw - 4 * k, ly - 9 * k, tw + 8 * k, 12 * k);
+    g.fillStyle = "rgba(143,208,255,.95)"; g.fillText(lbl, endX - 8 * k, ly); g.textAlign = "left";
   }
   // Kalshi's 60-second average, in front: smooth, glowing, with the ball at its end
   g.save(); g.lineJoin = "round";
@@ -2347,7 +2353,7 @@ function render(s) {
     if (canDD) { const a = Number(bb.dd_add); dd.textContent = `⇈ DOUBLE DOWN +$${a % 1 ? a.toFixed(2) : a.toFixed(0)}`; }
   } else { $("sUp").textContent = "▲ UP"; $("sDown").textContent = "▼ DOWN"; $("dd").style.display = "none";
     const la = sc.last; $("scalpInfo").innerHTML = la ? `Last scalp: ${la.sold} of ${la.n} sold` + (la.pnl != null ? ` · <b class="${la.pnl >= 0 ? "pos" : "neg"}">${money(la.pnl)}</b>` : "") +
-      (la.left ? ` · ${la.left} riding` : "") + (la.how === "dead-man" ? " · sold by the safety cut-off" : la.how === "auto-close" ? " · cashed out before the window closed"
+      (la.left ? ` · ${la.left} riding` : "") + (la.how === "dead-man" ? " · sold by the safety cut-off" : la.how === "auto-close" ? (la.sold ? " · cashed out before the window closed" : " · tried to cash out before the close – no buyers, so it rides to settlement")
       : la.how === "closed" ? " · window closed before it sold – settles at Kalshi"
       : la.how === "outside" ? " in Kalshi's app (or a stop loss) – the result is in History" : "") : "no scalp yet"; }
   // 01-01 Michael: "Can you add an indicator for insurance like if it arms?" - under the scalp/bot line
