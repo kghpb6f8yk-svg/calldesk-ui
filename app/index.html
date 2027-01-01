@@ -15,7 +15,7 @@
 <script>
 /* 12-11 the owner's themes: set before anything draws, so there's no flash of the old look */
 (function () { try { var t = localStorage.getItem("calldesk_theme") || "";
-  if (["synth", "space", "retro", "mandala"].indexOf(t) >= 0) document.documentElement.setAttribute("data-theme", t); } catch (e) {} })();
+  if (["synth", "space", "retro", "mandala", "alley"].indexOf(t) >= 0) document.documentElement.setAttribute("data-theme", t); } catch (e) {} })();
 </script>
 <style>
   :root { --bg:#1e1f22; --card:#26272b; --line:#3c4043; --fg:#e8e8e8; --dim:#9aa0a6;
@@ -512,6 +512,74 @@
   html[data-theme="synth"] #chartsPg { background:#0c0620; }
   html[data-theme="synth"] .chCard { border-color:rgba(255,92,200,.3); background:rgba(36,14,72,.5); }
   html[data-theme="synth"] .pill { background:rgba(12,4,30,.85); }
+  /* ---------- NEON ALLEY (alley) - 01-01 13:42 the owner: "Design a new theme based on this" (a rainy city alley at
+     night: black walls, a red light pouring down from above, green light spilling from a doorway, a wet floor
+     that catches both). All still gradients - nothing moves and nothing blurs, so it costs the phone nothing. */
+  html[data-theme="alley"] { --bg:#050507; --card:rgba(10,10,13,.82); --line:rgba(255,60,50,.2); --fg:#f3eeee; --dim:#8e8a90;
+          --green:#2ee6b0; --red:#ff3b3b; --orange:#ff8a4c; --blue:#ff3b3b; --violet:#b33bff; background:#050507; }
+  html[data-theme="alley"] body { background:transparent !important; }
+  html[data-theme="alley"] body::before { inset:0;
+    background:
+      /* the red light coming straight down, brightest at the top */
+      radial-gradient(6% 62% at 50% 0%, rgba(255,70,50,.38), transparent 100%),
+      radial-gradient(16% 70% at 50% 0%, rgba(255,40,30,.16), transparent 100%),
+      radial-gradient(55% 28% at 50% 0%, rgba(255,50,40,.5), transparent 75%),
+      /* its glow on the wet floor */
+      radial-gradient(38% 9% at 50% 86%, rgba(255,60,45,.30), transparent 75%),
+      /* green light from a doorway on the left, and its reflection */
+      radial-gradient(22% 18% at 4% 60%, rgba(40,230,170,.13), transparent 80%),
+      radial-gradient(24% 5% at 14% 92%, rgba(40,230,170,.10), transparent 80%),
+      /* a teal shop light high on the right */
+      radial-gradient(10% 7% at 96% 28%, rgba(60,220,210,.10), transparent 80%),
+      /* the walls: darker at the edges */
+      linear-gradient(90deg, rgba(0,0,0,.85) 0%, transparent 22%, transparent 78%, rgba(0,0,0,.85) 100%),
+      linear-gradient(180deg, #0d0709 0%, #07070a 45%, #040405 78%, #0a0608 100%); }
+  /* light rain in the red light */
+  html[data-theme="alley"] body::after { content:""; position:fixed; z-index:-1; pointer-events:none; left:30%; right:30%; top:0; height:70vh;
+    opacity:.35;
+    background:repeating-linear-gradient(105deg, transparent 0 14px, rgba(255,140,120,.35) 14px 15px, transparent 15px 31px);
+    -webkit-mask:linear-gradient(90deg, transparent, #000 35% 65%, transparent), linear-gradient(180deg, #000, transparent);
+    -webkit-mask-composite:source-in; mask:linear-gradient(90deg, transparent, #000 35% 65%, transparent); }
+  /* the wet floor: faint streaks where the lights reflect */
+  html[data-theme="alley"] #main::before { content:""; position:fixed; z-index:-1; pointer-events:none; left:0; right:0; bottom:0; height:22vh;
+    background:repeating-linear-gradient(180deg, transparent 0 6px, rgba(255,70,55,.05) 6px 7px),
+               linear-gradient(180deg, transparent, rgba(0,0,0,.5)); }
+  html[data-theme="alley"] .card { background:linear-gradient(180deg, rgba(18,12,14,.86), rgba(8,8,11,.9));
+    border:1px solid rgba(255,60,50,.22); border-top-color:rgba(255,80,65,.45);
+    box-shadow:0 0 0 1px rgba(0,0,0,.6), 0 10px 30px rgba(0,0,0,.55), 0 -6px 22px rgba(255,40,30,.06); }
+  html[data-theme="alley"] h2 { color:#ffe9e6; text-shadow:0 0 12px rgba(255,50,40,.55); letter-spacing:.6px; }
+  html[data-theme="alley"] .big { background:linear-gradient(180deg,#ffd9d2,#ff5a48 60%,#e0201a); -webkit-background-clip:text; background-clip:text; }
+  html[data-theme="alley"] .pos { color:#2ee6b0; } html[data-theme="alley"] .neg { color:#ff4a42; }
+  html[data-theme="alley"] .dim, html[data-theme="alley"] .hint, html[data-theme="alley"] .sh { color:#8e8a90; }
+  html[data-theme="alley"] button.green { background:linear-gradient(135deg,#34f0bc,#0d9e86); color:#031410; box-shadow:0 0 18px rgba(46,230,176,.35); }
+  html[data-theme="alley"] button.red { background:linear-gradient(135deg,#ff5040,#c4120e); box-shadow:0 0 18px rgba(255,50,40,.45); }
+  html[data-theme="alley"] button.blue { background:linear-gradient(135deg,#ff4030,#8e0f14); box-shadow:0 0 16px rgba(255,50,40,.35); }
+  html[data-theme="alley"] button.orange { background:linear-gradient(135deg,#ff9a5c,#e0452a); color:#1a0604; box-shadow:0 0 14px rgba(255,110,70,.35); }
+  html[data-theme="alley"] button.off { background:rgba(255,255,255,.05); color:#c9c3c6; box-shadow:inset 0 0 0 1px rgba(255,60,50,.3); }
+  html[data-theme="alley"] button:not(.green):not(.red):not(.blue):not(.orange):not(.off) { background:rgba(255,50,40,.09);
+    box-shadow:inset 0 0 0 1px rgba(255,60,50,.3); color:#f3eeee; }
+  html[data-theme="alley"] button[style*="5f6368"] { background:rgba(255,50,40,.09) !important; box-shadow:inset 0 0 0 1px rgba(255,60,50,.3); }
+  html[data-theme="alley"] input { background:rgba(4,4,6,.9); border-color:rgba(46,230,176,.3); color:#fff; }
+  html[data-theme="alley"] input:focus { border-color:#ff3b3b; box-shadow:0 0 0 3px rgba(255,59,59,.25); }
+  html[data-theme="alley"] .bk.up { background:rgba(46,230,176,.1); color:#2ee6b0; box-shadow:inset 0 0 0 1px rgba(46,230,176,.45), 0 0 12px rgba(46,230,176,.15); }
+  html[data-theme="alley"] .bk.dn { background:rgba(255,59,59,.11); color:#ff5a50; box-shadow:inset 0 0 0 1px rgba(255,80,70,.45), 0 0 12px rgba(255,59,59,.18); }
+  html[data-theme="alley"] #ring .fg { stroke:#ff3b3b; } html[data-theme="alley"] #ring.late .fg { stroke:#ff8a4c; }
+  html[data-theme="alley"] #tabs { background:linear-gradient(180deg, rgba(26,12,14,.88), rgba(8,8,11,.94)) !important;
+    border-color:rgba(255,60,50,.35) !important; box-shadow:0 0 24px rgba(255,40,30,.18), inset 0 1px 0 rgba(255,255,255,.08) !important;
+    -webkit-backdrop-filter:none !important; backdrop-filter:none !important; }
+  html[data-theme="alley"] #tabs::before { display:none; }
+  html[data-theme="alley"] #hl { background:linear-gradient(135deg, rgba(255,59,59,.55), rgba(150,14,20,.55)) !important;
+    border-color:rgba(255,120,100,.5); box-shadow:0 0 16px rgba(255,50,40,.45), inset 0 1px 1px rgba(255,255,255,.35) !important;
+    -webkit-backdrop-filter:none; backdrop-filter:none; }
+  html[data-theme="alley"] #tabs button.on { text-shadow:0 0 8px #ff3b3b; }
+  html[data-theme="alley"] .seg { background:rgba(255,255,255,.05); } html[data-theme="alley"] .seg button.on { background:linear-gradient(135deg,#ff4030,#a0121a) !important; }
+  html[data-theme="alley"] #pgSet, html[data-theme="alley"] #pgTheme { background:linear-gradient(180deg, rgba(20,10,12,.98), rgba(6,6,8,.98)); border-color:rgba(255,60,50,.35); }
+  html[data-theme="alley"] #chartsPg { background:#050507; }
+  html[data-theme="alley"] .chCard { border-color:rgba(255,60,50,.25); background:rgba(14,10,12,.7); }
+  html[data-theme="alley"] .pill { background:rgba(4,4,6,.9); }
+  html[data-theme="alley"] #wnCard { background:linear-gradient(180deg,#1c0b0d,#08080b); border-color:rgba(255,60,50,.4); }
+  html[data-theme="alley"] .tg.on { background:linear-gradient(135deg,#34f0bc,#0d9e86); color:#031410; }
+  html[data-theme="alley"] .mwrap.glow { box-shadow:0 0 14px rgba(255,59,59,.45); }
   html[data-theme="synth"] #wnCard { background:linear-gradient(180deg,#2a0f55,#120830); border-color:rgba(255,92,200,.4); }
 
   /* ---------- SPACE (space): black and white, a thin halo ring ---------- */
@@ -713,13 +781,17 @@
   #themeBox .th[data-t="synth"] i { background:radial-gradient(circle at 50% 70%, #ff6f91 0 30%, transparent 31%),
       repeating-linear-gradient(90deg, rgba(255,80,210,.8) 0 1px, transparent 1px 9px) 0 70% / 100% 30% no-repeat, linear-gradient(#24104f, #0c0620); }
   #themeBox .th[data-t="space"] i { background:radial-gradient(circle at 50% 50%, transparent 0 11px, #fff 11px 12px, transparent 12.5px), #000; }
+  #themeBox .th[data-t="alley"] i { background:
+      linear-gradient(90deg, transparent 44%, rgba(255,40,30,.75) 50%, transparent 56%) top / 100% 70% no-repeat,
+      radial-gradient(50% 40% at 20% 90%, rgba(40,230,170,.45), transparent 70%),
+      linear-gradient(90deg, #020203 0 18%, #0b0a0c 18% 82%, #020203 82%); }
   #themeBox .th[data-t="retro"] i { background:linear-gradient(160deg, #fbf7ef 0 38%, #e3b23c 38% 52%, #e2622b 52% 66%, #8b6e53 66% 80%, #fbf7ef 80%); }
   html[data-theme="retro"] .stripbox .pos { color:#9fd36a; } html[data-theme="retro"] .stripbox .neg { color:#ff8a66; }
   /* 12-24 17:15 the owner: on the desktop app the coin menu "drops a white box and you can't read the coins
      until you move your cursor over it" - Windows draws a <select>'s list in the system's white, with our light
      text on it. Give the list the theme's own background and text. */
   select option, select optgroup { background-color:var(--bg); color:var(--fg); }
-  html, html[data-theme="synth"], html[data-theme="space"] { color-scheme:dark; }
+  html, html[data-theme="synth"], html[data-theme="space"], html[data-theme="alley"] { color-scheme:dark; }
   html[data-theme="retro"], html[data-theme="mandala"] { color-scheme:light; }
   /* 12-26: screenshots in Feedback */
   .fbshot { display:inline-block; padding:8px 12px; border-radius:10px; border:1px solid var(--line, rgba(255,255,255,.2)); cursor:pointer; font-weight:600; }
@@ -916,6 +988,7 @@ having a close button" -->
           <button class="th" data-t="space" onclick="setTheme('space')"><i></i><span>Orbit</span></button>
           <button class="th" data-t="retro" onclick="setTheme('retro')"><i></i><span>Seventies</span></button>
           <button class="th" data-t="mandala" onclick="setTheme('mandala')"><i></i><span>Mandala</span></button>
+          <button class="th" data-t="alley" onclick="setTheme('alley')"><i></i><span>Neon Alley</span></button>
         </div></div>
       <div class="card" id="paperBox"></div>
       <div class="card" id="mgBox"></div>
@@ -2619,7 +2692,7 @@ async function start() {
 $("coin").innerHTML = COINS.map(c => `<option value="${c}">${c}</option>`).join(""); $("coin").value = COIN;
 $("coinLbl").textContent = COIN;
 // 12-11 22:44 the owner: three themes from his pictures, picked in Settings (kept on this device)
-const THEMES = {"": "#070b14", synth: "#0c0620", space: "#000000", retro: "#efe7d9", mandala: "#eee6d4"};
+const THEMES = {"": "#070b14", synth: "#0c0620", space: "#000000", retro: "#efe7d9", mandala: "#eee6d4", alley: "#050507"};
 function setTheme(t) {
   if (!(t in THEMES)) t = "";
   if (t) document.documentElement.setAttribute("data-theme", t); else document.documentElement.removeAttribute("data-theme");
