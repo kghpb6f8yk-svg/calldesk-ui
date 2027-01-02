@@ -3138,7 +3138,7 @@ let CLSEL = null;                                  // 12-27: the caller whose pa
 const clEsc = t => String(t == null ? "" : t).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
 const VCHK = `<svg class="vchk" viewBox="0 0 24 24" aria-label="Verified"><path fill="#1d9bf0" d="M22.25 12c0-1.43-.88-2.67-2.19-3.34.46-1.39.2-2.9-.81-3.91s-2.52-1.27-3.91-.81c-.66-1.31-1.91-2.19-3.34-2.19s-2.67.88-3.33 2.19c-1.4-.46-2.91-.2-3.92.81s-1.26 2.52-.8 3.91C2.63 9.33 1.75 10.57 1.75 12s.88 2.67 2.2 3.34c-.46 1.39-.21 2.9.8 3.91s2.52 1.26 3.91.81c.67 1.31 1.91 2.19 3.34 2.19s2.68-.88 3.34-2.19c1.39.45 2.9.2 3.91-.81s1.27-2.52.81-3.91c1.31-.67 2.19-1.91 2.19-3.34z"/><path fill="#fff" d="M10.54 16.2l-3.8-3.8 1.42-1.42 2.38 2.38 5.3-5.3 1.42 1.42z"/></svg>`;
 const ago = s => s < 60 ? Math.round(s) + "s ago" : s < 5400 ? Math.round(s / 60) + "m ago" : s < 172800 ? Math.round(s / 3600) + "h ago" : Math.round(s / 86400) + "d ago";
-let CLQ = "", CLQT = null;
+let CLQ = "", CLQT = null, CLFAIL = 0;
 function clSearch(q) {
   CLQ = String(q || "").trim(); $("clQx").style.display = CLQ ? "" : "none";
   clearTimeout(CLQT); CLQT = setTimeout(() => { $("clList").__h = null; fillCallers(true); }, 250);
@@ -3150,8 +3150,13 @@ async function fillCallers(force) {
   // came every 3 s and were all drawn; now the best CLSHOW (plus the page's, matched, paper, in a position now)
   let v; try { v = await api("/api/" + kind + "?top=" + CLSHOW + (CLSEL ? "&uid=" + encodeURIComponent(CLSEL) : "") + (CLQ ? "&q=" + encodeURIComponent(CLQ) : "")); } catch (e) { v = null; }
   if (kind !== CLKIND) return;                     // switched tabs while it was on its way
+  // 01-02 Michael's video: one refresh that didn't reach the PC (v = null) wiped the list and said "needs its
+  // update", and the 8 s touch guard then kept it blank while he scrolled. A failed request now keeps the list
+  // that's on screen and says "reconnecting…"; only a PC that answers without a reading gets the update note.
+  if (!v) { CLFAIL++; if (CLFAIL >= 2 || !$("clList").__h) $("clStat").innerHTML = `<span class="neg">● reconnecting…</span>`; return; }
+  CLFAIL = 0;
   // 12-26: a desk still on an older version gets this screen (shared) but its server has no Callers yet
-  if (!v || (!v.starting && !v.reading)) {
+  if (!v.starting && !v.reading) {
     $("clStat").textContent = ""; $("clNow").innerHTML = ""; $("clList").innerHTML = ""; $("clList").__h = null; $("clBets").style.display = "none";
     $("clNote").innerHTML = `<b>This Call Desk needs its update for ${W.Ones}.</b> Go to Settings &gt; Updates and tap Check now - ` +
       `after it restarts, ${W.Ones} reads the chat (last week's history takes about 80 minutes).`;
@@ -3190,7 +3195,8 @@ function renderCallers(v, force) {
       (ed == null ? "" : ` · <b class="${ed >= 0 ? "pos" : "neg"}">${ed >= 0 ? "+" : ""}${ed.toFixed(1)} edge</b>`) + `</span>` : "") + `</div>`; };
   if (cur.length) $("clNow").innerHTML += grp("YES", "pos", "UP") + grp("NO", "neg", "DOWN");
   const box = $("clList"), act = document.activeElement;
-  if (!force && ((act && box.contains(act) && act.tagName === "INPUT") || Date.now() - CLTOUCH < 8000)) return;   // in use
+  // the touch guard only protects a list that's there - an empty one is always drawn (01-02 Michael's video)
+  if (!force && box.__h && ((act && box.contains(act) && act.tagName === "INPUT") || Date.now() - CLTOUCH < 8000)) return;   // in use
   // 12-25 22:45 the owner: "organize the callers with the active ones at the top and the verified ones at the very top"
   // 22:57: online callers together at the top (verified first among them), then the offline ones (verified first)
   const order = (x, y) => (!!y.active - !!x.active) || (!!y.verified - !!x.verified) ||
