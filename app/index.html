@@ -177,6 +177,29 @@
   .usrow:first-of-type { border-top:0; } .usrow .nm { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .usrow .k { font-size:10px; font-weight:700; color:var(--dim); text-transform:uppercase; margin-left:4px; }
   .usrow input { width:70px; } .usrow .st { font-size:12px; font-weight:700; white-space:nowrap; }
+  /* 01-02 Auto Scalp: the gold button on the Scalp card and its page */
+  button.gold, button.gold:not(.green):not(.red):not(.blue):not(.orange):not(.off) { background:linear-gradient(135deg,#ffe08a,#f5b83d 55%,#c98a12) !important;
+    color:#2a1a00 !important; font-weight:800; font-size:13px; padding:5px 12px; border-radius:9px; letter-spacing:.02em;
+    box-shadow:0 3px 12px rgba(245,184,61,.35), inset 0 1px 0 rgba(255,255,255,.5) !important; }
+  button.gold.live { box-shadow:0 0 0 2px rgba(255,224,138,.9), 0 0 16px rgba(245,184,61,.75) !important; }
+  button.gold.live::after { content:" ●"; color:#0f7a3a; }
+  #autoPg { position:fixed; inset:0; z-index:59; display:none; overflow-y:auto; -webkit-overflow-scrolling:touch;
+    background:rgba(5,8,16,.96); backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px);
+    padding:max(12px, env(safe-area-inset-top)) 12px calc(24px + env(safe-area-inset-bottom)); }
+  #autoPg.show { display:block; }
+  #banner { z-index:70 !important; }          /* the Saving…/ON notice shows over the Auto Scalp page */
+  #autoPg .wrap { max-width:560px; margin:0 auto; display:flex; flex-direction:column; gap:8px; }
+  .auhead { display:flex; align-items:center; gap:10px; } .auhead h2 { margin:0; color:#ffd56a; }
+  .ausum { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .ausum .big { font-size:26px; font-weight:800; } .ausum .lab { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); font-weight:700; }
+  .aurow { display:flex; align-items:center; gap:8px; } .aurow .rk { width:26px; font-weight:800; color:#ffd56a; }
+  .aurow .nm { flex:1; min-width:0; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .aukind { font-size:10px; font-weight:800; text-transform:uppercase; padding:2px 6px; border-radius:6px; background:rgba(255,255,255,.08); color:var(--dim); }
+  .aunums { display:grid; grid-template-columns:repeat(4,1fr); gap:4px; margin-top:6px; font-size:13px; text-align:center; }
+  .aunums b { display:block; font-size:15px; } .aunums span { font-size:10px; color:var(--dim); text-transform:uppercase; font-weight:700; }
+  .aucard { cursor:pointer; } .aucard.cur { box-shadow:0 0 0 2px rgba(255,213,106,.8) !important; }
+  #auGo { width:100%; padding:14px; font-size:17px; font-weight:800; }
+  #auGo.on { background:linear-gradient(135deg,#ffe08a,#f5b83d 55%,#c98a12) !important; color:#2a1a00 !important; }
   #usWarn { position:fixed; inset:0; z-index:61; display:none; align-items:center; justify-content:center;
     background:rgba(3,6,14,.78); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); padding:18px; }
   #usWarn.show { display:flex; }
@@ -936,6 +959,21 @@
 <!-- 12-09 13:54 the owner: "when updates are pushed to users let's have it show a what's new when they open the
 app with a picture of the feature and a description ... an arrow button in the bottom right ... the last page
 having a close button" -->
+<div id="autoPg" role="dialog" aria-modal="true"><div class="wrap">
+  <div class="auhead"><button onclick="autoClose()">‹ Back</button><h2>Auto Scalp</h2><span class="dim" id="auStat" style="margin-left:auto; font-size:13px"></span></div>
+  <div class="card"><div class="ausum">
+    <div><div class="lab">Collective accuracy</div><div class="big" id="auAcc">-</div></div>
+    <div><div class="lab">Point edge</div><div class="big" id="auEdge">-</div></div></div>
+    <div class="dim" id="auNote" style="font-size:13px; margin-top:6px">Loading…</div></div>
+  <div class="card" id="auNow" style="display:none"></div>
+  <div id="auList" style="display:flex; flex-direction:column; gap:6px"></div>
+  <div class="card">
+    <div class="row" style="gap:8px; align-items:center"><span class="dim">Stake $</span>
+      <input id="auStake" type="number" inputmode="decimal" style="width:90px" placeholder="5">
+      <span class="dim" style="font-size:12px" id="auStakeNote">a bet</span></div>
+    <button id="auGo" style="margin-top:10px" onclick="autoToggle()">Turn Auto Scalp ON</button>
+    <div class="dim" id="auRules" style="font-size:12px; margin-top:8px; line-height:1.45"></div></div>
+</div></div>
 <div id="usWarn" role="dialog" aria-modal="true"><div id="usWarnCard">
   <div id="usWarnTag">Real money</div>
   <div id="usWarnTitle">Copy Wager</div>
@@ -1000,7 +1038,8 @@ having a close button" -->
     <!-- SCALP -->
     <div class="page" id="pgScalp">
       <div class="card">
-        <div class="head"><h2>Scalp</h2>
+        <div class="head"><div style="display:flex; align-items:center; gap:8px"><h2>Scalp</h2>
+            <button id="autoBtn" class="gold" onclick="autoOpen()">Auto</button></div>
           <div class="seg"><button id="mTap" onclick="setMode('tap')">Tap</button>
             <button id="mHold" class="on" onclick="setMode('hold')">Hold</button></div></div>
         <div class="row" style="margin-top:7px"><span class="dim">Size $</span><input id="sz" type="number"
@@ -2930,8 +2969,89 @@ function usWager(el, id) {
     window can cost several times the stake. Nothing here promises a win. Turn it off any time on this card.`;
   $("usWarn").classList.add("show");
 }
-function usWarnClose() { $("usWarn").classList.remove("show"); }
-function usWarnGo() { usWarnClose(); usPost({from: USWF, wager: true, agree: true, mode: ((USDATA && USDATA.copy) || {}).mode || "exact"}); }
+function usWarnClose() { $("usWarn").classList.remove("show"); WARNGO = null; $("usWarnTitle").textContent = "Copy Wager"; }
+let WARNGO = null;                  // 01-02 the same warning, for Auto Scalp: what "I understand" does
+function usWarnGo() { if (WARNGO) { const f = WARNGO; usWarnClose(); f(); return; } usWarnClose(); usPost({from: USWF, wager: true, agree: true, mode: ((USDATA && USDATA.copy) || {}).mode || "exact"}); }
+
+// ---------------------------------------------------------------- Auto Scalp (01-02)
+// 09:20 the owner: a gold "Auto" button beside Scalp opens a page with the top 10 people online now (Callers, Bettors
+// and Poly together), their collective accuracy and point edge at the top, their profiles, and the switch and stake at
+// the bottom. On, it replaces the Match boxes: one bet a window (the first top-10 call), no double down, sold at +50%
+// of the stake, otherwise it rides to the close with Insurance. Whoever goes offline drops out; the next best comes in.
+let AU = null, AUOPEN = false, AUEXP = null, AUFAIL = 0;
+const AUKIND = {callers: ["Caller", "Callers"], bettors: ["Bettor", "Bettors"], poly: ["Poly", "Poly"]};
+function autoOpen() { AUOPEN = true; $("autoPg").classList.add("show"); $("autoPg").scrollTop = 0; fillAuto(true); }
+function autoClose() { AUOPEN = false; $("autoPg").classList.remove("show"); }
+function autoBtn(on) { const b = $("autoBtn"); if (b) b.classList.toggle("live", !!on); }
+async function fillAuto(force) {
+  let v; try { v = await api("/api/auto"); } catch (e) { v = null; }
+  if (!v) { AUFAIL++; if (AUFAIL >= 2) $("auStat").innerHTML = `<span class="neg">● reconnecting…</span>`; return; }
+  AUFAIL = 0;
+  if (v.error || (!v.starting && !Array.isArray(v.top))) {
+    $("auStat").textContent = ""; $("auNote").innerHTML = "<b>This Call Desk needs its update for Auto Scalp.</b> Go to Settings &gt; Updates and tap Check now.";
+    setHTML($("auList"), ""); autoBtn(false); return;
+  }
+  AU = v; autoBtn(v.on);
+  if (!AUOPEN) return;
+  if (v.starting) { $("auStat").textContent = "starting…"; $("auNote").textContent = "Auto Scalp starts with the next restart of the desk."; return; }
+  $("auStat").innerHTML = v.on ? `<b style="color:#ffd56a">● ON</b>` : `<span class="dim">off</span>`;
+  $("auAcc").textContent = v.acc == null ? "-" : v.acc.toFixed(1) + "%";
+  $("auEdge").innerHTML = v.edge == null ? "-" : `<span class="${v.edge >= 0 ? "pos" : "neg"}">${v.edge >= 0 ? "+" : ""}${v.edge.toFixed(1)}</span>`;
+  $("auNote").innerHTML = v.top.length ? `Top ${v.top.length} of ${v.pool} online now · ${v.n.toLocaleString()} bets over 7 days, avg price ${v.odds == null ? "-" : Math.round(v.odds) + "¢"}. Ranked by edge and return per $1 at ${Math.round(v.max_price * 100)}¢ or under.`
+    : "Nobody on Callers, Bettors or Poly is online with a positive edge right now.";
+  // what it's doing now
+  const wk = v.window, op = (v.open || []).filter(b => b.close > v.at - 30), td = v.today || {};
+  let now = "";
+  if (op.length) now += op.map(b => `<div><b>${clEsc(b.user)}</b> · <b class="${b.side === "YES" ? "pos" : "neg"}">${b.side === "YES" ? "UP" : "DOWN"}</b> ` +
+      `<span class="dim" style="font-size:13px">${b.n || 0} at ${Math.round((b.entry || 0) * 100)}¢${b.state === "sold" ? " · sold" : b.target ? ` · sells at ${Math.round(b.target * 100)}¢ (+${Math.round(v.tp * 100)}%)` : ""}</span></div>`).join("");
+  else if (v.on && wk) { const w = v.top.find(x => x.kind === wk.kind && x.user_id === wk.user_id); now += `<div class="dim">Following ${clEsc(w ? w.user : "a call")} this window…</div>`; }
+  else if (v.on) now += `<div class="dim">Waiting for the first top-10 call this window.</div>`;
+  if (td.n) now += `<div class="dim" style="font-size:13px; margin-top:4px">Today: ${td.won} of ${td.n} · <b class="${td.pnl >= 0 ? "pos" : "neg"}">${td.pnl >= 0 ? "+" : "-"}$${Math.abs(td.pnl).toFixed(2)}</b></div>`;
+  $("auNow").style.display = now ? "" : "none"; $("auNow").innerHTML = now;
+  // the 10
+  const l5 = x => (x.last5 || []).map(r => `<span class="${r[1] ? "pos" : "neg"}" style="font-size:12px; font-weight:700">${r[1] ? "W" : "L"}${r[2] == null ? "" : r[2] + "¢"}</span>`).join(" ");
+  const h = v.top.map(x => { const k = x.kind + ":" + x.user_id, ex = AUEXP === k, cur = wk && wk.kind === x.kind && wk.user_id === x.user_id;
+    return `<div class="card aucard${cur ? " cur" : ""}" onclick="autoExp('${k}')">
+      <div class="aurow"><span class="rk">#${x.rank}</span><span class="nm">${clEsc(x.user)}${x.verified ? " " + VCHK : ""}</span><span class="aukind">${AUKIND[x.kind][0]}</span>
+        <b class="${x.edge >= 0 ? "pos" : "neg"}">${x.edge >= 0 ? "+" : ""}${x.edge.toFixed(1)}</b></div>
+      <div class="aunums"><div><b>${x.acc.toFixed(1)}%</b><span>right</span></div><div><b>${x.odds == null ? "-" : Math.round(x.odds) + "¢"}</b><span>avg cost</span></div>
+        <div><b class="${x.roi >= 0 ? "pos" : "neg"}">${x.roi >= 0 ? "+" : ""}$${x.roi.toFixed(2)}</b><span>per $1</span></div><div><b>${x.k}/${x.n}</b><span>7 days</span></div></div>
+      ${ex ? `<div style="margin-top:8px; font-size:13px"><div class="dim">Last 5: ${l5(x) || "-"}</div>
+        <div class="dim">Return per $1 over their ${x.rn} bets at ${Math.round(v.max_price * 100)}¢ or under</div>
+        <button style="margin-top:8px; width:100%" onclick="event.stopPropagation(); autoProfile('${x.kind}', '${x.user_id}')">Open full profile on ${AUKIND[x.kind][1]}</button></div>` : ""}
+    </div>`; }).join("");
+  setHTML($("auList"), h);
+  const st = $("auStake");
+  if (document.activeElement !== st && (force || !st.value) && v.stake) st.value = v.stake;
+  $("auStakeNote").textContent = `a bet · max ${Math.round(v.max_price * 100)}¢ a contract`;
+  const g = $("auGo"); g.classList.toggle("on", !!v.on); g.textContent = v.on ? "Auto Scalp is ON - tap to turn off" : "Turn Auto Scalp ON";
+  $("auRules").innerHTML = `While it's on, your Match boxes on Callers, Bettors and Poly are paused. It takes the <b>first</b> call from these 10 each window ` +
+    `(3+ minutes left, ${Math.round(v.max_price * 100)}¢ or under) and ignores every other call that window - no double down. ` +
+    `It sells once the position is up <b>${Math.round(v.tp * 100)}%</b> of what it cost; if that doesn't come it rides to the close with Insurance. ` +
+    `Anyone who goes offline drops off and the next best takes their place.`;
+}
+let AUTICK = 0;   // 3 s while the page is open, 15 s on the Scalp tab (just the button's glow)
+setInterval(() => { if (document.hidden) return; AUTICK++; if (AUOPEN || (TAB === "Scalp" && AUTICK % 5 === 0)) fillAuto(); }, 3000);
+setTimeout(() => { try { fillAuto(); } catch (e) {} }, 1500);
+function autoExp(k) { AUEXP = AUEXP === k ? null : k; $("auList").__h = null; if (AU) fillAuto(); }
+function autoProfile(kind, uid) { autoClose(); tab({callers: "Callers", bettors: "Bettors", poly: "Poly"}[kind]);
+  setTimeout(() => { try { clOpen(uid); fillCallers(true); } catch (e) {} }, 60); }
+async function autoPost(body) {
+  banner("sending", "Saving…");
+  try { const r = await api("/api/auto", body); banner(r.status, "AUTO SCALP", [r.msg]); fillAuto(true); return r; }
+  catch (e) { banner("refused", "No connection to your PC"); }
+}
+function autoToggle() {
+  const stake = +$("auStake").value;
+  if (AU && AU.on) return autoPost({on: false});
+  if (!(stake >= 1)) return banner("refused", "AUTO SCALP", ["Set a stake of $1 or more first"]);
+  $("usWarnTitle").textContent = "Auto Scalp";
+  $("usWarnText").innerHTML = `Auto Scalp bets <b>real money from your own Kalshi account</b> - <b>$${stake.toFixed(2)}</b> on the first call ` +
+    `each window from whoever is in the top 10, with no one checking it first. Past records don't promise future results, and you can lose what you stake. ` +
+    `Your Match boxes are paused while it's on.`;
+  WARNGO = () => autoPost({stake: stake, on: true});
+  $("usWarn").classList.add("show");
+}
 function usMode(m) {
   if (m === "own" && !((USDATA && USDATA.copy) || {}).own) {           // needs a number first: show the box
     USDATA.copy.mode = "own"; drawUsers(); setTimeout(() => { const i = $("usOwn"); if (i) i.focus(); }, 30); return; }
