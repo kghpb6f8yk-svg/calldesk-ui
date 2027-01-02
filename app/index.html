@@ -2988,7 +2988,7 @@ async function fillAuto(force) {
   if (!v) { AUFAIL++; if (AUFAIL >= 2) $("auStat").innerHTML = `<span class="neg">● reconnecting…</span>`; return; }
   AUFAIL = 0;
   if (v.error || (!v.starting && !Array.isArray(v.top))) {
-    $("auStat").textContent = ""; $("auNote").innerHTML = "<b>This Call Desk needs its update for Auto Scalp.</b> Go to Settings &gt; Updates and tap Check now.";
+    $("auStat").innerHTML = `<span class="neg">● not running yet</span>`; $("auAcc").textContent = "-"; $("auEdge").textContent = "-"; $("auNow").style.display = "none"; $("auNote").innerHTML = "<b>Auto Scalp isn't running on this desk yet.</b> The list fills in once the desk has restarted with the new version (on a friend's desk: Settings &gt; Updates &gt; Check now).";
     setHTML($("auList"), ""); autoBtn(false); return;
   }
   AU = v; autoBtn(v.on);
